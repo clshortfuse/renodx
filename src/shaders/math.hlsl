@@ -152,7 +152,7 @@ float3x3 Invert3x3(float3x3 m) {
          * invDet;
 }
 
-#if __SHADER_TARGET_MAJOR >= 4 || defined(VULKAN)
+#if __SHADER_TARGET_MAJOR >= 6 || defined(VULKAN)
 float ZeroNaN(float x) {
   return Select(isnan(x), 0.f, x);
 }
@@ -165,7 +165,24 @@ float3 ZeroNaN(float3 x) {
 float4 ZeroNaN(float4 x) {
   return Select(isnan(x), 0.f, x);
 }
+#elif __SHADER_TARGET_MAJOR >= 4
+// fxc deletes isnan() at every optimization level. Only NaN has magnitude bits
+// above infinity's.
+float ZeroNaN(float x) {
+  return Select((asuint(x) & FLT32_MAGNITUDE) > asuint(INFINITY), 0.f, x);
+}
+float2 ZeroNaN(float2 x) {
+  return Select((asuint(x) & FLT32_MAGNITUDE) > asuint(INFINITY), 0.f, x);
+}
+float3 ZeroNaN(float3 x) {
+  return Select((asuint(x) & FLT32_MAGNITUDE) > asuint(INFINITY), 0.f, x);
+}
+float4 ZeroNaN(float4 x) {
+  return Select((asuint(x) & FLT32_MAGNITUDE) > asuint(INFINITY), 0.f, x);
+}
 #else
+// Slang's SPIR-V keeps x != x as an unordered compare. fxc SM3 deletes it and
+// has no bit casts.
 float ZeroNaN(float x) {
   return Select(x != x, 0.f, x);
 }

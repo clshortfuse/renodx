@@ -209,6 +209,34 @@ matched the failing capture within 0.012. The 30 former NaN pixels held only
 the damage vignette's own red (R/G 6.5, B 0, at most 0.004), following its
 weight from snapshot to snapshot, so the scene sample under them was zeroed.
 
+## Incinerator hatch glass
+
+MED's incinerator (`Events/MED_Incinerator`) is seen through
+`MED_Incinerator_HatchWindow`. Its material, `MED_IncineratorGlass`, is the only
+one in the game using `BlendModes/Extra/GlassDistortion`, and its `BmMultiply`
+keyword selects pixel shader `0x7A4743CB`. The shader grabs the scene, offsets
+the grab with a normal map, multiplies it by the soot texture
+`MED_Incinerator_Glass`, and blends the result SrcAlpha/OneMinusSrcAlpha over
+the same scene. UNORM held both the grab and the scene at 1, so the soot darkened
+a clipped fire. Float keeps the fire several times brighter. Translucent soot
+no longer darkens it; only opaque soot shows, as black blotches, and the rest
+clips to saturated yellow. A player reported it with Preset Off: red and green
+at 255, blue near 0, hard black specks. Blowout made it worse.
+
+The replacement clips the grab sample and blends against the clipped scene
+itself, then writes alpha 1. It reads the scene from the grab texture at its own
+pixel, because the unnamed GrabPass copies the target just before this draw.
+That reproduces the UNORM result, so the window no longer passes over-range
+light. Two small differences remain: the distorted grab is clipped after
+filtering, not per texel, and destination alpha under the glass is 1 instead of
+a² + dst × (1 − a). No material uses the other 24 blend-mode variants.
+
+Found offline in `data.unity3d` (level12 `MED_Medical`; shader `resources.assets`
+#988; variants mapped through the pass keyword table). The reporting player
+tested the 2026-11-02 Release build and said the window now looks identical to
+SDR. Runtime check: play the incinerator event before and after lighting it. The
+soot should shade the fire smoothly, with no black blotches on flat yellow.
+
 ## Earlier Talos addon
 
 Talos's May 2025 attempt (shaders and `addon.cpp` in the game folder under
