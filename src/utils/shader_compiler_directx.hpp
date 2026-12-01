@@ -427,11 +427,11 @@ inline std::vector<uint8_t> CompileShaderFromFileDXC(
     LPCWSTR file_path,
     LPCSTR shader_target,
     const D3D_SHADER_MACRO* defines = nullptr) {
+  std::unique_lock lock(mutex_dxc_compiler);
   std::vector<uint8_t> result;
 
   ID3DBlobPtr out_blob;
   ID3DBlobPtr error_blob;
-  std::unique_lock lock(mutex_dxc_compiler);
   if (FAILED(internal::BridgeD3DCompileFromFile(
           file_path,
           defines,
@@ -480,13 +480,13 @@ inline std::string DisassembleShaderFXC(std::span<uint8_t> blob) {
 }
 
 inline std::string DisassembleShaderDXC(std::span<uint8_t> blob) {
+  std::unique_lock lock(mutex_dxc_compiler);
   IDxcLibraryPtr library;
   IDxcCompilerPtr compiler;
   IDxcBlobEncodingPtr source;
   IDxcBlobEncodingPtr disassembly_text;
   ID3DBlobPtr disassembly;
 
-  std::unique_lock lock(mutex_dxc_compiler);
   if (FAILED(internal::CreateLibrary(&library))) throw std::exception("Could not create library.");
   if (FAILED(library->CreateBlobWithEncodingFromPinned(blob.data(), blob.size(), CP_ACP, &source))) throw std::exception("Could not prepare blob.");
   if (FAILED(internal::CreateCompiler(&compiler))) throw std::exception("Could not create compiler object.");
