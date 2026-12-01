@@ -371,6 +371,7 @@ inline std::vector<uint8_t> CompileShaderFromFileFXC(
     const D3D_SHADER_MACRO* defines = nullptr) {
   ID3DBlobPtr out_blob;
 
+  std::unique_lock lock(mutex_fxc_compiler);
   if (fxc_compiler_library == nullptr) {
     std::stringstream s;
     s << "CompileShaderFromFileFXC(Loading D3DCompiler_47.dll)";
@@ -398,7 +399,6 @@ inline std::vector<uint8_t> CompileShaderFromFileFXC(
   // Create a new Custom D3DInclude that supports relative imports
   auto custom_include = FxcD3DInclude(file_path);
 
-  std::unique_lock lock(mutex_fxc_compiler);
   ID3DBlobPtr error_blob;
   if (FAILED(d3d_compilefromfile(
           file_path,
@@ -453,6 +453,7 @@ inline std::vector<uint8_t> CompileShaderFromFileDXC(
 }
 
 inline std::string DisassembleShaderFXC(std::span<uint8_t> blob) {
+  std::unique_lock lock(mutex_fxc_compiler);
   if (fxc_compiler_library == nullptr) {
     fxc_compiler_library = LoadLibraryW(L"D3DCompiler_47.dll");
   }
@@ -463,8 +464,6 @@ inline std::string DisassembleShaderFXC(std::span<uint8_t> blob) {
 
   if (d3d_disassemble == nullptr) throw std::exception("Could not to load D3DDisassemble in D3DCompiler_47.dll");
 
-  // Function may not be thread-safe
-  std::unique_lock lock(mutex_fxc_compiler);
   ID3DBlobPtr out_blob;
   if (FAILED(d3d_disassemble(
           blob.data(),
