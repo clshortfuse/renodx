@@ -170,6 +170,8 @@ struct DrawSummary {
   std::optional<std::vector<PipelineBindSummary>> pipelines = std::nullopt;
   std::optional<std::vector<ResourceBindSummary>> shader_resource_binds = std::nullopt;
   std::optional<BlendStateSummary> blend_state = std::nullopt;
+  std::optional<resource_view_summary::ResourceViewSummary> depth_stencil = std::nullopt;
+  json depth_clear = nullptr;
 };
 
 // NOLINTNEXTLINE(readability-identifier-naming)
@@ -214,6 +216,12 @@ inline void to_json(json& j, const DrawSummary& value) {
   }
   if (value.blend_state.has_value()) {
     j["blendState"] = value.blend_state.value();
+  }
+  if (value.depth_stencil.has_value()) {
+    j["depthStencil"] = *value.depth_stencil;
+  }
+  if (!value.depth_clear.is_null()) {
+    j["depthClear"] = value.depth_clear;
   }
 }
 

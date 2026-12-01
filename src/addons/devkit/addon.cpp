@@ -232,7 +232,8 @@ struct DrawDetails {
     DRAW,
     DRAW_INDEXED,
     DISPATCH,
-    COPY
+    COPY,
+    CLEAR_DEPTH_STENCIL,
   } draw_method;
 
   std::chrono::time_point<std::chrono::system_clock> timestamp;
@@ -247,6 +248,9 @@ struct DrawDetails {
   std::optional<reshade::api::blend_desc> blend_desc = std::nullopt;
   std::optional<reshade::api::rasterizer_desc> rasterizer_desc = std::nullopt;
   std::optional<std::vector<ResourceBind>> resource_binds = std::nullopt;
+
+  std::optional<ResourceViewDetails> depth_stencil;
+  json depth_clear = nullptr;
 
   reshade::api::resource copy_source = {0u};
   reshade::api::resource copy_destination = {0u};
@@ -274,6 +278,7 @@ struct DrawDetails {
       case DrawMethods::DRAW_INDEXED: return "DrawIndexed";
       case DrawMethods::DISPATCH:     return "Dispatch";
       case DrawMethods::COPY:         return "Copy";
+      case DrawMethods::CLEAR_DEPTH_STENCIL: return "ClearDepthStencil";
       default:                        return "Unknown";
     }
   }
@@ -393,7 +398,7 @@ ResourceViewDetails GetResourceViewDetails(reshade::api::resource_view resource_
   return details;
 }
 
-struct __declspec(uuid("0190ec1a-2e19-74a6-ad41-4df0d4d8caed")) DeviceData {
+struct __declspec(uuid("2b59bd06-aecd-4e87-b3e3-986714742cfa")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -2435,6 +2440,11 @@ std::vector<DeviceData*> device_data_list;
     draw_summary.active_shader_stage = StreamToString(reshade::api::pipeline_stage::compute_shader);
   } else if (draw_details.IsDraw()) {
     draw_summary.active_shader_stage = StreamToString(reshade::api::pipeline_stage::pixel_shader);
+  }
+
+  if (draw_details.depth_stencil.has_value()) {
+    draw_summary.depth_stencil = BuildResourceViewSummary(*draw_details.depth_stencil);
+    draw_summary.depth_clear = draw_details.depth_clear;
   }
 
   if (!include_details) {
@@ -4518,6 +4528,62 @@ bool OnCopyTextureRegion(
   }
 
   return false;
+}
+
+bool OnClearDepthStencilView(
+    reshade::api::command_list* cmd_list, reshade::api::resource_view dsv,
+    const float* depth, const uint8_t* stencil, uint32_t rect_count, const reshade::api::rect* rects) {
+  auto* device = cmd_list->get_device();
+  if (device != snapshot_device) return false;
+  auto* data = renodx::utils::data::Get<DeviceData>(device);
+  if (data == nullptr) return false;
+  DrawDetails draw = {
+      .draw_method = DrawDetails::DrawMethods::CLEAR_DEPTH_STENCIL,
+      .timestamp = std::chrono::system_clock::now(),
+      .cmd_list_handle = reinterpret_cast<uint64_t>(cmd_list),
+      .depth_stencil = GetResourceViewDetails(dsv, device),
+      .depth_clear = {
+          {"depth", depth == nullptr ? json(nullptr) : json(*depth)},
+          {"stencil", stencil == nullptr ? json(nullptr) : json(*stencil)},
+          {"rangeKnown", device->get_api() != reshade::api::device_api::vulkan},
+          {"rectangles", json::array()},
+      },
+  };
+  for (const auto& rect : std::span(rects, rect_count)) {
+    draw.depth_clear["rectangles"].push_back({
+        {"left", rect.left},
+        {"top", rect.top},
+        {"right", rect.right},
+        {"bottom", rect.bottom},
+    });
+  }
+  std::unique_lock lock(data->mutex);
+  if (device != snapshot_device) return false;
+  if (auto* command_data = renodx::utils::data::Get<CommandListData>(cmd_list); command_data != nullptr) {
+    draw.cmd_list_draw_index = command_data->draw_counter++;
+  }
+  const auto draw_index = data->draw_details_list.size();
+  data->draw_details_list.push_back(std::move(draw));
+  if (SupportsSnapshotSubmissionOrder(device->get_api())) {
+    data->draw_detail_indexes_by_cmd_list[reinterpret_cast<uint64_t>(cmd_list)].push_back(draw_index);
+  }
+  data->snapshot_rows_valid = false;
+  return false;
+}
+
+void OnBeginRenderPassDepthHistory(
+    reshade::api::command_list* cmd_list, uint32_t,
+    const reshade::api::render_pass_render_target_desc*,
+    const reshade::api::render_pass_depth_stencil_desc* depth_stencil) {
+  if (depth_stencil == nullptr || cmd_list->get_device() != snapshot_device) return;
+  const auto* depth = (depth_stencil->depth_load_op == reshade::api::render_pass_load_op::clear
+                           ? &depth_stencil->clear_depth
+                           : nullptr);
+  const auto* stencil = (depth_stencil->stencil_load_op == reshade::api::render_pass_load_op::clear
+                             ? &depth_stencil->clear_stencil
+                             : nullptr);
+  if (depth == nullptr && stencil == nullptr) return;
+  OnClearDepthStencilView(cmd_list, depth_stencil->view, depth, stencil, 0u, nullptr);
 }
 
 void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
@@ -9108,6 +9174,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::bind_pipeline>(OnBindPipeline);
       reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
       reshade::register_event<reshade::addon_event::copy_resource>(OnCopyResource);
+      reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthStencilView);
+      reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPassDepthHistory);
       reshade::register_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
       reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
 
@@ -9156,6 +9224,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::bind_pipeline>(OnBindPipeline);
       reshade::unregister_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
       reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyResource);
+      reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthStencilView);
+      reshade::unregister_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPassDepthHistory);
       reshade::unregister_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
       reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
       reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
