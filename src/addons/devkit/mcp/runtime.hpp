@@ -69,6 +69,10 @@ inline void RegisterTools(renodx::utils::mcp::Server& server, const Registration
                                          const renodx::utils::mcp::json& arguments) {
     return shader_inspection::HandleGetShaderTool(arguments, build_shader_inspection_tool_context());
   });
+  register_tool("devkit_search_shaders", [build_shader_inspection_tool_context = context.build_shader_inspection_tool_context](
+                                             const renodx::utils::mcp::json& arguments) {
+    return shader_inspection::HandleSearchShadersTool(arguments, build_shader_inspection_tool_context());
+  });
   register_tool("devkit_dump_shader", [build_live_shaders_tool_context = context.build_live_shaders_tool_context](
                                           const renodx::utils::mcp::json& arguments) {
     return live_shaders::HandleDumpShaderTool(arguments, build_live_shaders_tool_context());

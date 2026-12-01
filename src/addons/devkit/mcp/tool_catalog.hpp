@@ -132,6 +132,25 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         },
     },
     {
+        "devkit_search_shaders",
+        {
+            .title = "Search Shaders",
+            .description = "Case-insensitively search disassembly text across tracked shaders and return matching shader metadata and lines.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"query", {.types = {"string"}}},
+                    {"stage", {.types = {"string"}}},
+                    {"maxResults", {.types = {"integer"}, .minimum = 1, .maximum = 1000}},
+                },
+                .required = {"query"},
+            },
+            .annotations = {
+                .read_only_hint = true,
+            },
+        },
+    },
+    {
         "devkit_set_tools_path",
         {
             .title = "Set Tools Path",

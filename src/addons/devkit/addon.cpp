@@ -3985,6 +3985,7 @@ void RegisterDevkitMcpTools(renodx::utils::mcp::Server& server) {
       .build_snapshot_tools_context = BuildSnapshotToolsContext,
       .build_shader_inspection_tool_context = []() { return devkit_shader_inspection::ToolContext{
                                                          .resolve_device_index = BuildResolveDeviceIndexCallback(),
+                                                         .list_shaders = BuildSnapshotToolsContext().list_shaders,
                                                          .get_shader_summary = BuildTrackedShaderSummaryForDevice,
                                                          .get_disassembly = BuildMcpShaderDisassemblySection,
                                                          .get_decompilation = BuildMcpShaderDecompilationSection,
