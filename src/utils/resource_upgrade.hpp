@@ -1449,6 +1449,34 @@ inline void OnInitResourceInfo(renodx::utils::resource::ResourceInfo* resource_i
 #endif
 }
 
+// Called under tracked-info access; OnAfterDestroy drains the scheduled objects
+// after that access ends. This does not destroy the original resource or view.
+inline void ReleaseResourceClone(utils::resource::ResourceInfo* info) {
+  for (const auto view : info->resource_view_handles) {
+    pending_resource_view_clone_states.push_back(view);
+  }
+  if (info->clone.handle != 0u) {
+    pending_resource_destroys.insert({.device = info->device, .resource = info->clone});
+  }
+  info->clone = {};
+  info->clone_desc = {};
+  info->clone_target = nullptr;
+  info->clone_enabled = false;
+  info->clone_can_deactivate = false;
+}
+
+inline void ReleaseResourceViewClone(utils::resource::ResourceViewInfo* info) {
+  if (info->clone.handle != 0u) {
+    pending_resource_view_destroys.insert({.device = info->device, .view = info->clone});
+  }
+  info->clone = {};
+  info->clone_resource = {};
+  info->clone_desc = {};
+  info->clone_target = nullptr;
+  info->clone_enabled = false;
+  info->clone_can_deactivate = false;
+}
+
 inline void OnDestroyResourceInfo(utils::resource::ResourceInfo* info) {
   if (!shared.IsEventHandler()) return;
 
@@ -1483,10 +1511,6 @@ inline void OnDestroyResourceInfo(utils::resource::ResourceInfo* info) {
     }
   }
 
-  for (const auto view_handle : info->resource_view_handles) {
-    pending_resource_view_clone_states.push_back(view_handle);
-  }
-
   if (!info->is_clone && info->fallback.handle != 0u) {
     pending_resource_destroys.insert({
         .device = info->device,
@@ -1494,33 +1518,7 @@ inline void OnDestroyResourceInfo(utils::resource::ResourceInfo* info) {
     });
   }
 
-  if (info->clone.handle != 0u) {
-#ifdef DEBUG_LEVEL_1
-    std::stringstream s;
-    s << "utils::resource::upgrade::OnDestroyResource(destroy cloned resource and views";
-    s << ", resource: " << PRINT_PTR(info->resource.handle);
-    s << ", clone: " << PRINT_PTR(info->clone.handle);
-    s << ")";
-    reshade::log::message(reshade::log::level::debug, s.str().c_str());
-#endif
-
-#ifdef DEBUG_LEVEL_0
-    if (info->proxy_resource.handle != 0u) {
-      std::stringstream s;
-      s << "utils::resource::upgrade::OnDestroyResource(destroy proxy resource";
-      s << ", resource: " << PRINT_PTR(info->resource.handle);
-      s << ", proxy: " << PRINT_PTR(info->proxy_resource.handle);
-      s << ")";
-      reshade::log::message(reshade::log::level::warning, s.str().c_str());
-    }
-#endif
-
-    // Device points to original device (may not be current)
-    pending_resource_destroys.insert({
-        .device = info->device,
-        .resource = info->clone,
-    });
-  }
+  ReleaseResourceClone(info);
 
   if (info->extra_vram != 0u) {
 #ifdef DEBUG_LEVEL_1
@@ -2505,23 +2503,11 @@ inline void OnDestroyResourceViewInfo(utils::resource::ResourceViewInfo* resourc
   if (!shared.IsEventHandler()) return;
 
 #ifdef DEBUG_LEVEL_2
-  bool is_swap_chain = false;
-  if (resource_view_info->original_resource.handle != 0u) {
-    utils::resource::GetResourceInfo(resource_view_info->original_resource, [&is_swap_chain](const utils::resource::ResourceInfo& info) {
-      is_swap_chain = info.is_swap_chain && !info.destroyed;
-    });
-  }
-  if (is_swap_chain) {
+  if (resource_view_info->is_swap_chain) {
     reshade::log::message(reshade::log::level::warning, "Destroyed swapchain RTV");
   }
 #endif
-  if (resource_view_info->clone.handle != 0u) {
-    assert(resource_view_info->device != nullptr);
-    pending_resource_view_destroys.insert({
-        .device = resource_view_info->device,
-        .view = resource_view_info->clone,
-    });
-  }
+  ReleaseResourceViewClone(resource_view_info);
 
   if (!resource_view_info->is_clone && resource_view_info->fallback.handle != 0u) {
     assert(resource_view_info->device != nullptr);
@@ -2537,10 +2523,13 @@ inline void OnAfterDestroy() {
   std::set<PendingResourceDestroyKey> resource_destroys;
   std::set<PendingResourceViewDestroyKey> resource_view_destroys;
   resource_view_clone_states.swap(pending_resource_view_clone_states);
+  for (const auto view : resource_view_clone_states) {
+    utils::resource::UpdateResourceViewInfo({view}, [](auto* info) {
+      ReleaseResourceViewClone(info);
+    });
+  }
   resource_destroys.swap(pending_resource_destroys);
   resource_view_destroys.swap(pending_resource_view_destroys);
-
-  UpdateResourceViewsCloneState(resource_view_clone_states, false, false);
 
   for (const auto& value : resource_view_destroys) {
     auto* device = value.device;
@@ -2548,19 +2537,9 @@ inline void OnAfterDestroy() {
     if (device == nullptr || view.handle == 0u) continue;
     const bool can_destroy_device_resources = CanDestroyResourcesForDevice(device);
 
-    bool should_destroy = false;
-    const auto found = utils::resource::UpdateResourceViewInfo(view, [&](utils::resource::ResourceViewInfo* info) {
-      if (info->destroyed) return;
-      if (info->device != nullptr && info->device != device) return;
-
-      if (info->device == nullptr) {
-        info->device = device;
-      }
-
-      info->destroyed = true;
-      should_destroy = true;
-    });
-    if ((!found || should_destroy) && can_destroy_device_resources) {
+    const auto result = utils::resource::TransitionResourceViewToDestroyed(device, view);
+    if ((result == utils::resource::DestroyTrackingResult::UNTRACKED ||
+         result == utils::resource::DestroyTrackingResult::DESTROYED) && can_destroy_device_resources) {
       device->destroy_resource_view(view);
     }
   }
@@ -2570,21 +2549,26 @@ inline void OnAfterDestroy() {
     if (device == nullptr || resource.handle == 0u) continue;
     const bool can_destroy_device_resources = CanDestroyResourcesForDevice(device);
 
-    bool should_destroy = false;
-    const auto found = utils::resource::UpdateResourceInfo(resource, [&](utils::resource::ResourceInfo* info) {
-      if (info->destroyed) return;
-      if (info->device != nullptr && info->device != device) return;
-
-      if (info->device == nullptr) {
-        info->device = device;
-      }
-
-      info->destroyed = true;
-      should_destroy = true;
-    });
-    if ((!found || should_destroy) && can_destroy_device_resources) {
+    const auto result = utils::resource::TransitionResourceToDestroyed(device, resource);
+    if ((result == utils::resource::DestroyTrackingResult::UNTRACKED ||
+         result == utils::resource::DestroyTrackingResult::DESTROYED) && can_destroy_device_resources) {
       device->destroy_resource(resource);
     }
+  }
+}
+
+// Call after retiring GPU use. Destroy clones and views, not their originals;
+// normal tracked destruction uses the same scheduling and observer notifications.
+inline void DestroyClone(reshade::api::resource original) {
+  bool released = false;
+  utils::resource::UpdateResourceInfo(original, [&](auto* info) {
+    if (info->destroyed || info->is_clone) return;
+    if (info->clone.handle == 0u && info->clone_target == nullptr) return;
+    ReleaseResourceClone(info);
+    released = true;
+  });
+  if (released) {
+    OnAfterDestroy();
   }
 }
 

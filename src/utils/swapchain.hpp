@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <d3d9.h>
 #include <dxgi1_6.h>
 #include <windows.h>
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include "./data.hpp"
 #include "./device.hpp"
 #include "./format.hpp"
+#include "./log.hpp"
 #include "./platform.hpp"
 #include "./resource.hpp"
 
@@ -36,6 +38,10 @@ struct __declspec(uuid("4721e307-0cf3-4293-b4a5-40d0a4e62544")) DeviceData {
   std::unordered_set<reshade::api::effect_runtime*> effect_runtimes;
   reshade::api::resource_desc back_buffer_desc;
   reshade::api::color_space current_color_space = reshade::api::color_space::unknown;
+};
+
+struct __declspec(uuid("273667fa-178e-4ce8-8c9c-81a9802d27ad")) SwapchainData {
+  uint32_t downstream_back_buffer_count = 0;
 };
 
 struct __declspec(uuid("3cf9a628-8518-4509-84c3-9fbe9a295212")) CommandListData {
@@ -588,6 +594,35 @@ static void OnDestroyDevice(reshade::api::device* device) {
 
 static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   auto* device = swapchain->get_device();
+  uint32_t back_buffer_count = 0;
+  if (device->get_api() == reshade::api::device_api::d3d9) {
+    D3DPRESENT_PARAMETERS params{};
+    const auto result = reinterpret_cast<IDirect3DSwapChain9*>(static_cast<uintptr_t>(swapchain->get_native()))->GetPresentParameters(&params);
+    if (FAILED(result)) {
+      renodx::utils::log::e("utils::swapchain::OnInitSwapchain(GetPresentParameters failed: hr=", log::AsHex(static_cast<uint32_t>(result)), ")");
+      assert(SUCCEEDED(result));
+      return;
+    }
+    back_buffer_count = params.BackBufferCount;
+  } else if (device->get_api() == reshade::api::device_api::d3d10
+             || device->get_api() == reshade::api::device_api::d3d11) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    const auto result = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(swapchain->get_native()))->GetDesc(&desc);
+    if (FAILED(result)) {
+      renodx::utils::log::e("utils::swapchain::OnInitSwapchain(GetDesc failed: hr=", log::AsHex(static_cast<uint32_t>(result)), ")");
+      assert(SUCCEEDED(result));
+      return;
+    }
+    back_buffer_count = desc.BufferCount;
+  } else {
+    back_buffer_count = swapchain->get_back_buffer_count();
+  }
+  auto* swapchain_data = platform::CreateSharedObject<SwapchainData>();
+  assert(swapchain_data != nullptr);
+  if (swapchain_data == nullptr) return;
+  swapchain_data->downstream_back_buffer_count = back_buffer_count;
+  swapchain->set_private_data(reinterpret_cast<const uint8_t*>(&__uuidof(SwapchainData)),
+                              reinterpret_cast<uintptr_t>(swapchain_data));
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
   const std::unique_lock lock(data->mutex);
@@ -596,6 +631,9 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
 }
 
 static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  auto* swapchain_data = data::Get<SwapchainData>(swapchain);
+  swapchain->set_private_data(reinterpret_cast<const uint8_t*>(&__uuidof(SwapchainData)), 0);
+  platform::DeleteSharedObject(swapchain_data);
   auto* device = swapchain->get_device();
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
@@ -806,6 +844,13 @@ static void OnPresent(
   last_time_point = now;
 }
 }  // namespace internal
+
+// This is the downstream swapchain count, after ReShade's swapchain changes.
+static std::optional<uint32_t> GetDownstreamBackBufferCount(reshade::api::swapchain* swapchain) {
+  const auto* data = data::Get<SwapchainData>(swapchain);
+  if (data == nullptr) return std::nullopt;
+  return data->downstream_back_buffer_count;
+}
 
 static void Use(DWORD fdw_reason) {
   renodx::utils::resource::Use(fdw_reason);

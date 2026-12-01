@@ -67,6 +67,7 @@
 #include "../../utils/state.hpp"
 #include "../../utils/string_view.hpp"
 #include "../../utils/swapchain.hpp"
+#include "../../utils/swapchain_handler.hpp"
 #include "../../utils/trace.hpp"
 #include "./formatting.hpp"
 #include "./mcp/device_selection.hpp"
@@ -1035,15 +1036,9 @@ bool setting_live_reload = false;
 uint32_t setting_nav_item = 0;
 uint32_t setting_device_proxy_output_mode = 2;
 
-enum class DeviceProxyHwndRoute : std::uint8_t {
-  SAME_HWND,
-  SEPARATE_HWND,
-};
-
 enum class DeviceProxyMode : std::uint8_t {
   NONE = 0u,
   CURRENT_WINDOW = 1u,
-  NEW_WINDOW = 2u,
 };
 
 DeviceProxyMode setting_device_proxy_mode = DeviceProxyMode::NONE;
@@ -1062,8 +1057,7 @@ bool g_device_proxy_disable_flip_bootstrap_pending = false;
 
 [[nodiscard]] bool IsSharedDeviceProxyActive() {
   return renodx::utils::device_proxy::shared.data != nullptr
-         && renodx::utils::device_proxy::shared.data->use_device_proxy.load(std::memory_order_relaxed)
-         && !renodx::utils::device_proxy::shared.data->remove_device_proxy.load(std::memory_order_relaxed);
+         && renodx::utils::device_proxy::IsProxyRuntimeAccessible();
 }
 
 // Tracks pending scroll-to-shader navigation in the snapshot pane.
@@ -1732,8 +1726,50 @@ struct DeviceProxyOutputModeConfig {
   return config;
 }
 
-void ApplyDeviceProxySettings() {
-  if (!IsDevkitDeviceProxyModeEnabled()) return;
+renodx::utils::swapchain::Handler device_proxy_handler;
+std::vector<std::uint8_t> device_proxy_active_vertex_shader;
+std::vector<std::uint8_t> device_proxy_active_pixel_shader;
+// Serialized with output recording/reset; renderers belong to this consumer.
+std::unordered_map<uint64_t,
+                   std::unordered_map<reshade::api::command_queue*,
+                                      std::unordered_map<reshade::api::command_list*,
+                                                         std::unique_ptr<renodx::utils::swapchain::Handler>>>>
+    device_proxy_renderers_by_back_buffer;
+reshade::api::swapchain* device_proxy_source_swapchain = nullptr;
+renodx::utils::resource::ResourceUpgradeInfo device_proxy_clone_target = {
+    .new_format = reshade::api::format::r16g16b16a16_float,
+    .use_resource_view_hot_swap = true,
+    .usage_set = static_cast<uint32_t>(reshade::api::resource_usage::shader_resource
+                                     | reshade::api::resource_usage::render_target),
+    .view_upgrades = renodx::utils::resource::VIEW_UPGRADES_RGBA16F,
+    .use_resource_view_cloning_and_upgrade = true,
+};
+
+void ResetDeviceProxyRenderers() {
+  renodx::utils::swapchain::Handler::DestroyRecordings(&device_proxy_renderers_by_back_buffer);
+}
+
+void PrepareDeviceProxySwapchainSource(reshade::api::swapchain* swapchain,
+                                     reshade::api::command_queue* queue = nullptr) {
+  if (!renodx::utils::device_proxy::IsSelectedHostSwapchain(swapchain)
+      || !renodx::utils::device_proxy::IsProxyRuntimeAccessible()
+      || !renodx::utils::bitwise::HasFlag(renodx::utils::device_proxy::shared.data->device_proxy_features.load(),
+                                         static_cast<uint32_t>(renodx::utils::device_proxy::DEVICE_PROXY_FEATURE_OUTPUT))
+      || renodx::utils::device_proxy::IsProxyDevice(swapchain->get_device())
+      || !renodx::utils::device_proxy::IsSwapchainHandlerSelected(&device_proxy_handler)) return;
+  device_proxy_source_swapchain = swapchain;
+  renodx::utils::swapchain::Handler::PrepareSourceClones(swapchain, queue, &device_proxy_clone_target);
+}
+
+void OnFinishDeviceProxyPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+  PrepareDeviceProxySwapchainSource(swapchain, queue);
+}
+
+bool ApplyDeviceProxySettings() {
+  if (!IsDevkitDeviceProxyModeEnabled()) {
+    renodx::utils::device_proxy::UnregisterSwapchainHandler(&device_proxy_handler);
+    return false;
+  }
 
   auto mode_config = ResolveDeviceProxyOutputModeConfig();
   reshade::api::format target_format = mode_config.target_format;
@@ -1748,6 +1784,7 @@ void ApplyDeviceProxySettings() {
   std::span<const std::uint8_t> vertex_shader = __swap_chain_proxy_vertex_shader_dx11;
   std::span<const std::uint8_t> pixel_shader = __swap_chain_proxy_pixel_shader_dx11;
   const char* shader_source = "embedded_dx11";
+  bool use_compiled_bytecode = false;
   if (setting_device_proxy_use_custom_shaders) {
     if (!setting_device_proxy_vertex_shader_blob.empty()
         && !setting_device_proxy_pixel_shader_blob.empty()) {
@@ -1757,6 +1794,7 @@ void ApplyDeviceProxySettings() {
       pixel_shader = std::span<const std::uint8_t>(
           setting_device_proxy_pixel_shader_blob.data(),
           setting_device_proxy_pixel_shader_blob.size());
+      use_compiled_bytecode = true;
       shader_source = "custom_fxc";
     } else {
       shader_source = "embedded_dx11_fallback";
@@ -1766,19 +1804,57 @@ void ApplyDeviceProxySettings() {
     }
   }
 
-  renodx::utils::draw::SwapchainProxyPass proxy_settings = {
+  renodx::utils::swapchain::HandlerSettings proxy_settings = {
       .vertex_shader = vertex_shader,
       .pixel_shader = pixel_shader,
       .expected_constant_buffer_index = -1,
       .expected_constant_buffer_space = 0,
       .revert_state = false,
-      .use_compatibility_mode = false,
-      .proxy_format = target_format,
       .shader_injection = nullptr,
       .shader_injection_size = 0u,
       .auto_device_flush = false,
   };
-  renodx::utils::device_proxy::SetProxySettings(proxy_settings);
+  device_proxy_clone_target.new_format = intermediate_format;
+  switch (intermediate_format) {
+    case reshade::api::format::r16g16b16a16_float:
+      device_proxy_clone_target.view_upgrades = renodx::utils::resource::VIEW_UPGRADES_RGBA16F;
+      break;
+    case reshade::api::format::r8g8b8a8_unorm:
+      device_proxy_clone_target.view_upgrades = renodx::utils::resource::VIEW_UPGRADES_RGBA8_UNORM;
+      break;
+    case reshade::api::format::r10g10b10a2_unorm:
+      device_proxy_clone_target.view_upgrades = renodx::utils::resource::VIEW_UPGRADES_R10G10B10A2_UNORM;
+      break;
+    default:
+      assert(false && "Unsupported DevKit intermediate format");
+      return false;
+  }
+  device_proxy_handler.reset_renderers = ResetDeviceProxyRenderers;
+  device_proxy_handler.release = [](reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+    device_proxy_handler.ReleaseSource(queue, swapchain, &device_proxy_source_swapchain);
+  };
+  device_proxy_handler.source = renodx::utils::swapchain::Handler::TryGetSource;
+  device_proxy_handler.output = [](reshade::api::command_list* commands,
+                                   reshade::api::command_queue* queue,
+                                   reshade::api::swapchain*,
+                                   reshade::api::resource source,
+                                   reshade::api::resource target,
+                                   const renodx::utils::swapchain::HandlerRecordingCompletion& completion) {
+    return device_proxy_handler.RenderOutput(&device_proxy_renderers_by_back_buffer[target.handle][queue][commands],
+                                             commands, source, target, completion);
+  };
+  if (!renodx::utils::device_proxy::RegisterSwapchainHandler(&device_proxy_handler, true)) return false;
+  // Registration retires the old renderers before replacing their bytecode.
+  if (use_compiled_bytecode) {
+    device_proxy_active_vertex_shader.assign(vertex_shader.begin(), vertex_shader.end());
+    device_proxy_active_pixel_shader.assign(pixel_shader.begin(), pixel_shader.end());
+    proxy_settings.vertex_shader = device_proxy_active_vertex_shader;
+    proxy_settings.pixel_shader = device_proxy_active_pixel_shader;
+  } else {
+    device_proxy_active_vertex_shader.clear();
+    device_proxy_active_pixel_shader.clear();
+  }
+  device_proxy_handler.settings = proxy_settings;
 
   std::stringstream s;
   s << "devkit::ApplyDeviceProxySettings(enabled="
@@ -1792,6 +1868,7 @@ void ApplyDeviceProxySettings() {
     << ", color_space=" << target_color_space
     << ")";
   reshade::log::message(reshade::log::level::info, s.str().c_str());
+  return true;
 }
 
 void MakeSelectionCurrent(SettingSelection selection) {
@@ -2104,288 +2181,36 @@ thread_local std::optional<reshade::api::swapchain_desc> pending_created_swapcha
          || present_mode == static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_DISCARD);
 }
 
-[[nodiscard]] DeviceProxyMode DeviceProxyModeFromConfig(uint32_t value) {
-  switch (value) {
-    case 1u:
-      return DeviceProxyMode::CURRENT_WINDOW;
-    case 2u:
-      return DeviceProxyMode::NEW_WINDOW;
-    default:
-      return DeviceProxyMode::NONE;
-  }
-}
 
 [[nodiscard]] const char* GetDeviceProxyModeText(DeviceProxyMode mode) {
   switch (mode) {
     case DeviceProxyMode::CURRENT_WINDOW:
       return "Current Window";
-    case DeviceProxyMode::NEW_WINDOW:
-      return "New Window";
     case DeviceProxyMode::NONE:
     default:
       return "None";
   }
 }
 
-[[nodiscard]] bool IsDeviceProxySeparateHwndForced(DeviceData* data) {
+[[nodiscard]] bool UsesFlipModelSwapchain(DeviceData* data) {
   return data != nullptr && data->primary_swapchain_is_flip;
 }
 
-[[nodiscard]] DeviceProxyHwndRoute ResolveRequiredDeviceProxyHwndRoute(DeviceData* data) {
-  if (IsDeviceProxySeparateHwndForced(data) || setting_device_proxy_mode != DeviceProxyMode::CURRENT_WINDOW) {
-    return DeviceProxyHwndRoute::SEPARATE_HWND;
-  }
-  return DeviceProxyHwndRoute::SAME_HWND;
-}
-
-HWND g_device_proxy_output_window = nullptr;
-DWORD g_device_proxy_output_window_thread_id = 0;
-bool g_device_proxy_output_window_class_registered = false;
 bool g_device_proxy_overlay_abort_requested = false;
-bool g_device_proxy_reenable_pending = false;
-std::optional<DeviceProxyHwndRoute> g_device_proxy_active_hwnd_route = std::nullopt;
-constexpr const wchar_t* DEVICE_PROXY_OUTPUT_WINDOW_CLASS_NAME = L"RenoDXDevkitDeviceProxyOutputWindow";
-
-LRESULT CALLBACK DeviceProxyOutputWindowProc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l_param) {
-  switch (message) {
-    case WM_CLOSE:
-      DestroyWindow(hwnd);
-      return 0;
-    case WM_DESTROY:
-      if (hwnd == g_device_proxy_output_window) {
-        g_device_proxy_output_window = nullptr;
-        g_device_proxy_output_window_thread_id = 0;
-      }
-      return 0;
-    default:
-      return DefWindowProcW(hwnd, message, w_param, l_param);
-  }
-}
-
-void DestroyDeviceProxyOutputWindow() {
-  renodx::utils::device_proxy::local_proxy_swapchain_hwnd_override = 0u;
-  if (g_device_proxy_output_window != nullptr) {
-    if (IsWindow(g_device_proxy_output_window) == FALSE) {
-      g_device_proxy_output_window = nullptr;
-      g_device_proxy_output_window_thread_id = 0;
-    } else {
-      const DWORD current_thread_id = GetCurrentThreadId();
-      DWORD window_thread_id = GetWindowThreadProcessId(g_device_proxy_output_window, nullptr);
-      if (window_thread_id == 0) {
-        window_thread_id = g_device_proxy_output_window_thread_id;
-      }
-
-      if (window_thread_id == current_thread_id || window_thread_id == 0) {
-        if (DestroyWindow(g_device_proxy_output_window) == 0) {
-          std::stringstream s;
-          s << "devkit::DestroyDeviceProxyOutputWindow(DestroyWindow failed, error=0x"
-            << std::hex << static_cast<uint32_t>(GetLastError()) << std::dec << ")";
-          reshade::log::message(reshade::log::level::warning, s.str().c_str());
-        } else {
-          g_device_proxy_output_window = nullptr;
-          g_device_proxy_output_window_thread_id = 0;
-        }
-      } else {
-        if (PostMessageW(g_device_proxy_output_window, WM_CLOSE, 0, 0) == 0) {
-          std::stringstream s;
-          s << "devkit::DestroyDeviceProxyOutputWindow(PostMessage WM_CLOSE failed, error=0x"
-            << std::hex << static_cast<uint32_t>(GetLastError()) << std::dec << ")";
-          reshade::log::message(reshade::log::level::warning, s.str().c_str());
-        }
-      }
-    }
-  }
-}
-
-void PumpDeviceProxyOutputWindowMessages() {
-  if (g_device_proxy_output_window == nullptr) return;
-  if (IsWindow(g_device_proxy_output_window) == FALSE) {
-    g_device_proxy_output_window = nullptr;
-    g_device_proxy_output_window_thread_id = 0;
-    return;
-  }
-
-  DWORD window_thread_id = GetWindowThreadProcessId(g_device_proxy_output_window, nullptr);
-  if (window_thread_id == 0) {
-    window_thread_id = g_device_proxy_output_window_thread_id;
-  }
-  if (window_thread_id != 0 && window_thread_id != GetCurrentThreadId()) return;
-
-  MSG msg = {};
-  while (PeekMessageW(&msg, g_device_proxy_output_window, 0u, 0u, PM_REMOVE) != 0) {
-    TranslateMessage(&msg);
-    DispatchMessageW(&msg);
-  }
-}
-
-[[nodiscard]] bool EnsureDeviceProxyOutputWindow(DeviceData* data) {
-  HWND source_hwnd = nullptr;
-  uint32_t width = 1280u;
-  uint32_t height = 720u;
-
-  if (data != nullptr) {
-    source_hwnd = data->primary_swapchain_hwnd;
-    if (data->primary_swapchain_desc.has_value()) {
-      const auto& desc = data->primary_swapchain_desc.value();
-      width = std::max(1u, desc.back_buffer.texture.width);
-      height = std::max(1u, desc.back_buffer.texture.height);
-    }
-  }
-
-  if (source_hwnd != nullptr && (data == nullptr || !data->primary_swapchain_desc.has_value())) {
-    RECT source_client_rect = {};
-    if (GetClientRect(source_hwnd, &source_client_rect) != 0) {
-      const LONG source_width = source_client_rect.right - source_client_rect.left;
-      const LONG source_height = source_client_rect.bottom - source_client_rect.top;
-      if (source_width > 0) width = static_cast<uint32_t>(source_width);
-      if (source_height > 0) height = static_cast<uint32_t>(source_height);
-    }
-  }
-
-  if (!g_device_proxy_output_window_class_registered) {
-    WNDCLASSEXW window_class = {};
-    window_class.cbSize = sizeof(window_class);
-    window_class.lpfnWndProc = DeviceProxyOutputWindowProc;
-    window_class.hInstance = GetModuleHandleW(nullptr);
-    window_class.lpszClassName = DEVICE_PROXY_OUTPUT_WINDOW_CLASS_NAME;
-
-    const ATOM class_atom = RegisterClassExW(&window_class);
-    if (class_atom == 0u && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-      std::stringstream s;
-      s << "devkit::EnsureDeviceProxyOutputWindow(RegisterClassExW failed, error=0x";
-      s << std::hex << static_cast<uint32_t>(GetLastError()) << std::dec << ")";
-      reshade::log::message(reshade::log::level::error, s.str().c_str());
-      return false;
-    }
-    g_device_proxy_output_window_class_registered = true;
-  }
-
-  RECT host_rect = {
-      100,
-      100,
-      100 + static_cast<LONG>(width),
-      100 + static_cast<LONG>(height),
-  };
-  if (source_hwnd != nullptr) {
-    (void)GetWindowRect(source_hwnd, &host_rect);
-  }
-  const int left = host_rect.left + 50;
-  const int top = host_rect.top + 50;
-
-  if (g_device_proxy_output_window != nullptr && IsWindow(g_device_proxy_output_window) == FALSE) {
-    g_device_proxy_output_window = nullptr;
-  }
-
-  if (g_device_proxy_output_window == nullptr) {
-    g_device_proxy_output_window = CreateWindowExW(
-        WS_EX_APPWINDOW,
-        DEVICE_PROXY_OUTPUT_WINDOW_CLASS_NAME,
-        L"RenoDX Device Proxy Output",
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-        left,
-        top,
-        static_cast<int>(width),
-        static_cast<int>(height),
-        nullptr,
-        nullptr,
-        GetModuleHandleW(nullptr),
-        nullptr);
-    if (g_device_proxy_output_window == nullptr) {
-      std::stringstream s;
-      s << "devkit::EnsureDeviceProxyOutputWindow(CreateWindowExW failed, error=0x";
-      s << std::hex << static_cast<uint32_t>(GetLastError()) << std::dec << ")";
-      reshade::log::message(reshade::log::level::error, s.str().c_str());
-      return false;
-    }
-    g_device_proxy_output_window_thread_id = GetWindowThreadProcessId(g_device_proxy_output_window, nullptr);
-  }
-
-  SetWindowPos(
-      g_device_proxy_output_window,
-      HWND_TOP,
-      left,
-      top,
-      static_cast<int>(width),
-      static_cast<int>(height),
-      SWP_SHOWWINDOW);
-  ShowWindow(g_device_proxy_output_window, SW_SHOW);
-  UpdateWindow(g_device_proxy_output_window);
-
-  return true;
-}
-
-[[nodiscard]] DeviceProxyHwndRoute ResolveEffectiveDeviceProxyHwndRoute(DeviceData* data) {
-  if (IsDevkitDeviceProxyModeEnabled() && IsSharedDeviceProxyActive() && g_device_proxy_active_hwnd_route.has_value()) {
-    return g_device_proxy_active_hwnd_route.value();
-  }
-  return ResolveRequiredDeviceProxyHwndRoute(data);
-}
+std::atomic_bool g_device_proxy_reenable_pending = false;
 
 [[nodiscard]] bool PrepareDeviceProxyActivation(DeviceData* data) {
-  const auto route = ResolveRequiredDeviceProxyHwndRoute(data);
-  renodx::utils::device_proxy::SetSameHwndNonFlipBootstrap(route == DeviceProxyHwndRoute::SAME_HWND);
-
-  if (route == DeviceProxyHwndRoute::SEPARATE_HWND) {
-    if (!EnsureDeviceProxyOutputWindow(data)) {
-      renodx::utils::device_proxy::local_proxy_swapchain_hwnd_override = 0u;
-      reshade::log::message(
-          reshade::log::level::error,
-          "devkit::PrepareDeviceProxyActivation(failed: required separate output window could not be created)");
-      g_device_proxy_active_hwnd_route.reset();
-      return false;
-    }
-    renodx::utils::device_proxy::local_proxy_swapchain_hwnd_override = reinterpret_cast<uintptr_t>(g_device_proxy_output_window);
-  } else {
-    DestroyDeviceProxyOutputWindow();
-    renodx::utils::device_proxy::local_proxy_swapchain_hwnd_override = 0u;
-  }
-
-  g_device_proxy_active_hwnd_route = route;
-  return true;
-}
-
-[[nodiscard]] bool UpdateDeviceProxyHwndOverride(DeviceData* data) {
-  if (!IsDevkitDeviceProxyModeEnabled() || !IsSharedDeviceProxyActive()) {
-    g_device_proxy_active_hwnd_route.reset();
-    DestroyDeviceProxyOutputWindow();
+  if (UsesFlipModelSwapchain(data)) {
+    reshade::log::message(reshade::log::level::warning,
+                          "devkit::PrepareDeviceProxyActivation(host swapchain uses flip presentation)");
     return false;
   }
-
-  const auto route = ResolveEffectiveDeviceProxyHwndRoute(data);
-  if (!g_device_proxy_active_hwnd_route.has_value()) {
-    g_device_proxy_active_hwnd_route = route;
-  }
-  renodx::utils::device_proxy::SetSameHwndNonFlipBootstrap(route == DeviceProxyHwndRoute::SAME_HWND);
-  if (route == DeviceProxyHwndRoute::SAME_HWND) {
-    DestroyDeviceProxyOutputWindow();
-    renodx::utils::device_proxy::local_proxy_swapchain_hwnd_override = 0u;
-    return true;
-  }
-
-  if (!EnsureDeviceProxyOutputWindow(data)) {
-    reshade::log::message(
-        reshade::log::level::warning,
-        "devkit::UpdateDeviceProxyHwndOverride(failed to ensure output window)");
-    renodx::utils::device_proxy::local_proxy_swapchain_hwnd_override = 0u;
-    return false;
-  }
-
-  renodx::utils::device_proxy::local_proxy_swapchain_hwnd_override = reinterpret_cast<uintptr_t>(g_device_proxy_output_window);
-
+  renodx::utils::device_proxy::SetSameHwndNonFlipBootstrap(true);
   return true;
 }
 
 std::shared_mutex device_data_list_mutex;
 std::vector<DeviceData*> device_data_list;
-
-[[nodiscard]] DeviceData* GetSelectedDeviceData() {
-  std::shared_lock lock(device_data_list_mutex);
-  if (device_data_list.empty()) return nullptr;
-  const uint32_t index = std::min<uint32_t>(
-      device_data_index.load(std::memory_order_relaxed),
-      static_cast<uint32_t>(device_data_list.size() - 1u));
-  return device_data_list[index];
-}
 
 [[nodiscard]] devkit_device_summary::DeviceSummary BuildDeviceSummary(size_t index, DeviceData* device_data, bool is_selected) {
   std::shared_lock device_lock(device_data->mutex);
@@ -4239,12 +4064,9 @@ void OnInitDevice(reshade::api::device* device) {
 
   if (g_device_proxy_dx9ex_bootstrap_pending && device->get_api() == reshade::api::device_api::d3d9) {
     const bool shared_proxy_was_active = IsSharedDeviceProxyActive();
-    const bool shared_proxy_was_requested =
-        renodx::utils::device_proxy::shared.data != nullptr
-        && renodx::utils::device_proxy::shared.data->use_device_proxy.load(std::memory_order_relaxed);
-    const bool shared_proxy_remove_was_pending =
-        renodx::utils::device_proxy::shared.data != nullptr
-        && renodx::utils::device_proxy::shared.data->remove_device_proxy.load(std::memory_order_relaxed);
+    const auto proxy_control = renodx::utils::device_proxy::CopyProxyControlState();
+    const bool shared_proxy_was_requested = proxy_control.use_device_proxy;
+    const bool shared_proxy_remove_was_pending = proxy_control.remove_device_proxy;
     g_device_proxy_dx9ex_bootstrap_pending = false;
 
     if (IsDevkitDeviceProxyModeEnabled() && !shared_proxy_was_requested) {
@@ -4282,9 +4104,6 @@ void OnDestroyDevice(reshade::api::device* device) {
   }
   auto* device_data = renodx::utils::data::Get<DeviceData>(device);
   if (device_data == nullptr) return;
-  if (GetSelectedDeviceData() == device_data) {
-    DestroyDeviceProxyOutputWindow();
-  }
   std::unique_lock list_lock(device_data_list_mutex);
   std::erase(device_data_list, device_data);
   if (device_data_list.empty()) {
@@ -4306,7 +4125,7 @@ bool OnCreateSwapchain(reshade::api::swapchain_desc& desc, void* hwnd) {
       || renodx::utils::device_proxy::IsCreatingProxySwapchain();
 
   if (g_device_proxy_disable_flip_bootstrap_pending
-      && renodx::utils::device::IsDirectX(device_api)
+      && (device_api == reshade::api::device_api::d3d10 || device_api == reshade::api::device_api::d3d11)
       && !is_proxy_internal_swapchain) {
     const auto old_present_mode = desc.present_mode;
     const auto old_present_flags = desc.present_flags;
@@ -4399,6 +4218,7 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
     tracked_desc.back_buffer_count = swapchain->get_back_buffer_count();
   }
 
+  PrepareDeviceProxySwapchainSource(swapchain);
   const bool is_flip = IsFlipSwapchainPresentMode(tracked_desc.present_mode);
   {
     const std::unique_lock lock(device_data->mutex);
@@ -4410,12 +4230,6 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
       device_data->primary_swapchain_hwnd = hwnd;
       device_data->primary_swapchain_is_flip = is_flip;
     }
-  }
-
-  if (renodx::utils::device_proxy::shared.data->use_device_proxy.load(std::memory_order_relaxed)
-      && !renodx::utils::device_proxy::shared.data->remove_device_proxy.load(std::memory_order_relaxed)
-      && GetSelectedDeviceData() == device_data) {
-    (void)UpdateDeviceProxyHwndOverride(device_data);
   }
 }
 
@@ -4436,12 +4250,6 @@ void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
       device_data->primary_swapchain_hwnd = nullptr;
       device_data->primary_swapchain_is_flip = false;
     }
-  }
-
-  if (renodx::utils::device_proxy::shared.data->use_device_proxy.load(std::memory_order_relaxed)
-      && !renodx::utils::device_proxy::shared.data->remove_device_proxy.load(std::memory_order_relaxed)
-      && GetSelectedDeviceData() == device_data) {
-    (void)UpdateDeviceProxyHwndOverride(device_data);
   }
 }
 
@@ -7957,11 +7765,8 @@ struct SettingsDeviceOption {
     {
       const bool shared_proxy_active = IsSharedDeviceProxyActive();
       const bool is_enabled = IsDevkitDeviceProxyModeEnabled() && shared_proxy_active;
-      const bool route_forced = IsDeviceProxySeparateHwndForced(data);
-      const auto active_route = ResolveEffectiveDeviceProxyHwndRoute(data);
-      const bool lock_mode_dropdown =
-          is_enabled
-          && active_route == DeviceProxyHwndRoute::SAME_HWND;
+      const bool route_forced = UsesFlipModelSwapchain(data);
+      const bool lock_mode_dropdown = (is_enabled || g_device_proxy_reenable_pending);
 
       DeviceProxyMode ui_mode = setting_device_proxy_mode;
 
@@ -7992,12 +7797,6 @@ struct SettingsDeviceOption {
           ImGui::EndDisabled();
         }
 
-        if (ImGui::Selectable(
-                GetDeviceProxyModeText(DeviceProxyMode::NEW_WINDOW),
-                mode_index == static_cast<int>(DeviceProxyMode::NEW_WINDOW))) {
-          mode_index = static_cast<int>(DeviceProxyMode::NEW_WINDOW);
-        }
-
         ImGui::EndCombo();
       }
 
@@ -8013,12 +7812,13 @@ struct SettingsDeviceOption {
       }
 
       const auto selected_mode =
-          static_cast<DeviceProxyMode>(std::clamp(mode_index, 0, 2));
+          static_cast<DeviceProxyMode>(std::clamp(mode_index, 0, 1));
 
       if (selected_mode != ui_mode) {
         setting_device_proxy_mode = selected_mode;
 
         if (selected_mode == DeviceProxyMode::NONE) {
+          renodx::utils::device_proxy::UnregisterSwapchainHandler(&device_proxy_handler);
           if (is_enabled) {
             renodx::utils::device_proxy::SetProxyRemovePending(true);
             g_device_proxy_reenable_pending = false;
@@ -8035,26 +7835,14 @@ struct SettingsDeviceOption {
             reshade::log::message(
                 reshade::log::level::warning,
                 "devkit::RenderDeviceProxySettings(rejected Current Window mode: host swapchain is flip)");
-            setting_device_proxy_mode = DeviceProxyMode::NEW_WINDOW;
+            setting_device_proxy_mode = DeviceProxyMode::NONE;
             changed = true;
             end_proxy_section();
             return pending_selected_device_data;
           }
 
-          if (is_enabled) {
-            renodx::utils::device_proxy::SetProxyRemovePending(true);
-            g_device_proxy_reenable_pending = true;
-            g_device_proxy_overlay_abort_requested = true;
-            std::stringstream s;
-            s << "devkit::RenderDeviceProxySettings(queued proxy teardown: reason=mode route change";
-            s << ", new_mode=" << GetDeviceProxyModeText(selected_mode);
-            s << ", reenable_pending=true)";
-            reshade::log::message(reshade::log::level::info, s.str().c_str());
-            end_proxy_section();
-            return pending_selected_device_data;
-          }
 
-          if (renodx::utils::device_proxy::shared.data->remove_device_proxy.load(std::memory_order_relaxed)) {
+          if (renodx::utils::device_proxy::CopyProxyControlState().remove_device_proxy) {
             g_device_proxy_reenable_pending = true;
             reshade::log::message(
                 reshade::log::level::info,
@@ -8064,11 +7852,11 @@ struct SettingsDeviceOption {
             return pending_selected_device_data;
           }
 
-          if (!PrepareDeviceProxyActivation(data)) {
+          if (!PrepareDeviceProxyActivation(data) || !ApplyDeviceProxySettings()) {
             renodx::utils::device_proxy::SetProxyRemovePending(false);
             renodx::utils::device_proxy::SetProxyEnabled(false);
             g_device_proxy_reenable_pending = false;
-            g_device_proxy_active_hwnd_route.reset();
+            setting_device_proxy_mode = DeviceProxyMode::NONE;
             changed = true;
             end_proxy_section();
             return pending_selected_device_data;
@@ -8084,16 +7872,7 @@ struct SettingsDeviceOption {
           renodx::utils::device_proxy::SetProxyRemovePending(false);
           renodx::utils::device_proxy::SetProxyEnabled(true);
           g_device_proxy_reenable_pending = false;
-          changed = true;
         }
-      }
-    }
-    {
-      bool wait_idle = renodx::utils::device_proxy::device_proxy_wait_idle_destination;
-      if (ImGui::Checkbox("Proxy Wait Idle", &wait_idle)) {
-        renodx::utils::device_proxy::device_proxy_wait_idle_destination = wait_idle;
-        reshade::set_config_value(nullptr, "renodx-dev", "SwapChainDeviceProxyProxyWaitIdle", wait_idle);
-        changed = true;
       }
     }
 
@@ -8102,19 +7881,8 @@ struct SettingsDeviceOption {
       int index = static_cast<int>(setting_device_proxy_output_mode);
       const char* labels[] = {"sRGB", "HDR10", "scRGB"};
       if (ImGui::Combo("Output Mode", &index, labels, IM_ARRAYSIZE(labels))) {
-        const bool was_active = IsDevkitDeviceProxyModeEnabled() && IsSharedDeviceProxyActive();
         setting_device_proxy_output_mode = static_cast<uint32_t>(std::clamp(index, 0, 2));
         reshade::set_config_value(nullptr, "renodx-dev", "SwapChainDeviceProxyOutputMode", setting_device_proxy_output_mode);
-        if (was_active) {
-          renodx::utils::device_proxy::SetProxyRemovePending(true);
-          g_device_proxy_reenable_pending = true;
-          const auto mode = ResolveDeviceProxyOutputModeConfig();
-          std::stringstream s;
-          s << "devkit::RenderDeviceProxySettings(queued proxy teardown: reason=output mode change";
-          s << ", new_mode=" << mode.output_mode_name;
-          s << ", reenable_pending=true)";
-          reshade::log::message(reshade::log::level::info, s.str().c_str());
-        }
         changed = true;
       }
     }
@@ -8160,8 +7928,13 @@ struct SettingsDeviceOption {
       ImGui::TextUnformatted("Using embedded proxy shaders.");
     }
 
-    if (changed) {
-      ApplyDeviceProxySettings();
+    if (changed && !g_device_proxy_reenable_pending) {
+      if (IsDevkitDeviceProxyModeEnabled() && IsSharedDeviceProxyActive()) {
+        renodx::utils::device_proxy::SetProxyRemovePending(true);
+        g_device_proxy_reenable_pending = true;
+      } else {
+        ApplyDeviceProxySettings();
+      }
     }
 
     end_proxy_section();
@@ -8242,11 +8015,9 @@ void RenderInfoPane(reshade::api::device* device, DeviceData* data) {
   }
 
   if (BeginSettingsSection("Swapchain Proxy")) {
-    const bool proxy_enabled =
-        renodx::utils::device_proxy::shared.data->use_device_proxy.load(std::memory_order_relaxed)
-        && !renodx::utils::device_proxy::shared.data->remove_device_proxy.load(std::memory_order_relaxed);
-    const bool proxy_teardown_pending =
-        renodx::utils::device_proxy::shared.data->remove_device_proxy.load(std::memory_order_relaxed);
+    const auto proxy_control = renodx::utils::device_proxy::CopyProxyControlState();
+    const bool proxy_teardown_pending = proxy_control.remove_device_proxy;
+    const bool proxy_enabled = proxy_control.use_device_proxy && !proxy_teardown_pending;
     const auto output_mode = ResolveDeviceProxyOutputModeConfig();
     const char* proxy_state = "Disabled";
     if (proxy_teardown_pending) {
@@ -8288,12 +8059,6 @@ void RenderInfoPane(reshade::api::device* device, DeviceData* data) {
     ImGui::Text(
         "Proxy Swapchain: %s",
         renodx::utils::device_proxy::proxy_swap_chain == nullptr ? "Not created" : "Ready");
-    ImGui::Text(
-        "Proxy HWND Override: %s",
-        FormatHandle(renodx::utils::device_proxy::local_proxy_swapchain_hwnd_override).c_str());
-    ImGui::Text(
-        "Proxy Output Window: %p",
-        g_device_proxy_output_window);
 
     EndSettingsSection();
   }
@@ -8869,12 +8634,6 @@ void InitializeUserSettings() {
       *value = temp;
     }
   }
-  {
-    bool temp = renodx::utils::device_proxy::device_proxy_wait_idle_destination;
-    if (reshade::get_config_value(nullptr, "renodx-dev", "SwapChainDeviceProxyProxyWaitIdle", temp)) {
-      renodx::utils::device_proxy::device_proxy_wait_idle_destination = temp;
-    }
-  }
   for (const auto& [key, value] : std::vector<std::pair<const char*, bool*>>({
            {"SwapChainDeviceProxyForceDX9Ex", &setting_device_proxy_force_dx9_ex},
            {"SwapChainDeviceProxyForceDisableFlip", &setting_device_proxy_force_disable_flip},
@@ -8897,15 +8656,8 @@ void InitializeUserSettings() {
     bool reset_persisted_mode = false;
     uint32_t temp = 0u;
     if (reshade::get_config_value(nullptr, "renodx-dev", "SwapChainDeviceProxyMode", temp)
-        && DeviceProxyModeFromConfig(temp) != DeviceProxyMode::NONE) {
+        && (temp == 1u || temp == 2u)) {
       reshade::set_config_value(nullptr, "renodx-dev", "SwapChainDeviceProxyMode", 0u);
-      reset_persisted_mode = true;
-    }
-
-    bool legacy_use_separate_hwnd = false;
-    if (reshade::get_config_value(nullptr, "renodx-dev", "SwapChainDeviceProxyUseSeparateHwnd", legacy_use_separate_hwnd)
-        && legacy_use_separate_hwnd) {
-      reshade::set_config_value(nullptr, "renodx-dev", "SwapChainDeviceProxyUseSeparateHwnd", false);
       reset_persisted_mode = true;
     }
 
@@ -9026,7 +8778,6 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
     RenderNavRail(device, data);
 
     ImGui::SameLine();
-    DeviceData* pending_proxy_device_data = nullptr;
 
     auto size_remaining = ImGui::GetContentRegionAvail().x;
 
@@ -9046,7 +8797,7 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
           RenderShaderDefinesPane(device, data);
           break;
         case 4:
-          pending_proxy_device_data = RenderSettingsPane(device, data, device_options, selected_device_index);
+          RenderSettingsPane(device, data, device_options, selected_device_index);
           break;
         case 5:
           RenderInfoPane(device, data);
@@ -9108,13 +8859,6 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
     }
     ImGui::EndChild();
 
-    if (pending_proxy_device_data != nullptr
-        && renodx::utils::device_proxy::shared.data->use_device_proxy.load(std::memory_order_relaxed)
-        && !renodx::utils::device_proxy::shared.data->remove_device_proxy.load(std::memory_order_relaxed)) {
-      data_lock.unlock();
-      std::unique_lock pending_data_lock(pending_proxy_device_data->mutex);
-      (void)UpdateDeviceProxyHwndOverride(pending_proxy_device_data);
-    }
   }
   ImGui::EndChild();
 }
@@ -9165,7 +8909,6 @@ void OnPresent(
   };
 
   EnsureDevkitMcpServerStarted();
-  PumpDeviceProxyOutputWindowMessages();
 
   if (auto* device_data = get_data(); device_data != nullptr) {
     uint32_t device_index = 0u;
@@ -9203,13 +8946,6 @@ void OnPresent(
         device_data);
   }
 
-  const bool has_stale_proxy_ui_state =
-      g_device_proxy_active_hwnd_route.has_value()
-      || g_device_proxy_output_window != nullptr;
-  if ((!IsDevkitDeviceProxyModeEnabled() || !IsSharedDeviceProxyActive()) && has_stale_proxy_ui_state) {
-    g_device_proxy_active_hwnd_route.reset();
-    DestroyDeviceProxyOutputWindow();
-  }
 
   if (setting_shader_defines_changed) {
     renodx::utils::shader::compiler::watcher::SetShaderDefines(setting_shader_defines);
@@ -9217,18 +8953,26 @@ void OnPresent(
     setting_shader_defines_changed = false;
   }
 
-  if (g_device_proxy_reenable_pending
-      && !renodx::utils::device_proxy::shared.data->remove_device_proxy.load(std::memory_order_relaxed)
-      && !renodx::utils::device_proxy::shared.data->use_device_proxy.load(std::memory_order_relaxed)) {
-    if (PrepareDeviceProxyActivation(get_data())) {
-      renodx::utils::device_proxy::SetProxyRemovePending(false);
-      renodx::utils::device_proxy::SetProxyEnabled(true);
-    } else {
-      reshade::log::message(
-          reshade::log::level::error,
-          "devkit::OnPresent(failed to re-enable device proxy after output mode change)");
+  if (g_device_proxy_reenable_pending.load(std::memory_order_acquire)) {
+    const auto proxy_control = renodx::utils::device_proxy::CopyProxyControlState();
+    const auto* const proxy_data = renodx::utils::device_proxy::shared.data;
+    const auto* const selected_host = (proxy_data == nullptr
+        ? nullptr
+        : proxy_data->selected_host_swapchain.load(std::memory_order_acquire));
+    if (!proxy_control.remove_device_proxy && !proxy_control.use_device_proxy
+        && (selected_host == nullptr || selected_host == swapchain)
+        && g_device_proxy_reenable_pending.exchange(false, std::memory_order_acq_rel)) {
+      if (PrepareDeviceProxyActivation(get_data()) && ApplyDeviceProxySettings()) {
+        renodx::utils::device_proxy::SetProxyRemovePending(false);
+        renodx::utils::device_proxy::SetProxyEnabled(true);
+      } else {
+        setting_device_proxy_mode = DeviceProxyMode::NONE;
+        renodx::utils::device_proxy::UnregisterSwapchainHandler(&device_proxy_handler);
+        reshade::log::message(
+            reshade::log::level::error,
+            "devkit::OnPresent(failed to re-enable device proxy after output mode change)");
+      }
     }
-    g_device_proxy_reenable_pending = false;
   }
 
   if (setting_live_reload) {
@@ -9347,6 +9091,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::shader::dump::Use(fdw_reason);
       renodx::utils::swapchain::Use(fdw_reason);
       renodx::utils::device_upgrade::Use(fdw_reason);
+      // DevKit can enable its shader/clone output policy after attachment.
+      renodx::utils::resource::upgrade::use_resource_cloning = true;
       renodx::utils::device_proxy::Use(fdw_reason);
       renodx::utils::resource::replace::Use(fdw_reason);
       renodx::utils::resource::replace::SetEnabled(true);
@@ -9375,12 +9121,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::execute_command_list>(OnExecuteCommandList);
       reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      reshade::register_event<reshade::addon_event::finish_present>(OnFinishDeviceProxyPresent);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
 
       reshade::register_overlay("RenoDX DevKit", OnRegisterOverlay);
 
       break;
     case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishDeviceProxyPresent);
+      renodx::utils::device_proxy::UnregisterSwapchainHandler(&device_proxy_handler);
       devkit_mcp_server_session::Stop(devkit_mcp_session);
 
       renodx::utils::trace::Use(fdw_reason);
@@ -9393,6 +9142,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::swapchain::Use(fdw_reason);
       renodx::utils::device_upgrade::Use(fdw_reason);
       renodx::utils::device_proxy::Use(fdw_reason);
+      renodx::utils::resource::upgrade::Use(fdw_reason);
       renodx::utils::resource::replace::Use(fdw_reason);
       renodx::utils::resource::replace::SetProvider({});
       renodx::utils::resource::Use(fdw_reason);

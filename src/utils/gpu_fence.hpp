@@ -1043,6 +1043,40 @@ class Fence {
                       backend);
   }
   [[nodiscard]] bool IsComplete(std::uint64_t value) const { return GetCompletedValue() >= value; }
+  // Wait for an accepted point, not queue idle. Submit/flush producer work first.
+  // False means an unsupported backend or a wait failure, not GPU retirement.
+  [[nodiscard]] bool WaitForCompletion(std::uint64_t value) const {
+    if (value == NO_SIGNAL) return true;
+    return std::visit([value](const auto& implementation) {
+      using Backend = std::decay_t<decltype(implementation)>;
+      if constexpr (std::is_same_v<Backend, std::unique_ptr<internal::D3D11Fence>>
+                    || std::is_same_v<Backend, std::unique_ptr<internal::D3D12Fence>>) {
+        const std::unique_ptr<void, decltype([](HANDLE event) { CloseHandle(event); })>
+            event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (event == nullptr) {
+          reshade::log::message(reshade::log::level::error,
+                                ("utils::gpu_fence completion event creation Win32 error=" + std::to_string(GetLastError())).c_str());
+          assert(false && "Completion event creation failed");
+          return false;
+        }
+        const auto result = implementation->fence->SetEventOnCompletion(value, event.get());
+        if (FAILED(result)) {
+          reshade::log::message(reshade::log::level::error,
+                                ("utils::gpu_fence completion registration HRESULT=" + std::to_string(result)).c_str());
+          assert(false && "Completion registration failed");
+          return false;
+        }
+        const auto wait_result = WaitForSingleObject(event.get(), INFINITE);
+        if (wait_result == WAIT_OBJECT_0) return true;
+        reshade::log::message(reshade::log::level::error,
+                              ("utils::gpu_fence completion event wait Win32 error=" + std::to_string(GetLastError())).c_str());
+        assert(false && "Completion event wait failed");
+        return false;
+      } else {
+        return false;
+      }
+    }, backend);
+  }
   [[nodiscard]] bool IsBusy() const {
     const auto completed = GetCompletedValue();
     return std::visit([completed](const auto& implementation) {

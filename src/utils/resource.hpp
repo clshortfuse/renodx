@@ -328,6 +328,9 @@ struct ResourceInfo {
   reshade::api::resource proxy_resource = {0u};
   std::optional<ResourceUploadSignature> initial_upload = std::nullopt;
   std::optional<ResourceUploadSignature> latest_upload = std::nullopt;
+  void* proxy_shared_resource_owner = nullptr;
+  uint64_t proxy_shared_resource_source = 0u;
+  void* proxy_shared_resource_record = nullptr;
 };
 
 struct ResourceViewInfo {
@@ -365,7 +368,7 @@ using CallbackList = cross_addon::vector<TypedCallback<T>>;
 using VoidCallback = void (*)();
 using VoidCallbackList = cross_addon::vector<VoidCallback>;
 
-struct __declspec(uuid("b5fdfd6a-cb13-4523-a499-e3b5e4759665")) SharedData {
+struct __declspec(uuid("0c9b4933-715f-4292-a724-7beaf682843c")) SharedData {
   ResourceInfoMap resource_infos;
   ResourceViewInfoMap resource_view_infos;
 
@@ -1053,57 +1056,77 @@ inline bool OnUpdateTextureRegion(
   return false;
 }
 
-// NOLINTNEXTLINE(misc-no-recursion)
-inline void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
-  if (resource.handle == 0) return;
+enum class DestroyTrackingResult : uint8_t {
+  UNTRACKED,
+  DESTROYED,
+  ALREADY_DESTROYED,
+  INVALID,
+};
 
-  bool should_run_after_destroy_callbacks = false;
+// Transitions tracking once and synchronously notifies destroy observers under
+// the entry lock, then after-destroy observers outside it. Does not release the
+// native resource. DESTROYED reports the tracking transition, not native release.
+// The caller keeps device alive throughout notification and native cleanup.
+[[nodiscard]] inline DestroyTrackingResult TransitionResourceToDestroyed(reshade::api::device* device, reshade::api::resource resource) {
+  if (resource.handle == 0 || device == nullptr) return DestroyTrackingResult::INVALID;
+
+  auto result = DestroyTrackingResult::ALREADY_DESTROYED;
   const auto found = UpdateResourceInfo(resource, [&](ResourceInfo* resource_info) {
-    if (resource_info->destroyed) {
-#ifdef DEBUG_LEVEL_0
-      if (resource_info->is_swap_chain) {
-        log::w("utils::resource::OnDestroyResource(Swap chain resource already destroyed: ",
-               log::AsPtr(resource.handle), ")");
-      } else {
-        log::w("utils::resource::OnDestroyResource(Resource already destroyed: ",
-               log::AsPtr(resource.handle), ")");
-
-        assert(!resource_info->destroyed);
-      }
-#endif
-      return;
-    }
+    if (resource_info->destroyed) return;
     if (resource_info->device != device) {
-      log::e("utils::resource::OnDestroyResource(Resource destroyed on different device: ",
+      log::e("utils::resource::TransitionResourceToDestroyed(Resource destroyed on different device: ",
              log::AsPtr(resource.handle), ")");
+          result = DestroyTrackingResult::INVALID;
       assert(resource_info->device == device);
+          return;
     }
     if (resource_info->resource.handle != resource.handle) {
-      log::e("utils::resource::OnDestroyResource(Resource handle mismatch: ",
+      log::e("utils::resource::TransitionResourceToDestroyed(Resource handle mismatch: ",
              log::AsPtr(resource.handle), " != ", log::AsPtr(resource_info->resource.handle), ")");
+          result = DestroyTrackingResult::INVALID;
       assert(resource_info->resource.handle == resource.handle);
       return;
     }
-    if (resource_info->is_clone) {
-      log::e("utils::resource::OnDestroyResource(Resource is a clone, cannot destroy directly: ",
-             log::AsPtr(resource.handle), ")");
-      assert(!resource_info->is_clone);
-      return;
-    }
-
-    // resource_info->device = device;
     resource_info->destroyed = true;
+    result = DestroyTrackingResult::DESTROYED;
     DispatchCallbacks<ResourceInfo, &SharedData::on_destroy_resource_info_callbacks>(resource_info);
-    should_run_after_destroy_callbacks = true;
   });
-  if (!found) {
-    log::e("utils::resource::OnDestroyResource(Resource not found for handle: ",
+  if (result == DestroyTrackingResult::DESTROYED) {
+    DispatchAfterDestroyCallbacks();
+  }
+  return (found ? result : DestroyTrackingResult::UNTRACKED);
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+inline void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
+  if (resource.handle == 0) return;
+  const auto result = TransitionResourceToDestroyed(device, resource);
+  if (result == DestroyTrackingResult::ALREADY_DESTROYED) {
+    // Vulkan can reuse an old tombstone for an object never memory-bound;
+    // ReShade emits no init_resource for that object's lifetime.
+    if (device->get_api() == reshade::api::device_api::vulkan) return;
+#ifdef DEBUG_LEVEL_0
+    log::w("utils::resource::OnDestroyResource(Resource already destroyed: ",
            log::AsPtr(resource.handle), ")");
-    assert(found);
+#endif
     return;
   }
-  if (should_run_after_destroy_callbacks) {
-    DispatchAfterDestroyCallbacks();
+  if (result == DestroyTrackingResult::UNTRACKED) {
+    // ReShade emits 'destroy_resource' for every Vulkan buffer/image, but only
+    // emits 'init_resource' after memory is bound. Resources created and
+    // destroyed without a memory bind therefore have no matching entry here.
+    if (device->get_api() == reshade::api::device_api::vulkan) return;
+
+    log::e("utils::resource::OnDestroyResource(Resource not found for handle: ",
+           log::AsPtr(resource.handle),
+           ", api: ", device->get_api(),
+           ", device: ", log::AsPtr(device),
+           ", native device: ", log::AsPtr(device->get_native()),
+           ", event handler: ", shared.IsEventHandler(),
+           ", tracked resources: ", shared.data->resource_infos.size(),
+           ")");
+    assert(false && "Untracked resource destruction");
+    return;
   }
 }
 
@@ -1309,40 +1332,52 @@ inline void OnInitResourceView(
   }
 }
 
-inline void OnDestroyResourceView(reshade::api::device* device, reshade::api::resource_view view) {
-  if (view.handle == 0u) return;
+// Same notification/locking contract as TransitionResourceToDestroyed. Removes the
+// original-resource view association after releasing the view entry lock.
+[[nodiscard]] inline DestroyTrackingResult TransitionResourceViewToDestroyed(reshade::api::device* device, reshade::api::resource_view view) {
+  if (view.handle == 0u || device == nullptr) return DestroyTrackingResult::INVALID;
 
-  bool should_run_after_destroy_callbacks = false;
+  auto result = DestroyTrackingResult::ALREADY_DESTROYED;
   reshade::api::resource original_resource = {0u};
   const auto found = UpdateResourceViewInfo(view, [&](ResourceViewInfo* resource_view_info) {
-    if (resource_view_info->destroyed) {
-      log::w("utils::resource::OnDestroyResourceView(Resource view already destroyed: ",
-             log::AsPtr(view.handle), ")");
-      return;
-    }
+    if (resource_view_info->destroyed) return;
 
-    if (resource_view_info->device == nullptr) {
-      resource_view_info->device = device;
+    if (resource_view_info->device != device || resource_view_info->view.handle != view.handle) {
+      log::e("utils::resource::TransitionResourceViewToDestroyed(Resource view ownership/handle mismatch: ",
+             log::AsPtr(view.handle), ")");
+      result = DestroyTrackingResult::INVALID;
+      assert(resource_view_info->device == device && resource_view_info->view.handle == view.handle);
+      return;
     }
     original_resource = resource_view_info->original_resource;
     resource_view_info->destroyed = true;
+    result = DestroyTrackingResult::DESTROYED;
     DispatchCallbacks<ResourceViewInfo, &SharedData::on_destroy_resource_view_info_callbacks>(resource_view_info);
-    should_run_after_destroy_callbacks = true;
     assert(resource_view_info->view.handle != 0u);
   });
-  if (!found) {
-    log::e("utils::resource::OnDestroyResourceView(Resource view not found for handle: ",
-           log::AsPtr(view.handle), ")");
-    assert(found);
-    return;
-  }
   if (original_resource.handle != 0u) {
     UpdateResourceInfo(original_resource, [&](ResourceInfo* resource_info) {
       resource_info->resource_view_handles.erase(view.handle);
     });
   }
-  if (should_run_after_destroy_callbacks) {
+  if (result == DestroyTrackingResult::DESTROYED) {
     DispatchAfterDestroyCallbacks();
+  }
+  return (found ? result : DestroyTrackingResult::UNTRACKED);
+}
+
+inline void OnDestroyResourceView(reshade::api::device* device, reshade::api::resource_view view) {
+  if (view.handle == 0u) return;
+  const auto result = TransitionResourceViewToDestroyed(device, view);
+  if (result == DestroyTrackingResult::ALREADY_DESTROYED) {
+    log::w("utils::resource::OnDestroyResourceView(Resource view already destroyed: ",
+           log::AsPtr(view.handle), ")");
+    return;
+  }
+  if (result == DestroyTrackingResult::UNTRACKED) {
+    log::e("utils::resource::OnDestroyResourceView(Resource view not found for handle: ",
+           log::AsPtr(view.handle), ")");
+    assert(false && "Untracked resource view destruction");
   }
 }
 
