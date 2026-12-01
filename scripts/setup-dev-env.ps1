@@ -5,7 +5,8 @@
 .DESCRIPTION
   Creates a local `bin` folder and downloads commonly required shader tool binaries
   (example: the DirectX Shader Compiler package with dxc.exe/dxcompiler.dll,
-  and Slang) into it if they're missing.
+  and Slang) into it if they're missing. Installs versioned NVIDIA Streamline
+  development/production runtime sets without replacing root DLLs or game links.
   Checks for the Windows 10/11 SDK and can optionally install it via winget.
 
 .PARAMETER Install
@@ -17,6 +18,7 @@
 
 .PARAMETER Tools
   Limits setup and status checks to the selected managed tools. The default is all managed tools.
+  Use 'streamline' to provision/check the pinned NVIDIA SDK runtime sets.
 
 .EXAMPLE
     .\setup-dev-env.ps1 -Install
@@ -27,8 +29,8 @@ param(
   [string]$Bin,
   [switch]$Install,
   [switch]$Update,
-  [ValidateSet('dxc', 'slang', 'glslang', 'spirv-tools', '3dmigoto')]
-  [string[]]$Tools = @('dxc', 'slang', 'glslang', 'spirv-tools', '3dmigoto')
+  [ValidateSet('dxc', 'slang', 'glslang', 'spirv-tools', '3dmigoto', 'streamline')]
+  [string[]]$Tools = @('dxc', 'slang', 'glslang', 'spirv-tools', '3dmigoto', 'streamline')
 )
 
 Set-StrictMode -Version Latest
@@ -78,7 +80,7 @@ foreach ($line in $toolVersionOutput) {
   }
 }
 
-foreach ($name in @('DXC', 'SLANG', 'GLSLANG', 'SPIRV_TOOLS', 'THREEDMIGOTO')) {
+foreach ($name in @('DXC', 'SLANG', 'GLSLANG', 'SPIRV_TOOLS', 'THREEDMIGOTO', 'STREAMLINE')) {
   if (-not $toolVersions.ContainsKey("RENODX_${name}_MIN_VERSION")) {
     throw "CMake did not export RENODX_${name}_MIN_VERSION from $toolVersionsPath"
   }
@@ -88,6 +90,7 @@ $script:DXC_VERSION = $toolVersions['RENODX_DXC_MIN_VERSION']
 $script:SLANG_VERSION = $toolVersions['RENODX_SLANG_MIN_VERSION']
 $script:GLSLANG_VERSION = $toolVersions['RENODX_GLSLANG_MIN_VERSION']
 $script:THREEDMIGOTO_VERSION = $toolVersions['RENODX_THREEDMIGOTO_MIN_VERSION']
+$script:STREAMLINE_VERSION = $toolVersions['RENODX_STREAMLINE_MIN_VERSION']
 $selectedTools = @($Tools | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
 
 $script:ResolvedToolDownloads = @{}
@@ -140,6 +143,19 @@ $toolDefinitions = @{
     PrimaryFile    = 'cmd_Decompiler.exe'
     VersionCommand = @('--version')
     VersionPattern = '([0-9]+(?:\.[0-9]+){2,3})'
+  }
+  'streamline' = @{
+    ProductName    = 'NVIDIA Streamline SDK (development/production runtimes)'
+    DesiredVersion = $script:STREAMLINE_VERSION
+    Url            = "https://github.com/NVIDIA-RTX/Streamline/releases/download/v$($script:STREAMLINE_VERSION)/streamline-sdk-v$($script:STREAMLINE_VERSION).zip"
+    PrimaryFile    = "streamline\$($script:STREAMLINE_VERSION)\manifest.json"
+    ExpectedFiles  = @("streamline\$($script:STREAMLINE_VERSION)\manifest.json") + @(
+      foreach ($variant in @('development', 'production')) {
+        foreach ($file in @('sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll')) {
+          "streamline\$($script:STREAMLINE_VERSION)\$variant\$file"
+        }
+      }
+    )
   }
 }
 
@@ -252,6 +268,9 @@ function Get-ToolProductName {
 function Get-ToolManagedFilesText {
   param([string]$Name)
 
+  if ($Name -eq 'streamline') {
+    return "streamline\$($script:STREAMLINE_VERSION)\development, production; manifest.json"
+  }
   return (@(Get-ToolExpectedFiles -Name $Name) -join ', ')
 }
 
@@ -321,7 +340,41 @@ function Get-ToolMissingFiles {
     if (-not (Test-Path (Join-Path $binDir $file))) { $missing += $file }
   }
 
-  return $missing
+  if ($Name -eq 'streamline') {
+    $tool = Get-ToolDefinition -Name $Name
+    $manifestPath = Join-Path $binDir $tool.PrimaryFile
+    if (Test-Path -LiteralPath $manifestPath) {
+      try {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($manifest.SDKVersion -ne $tool.DesiredVersion -or $manifest.SourceUrl -ne $tool.Url -or
+          $manifest.Architecture -ne 'x64' -or $manifest.ArchiveSHA256 -notmatch '^[0-9A-Fa-f]{64}$' -or
+          @($manifest.Files).Count -eq 0) {
+          throw 'Invalid SDK version or empty artifact inventory.'
+        }
+        foreach ($required in $tool.ExpectedFiles) {
+          if ($required -eq $tool.PrimaryFile) { continue }
+          $relativePath = $required.Substring("streamline\$($tool.DesiredVersion)\".Length).Replace('\', '/')
+          if ($relativePath -notin @($manifest.Files.Path)) { throw "Missing provenance for $relativePath" }
+        }
+        foreach ($artifact in $manifest.Files) {
+          if ($artifact.Path -notmatch '^(development|production)/[^/\\]+$') {
+            throw 'Invalid managed artifact path.'
+          }
+          $relativePath = "streamline\$($tool.DesiredVersion)\$($artifact.Path)"
+          $path = Join-Path $binDir $relativePath
+          if (!(Test-Path -LiteralPath $path)) {
+            $missing += $relativePath
+          } elseif ((Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $artifact.SHA256) {
+            $missing += "$relativePath (SHA-256 mismatch)"
+          }
+        }
+      } catch {
+        $missing += "$($tool.PrimaryFile) (invalid provenance: $($_.Exception.Message))"
+      }
+    }
+  }
+
+  return @($missing | Select-Object -Unique)
 }
 
 function Get-ToolStatusLine {
@@ -394,6 +447,24 @@ function Get-ToolInstalledVersionInfo {
   $primaryPath = Join-Path $binDir $tool.PrimaryFile
   if (-not (Test-Path $primaryPath)) { return $null }
 
+  # The SDK package version is independent of bundled DLSS DLL file versions.
+  if ($Name -eq 'streamline') {
+    try {
+      $manifest = Get-Content -LiteralPath $primaryPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+      $version = ConvertTo-VersionObject -Text $manifest.SDKVersion
+      if ($null -ne $version) {
+        return [pscustomobject]@{
+          Text = $manifest.SDKVersion
+          Version = $version
+          Source = 'managed SDK manifest'
+        }
+      }
+    } catch {
+      Write-Warn "Could not read Streamline SDK provenance: $($_.Exception.Message)"
+    }
+    return $null
+  }
+
   try {
     $versionInfo = (Get-Item $primaryPath).VersionInfo
     $fileVersion = ConvertTo-VersionObject -Text $versionInfo.FileVersion
@@ -462,6 +533,96 @@ function Install-ToolFromArchive {
       foreach ($file in @('spirv-as.exe', 'spirv-val.exe', 'spirv-dis.exe')) {
         Copy-Item -LiteralPath (Join-Path $temp "package\bin\$file") -Destination $binDir -Force -ErrorAction Stop
       }
+      return $true
+    }
+    if ($Name -eq 'streamline') {
+      $tool = Get-ToolDefinition -Name $Name
+      $packageRoot = Join-Path $binDir "streamline\$($tool.DesiredVersion)"
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+      $artifacts = @()
+      try {
+        foreach ($entry in $archive.Entries) {
+          if ($entry.FullName -notmatch '^bin/x64/(?:(development)/)?([A-Za-z0-9_][A-Za-z0-9_.-]*\.dll)$') { continue }
+          $variant = if ($Matches[1]) { 'development' } else { 'production' }
+          $relativePath = "$variant/$($Matches[2])"
+          $path = Join-Path $temp $relativePath
+          New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force -ErrorAction Stop | Out-Null
+          [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path, $false)
+          $versionInfo = (Get-Item -LiteralPath $path).VersionInfo
+          if ([System.IO.Path]::GetExtension($path) -ieq '.dll') {
+            $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($path))
+            try {
+              if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Not a PE binary: $relativePath" }
+              $reader.BaseStream.Position = 0x3C
+              $peOffset = $reader.ReadInt32()
+              $reader.BaseStream.Position = $peOffset
+              if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+                throw "Not an x64 PE binary: $relativePath"
+              }
+            } finally {
+              $reader.Dispose()
+            }
+          }
+          if ($entry.Name -ieq 'sl.interposer.dll') {
+            $version = [version]::new($versionInfo.FileMajorPart, $versionInfo.FileMinorPart,
+              $versionInfo.FileBuildPart, $versionInfo.FilePrivatePart)
+            $expectedVersion = [version]"$($tool.DesiredVersion).0"
+            if ($version -ne $expectedVersion -and $version -ne [version]$tool.DesiredVersion) {
+              throw "Streamline interposer version does not match SDK $($tool.DesiredVersion): $($versionInfo.FileVersion)"
+            }
+          }
+          $artifacts += [pscustomobject]@{
+            Path = $relativePath
+            ArchiveEntry = $entry.FullName
+            Variant = $variant
+            FileVersion = $versionInfo.FileVersion
+            ProductVersion = $versionInfo.ProductVersion
+            Size = $entry.Length
+            SHA256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash
+          }
+        }
+      } finally {
+        $archive.Dispose()
+      }
+      foreach ($required in $tool.ExpectedFiles) {
+        if ($required -eq $tool.PrimaryFile) { continue }
+        $relativePath = $required.Substring("streamline\$($tool.DesiredVersion)\".Length)
+        if (!(Test-Path -LiteralPath (Join-Path $temp $relativePath))) {
+          throw "SDK archive is missing required runtime: $relativePath"
+        }
+      }
+      $manifest = [ordered]@{
+        SDKVersion = $tool.DesiredVersion
+        SourceUrl = $tool.Url
+        ArchiveSHA256 = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256 -ErrorAction Stop).Hash
+        Architecture = 'x64'
+        Files = $artifacts
+      }
+      $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $temp 'manifest.json') -Encoding UTF8 -ErrorAction Stop
+      if (Test-Path -LiteralPath $packageRoot) {
+        # Never replace an existing runtime: other running games may use it.
+        # Repair missing artifacts only after checking all existing identities.
+        foreach ($artifact in $artifacts) {
+          $path = Join-Path $packageRoot $artifact.Path
+          if ((Test-Path -LiteralPath $path) -and (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $artifact.SHA256) {
+            throw "Existing managed runtime differs; not overwriting $path. Resolve the conflict before retrying."
+          }
+        }
+        foreach ($artifact in $artifacts) {
+          $path = Join-Path $packageRoot $artifact.Path
+          if (!(Test-Path -LiteralPath $path)) {
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force -ErrorAction Stop | Out-Null
+            Copy-Item -LiteralPath (Join-Path $temp $artifact.Path) -Destination $path -ErrorAction Stop
+          }
+        }
+        Copy-Item -LiteralPath (Join-Path $temp 'manifest.json') -Destination (Join-Path $packageRoot 'manifest.json') -Force -ErrorAction Stop
+      } else {
+        New-Item -ItemType Directory -Path (Split-Path $packageRoot -Parent) -Force -ErrorAction Stop | Out-Null
+        Move-Item -LiteralPath $temp -Destination $packageRoot -ErrorAction Stop
+      }
+      Write-Info "Streamline $($tool.DesiredVersion): development=$packageRoot\development; production=$packageRoot\production"
+      Write-Info "SDK provenance: $packageRoot\manifest.json (versions, archive SHA-256, artifact SHA-256)"
       return $true
     }
     Expand-Archive -Path $ArchivePath -DestinationPath $temp -Force
