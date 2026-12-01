@@ -28,6 +28,7 @@ struct ShaderInjectData {
   float processing_lut_sampling;
 
   float fx_bloom_strength;
+  float fx_bloom_type;
   float fx_sharpening_type;
   float fx_sharpening_strength;
   float fx_dither_strength;
@@ -62,6 +63,7 @@ cbuffer shader_injection : register(b13, space50) {
 #define PROCESSING_LUT_SAMPLING shader_injection.processing_lut_sampling
 
 #define FX_BLOOM_STRENGTH      shader_injection.fx_bloom_strength
+#define FX_BLOOM_TYPE          shader_injection.fx_bloom_type
 #define FX_SHARPENING_TYPE     shader_injection.fx_sharpening_type
 #define FX_SHARPENING_STRENGTH shader_injection.fx_sharpening_strength
 #define FX_DITHER_STRENGTH     shader_injection.fx_dither_strength

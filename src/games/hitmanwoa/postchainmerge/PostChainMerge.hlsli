@@ -2,6 +2,7 @@
 #define HITMANWOA_POSTCHAINMERGE_HLSLI
 
 #include "../common.hlsli"
+#include "../glare/bloom.hlsli"
 
 // Single source for the game's PostChainMerge[H][C][SD]<0|1|2> compute shaders, normal and VR. Variant files set:
 // POSTCHAINMERGE_HDR ("H"): HDR output.
@@ -56,7 +57,7 @@ cbuffer _cbPIP : register(b5) {
 SamplerState samplerPointClampNode : register(s0);
 SamplerState samplerLinearClampNode : register(s4);
 
-// The cbuffer holding vHDRParams and fRcpMappedWhitePoint, which both name alike.
+// The cbuffer holding vColorTint, vHDRParams and fRcpMappedWhitePoint; cbPIP and cbPostChainMerge name them alike.
 #define TONEMAP_CONSTANTS cbPIP
 #else
 struct S_cbPostChainMerge {
@@ -197,20 +198,35 @@ PixelSetup SetupPixel(uint3 dispatch_thread_id) {
 }
 #endif
 
-float3 SampleExposedScene(PixelSetup setup) {
+// The scene's linear light, before bloom, tint and exposure.
+float3 SampleScene(PixelSetup setup) {
 #if POSTCHAINMERGE_PIP
-  float4 scene = mapTPC0.SampleLevel(samplerPointClampNode, setup.uv, 0.f);
-  return (cbPIP.vColorTint * scene.rgb) * srvHDRAdaptationState[0].m_fAdaptedExposure;
+  return mapTPC0.SampleLevel(samplerPointClampNode, setup.uv, 0.f).rgb;
+#elif POSTCHAINMERGE_VR
+  return mapLinearLightTexture.SampleLevel(samplerLinearClampNode, float3(setup.scene_uv, float(setup.layer)), 0.f).rgb;
 #else
-#if POSTCHAINMERGE_VR
-  float4 scene = mapLinearLightTexture.SampleLevel(samplerLinearClampNode, float3(setup.scene_uv, float(setup.layer)), 0.f);
-#else
-  float4 scene = mapLinearLightTexture.SampleLevel(samplerLinearClampNode, setup.scene_uv, 0.f);
+  return mapLinearLightTexture.SampleLevel(samplerLinearClampNode, setup.scene_uv, 0.f).rgb;
 #endif
-  float4 glare = mapGlareTexture.SampleLevel(samplerLinearClampNode, setup.scene_uv, 0.f);
-  float exposure = srvHDRAdaptationState[0].m_fAdaptedExposure;
-  return ((((cbPostChainMerge.fGlareStrength * FX_BLOOM_STRENGTH) * glare.rgb) + scene.rgb) * cbPostChainMerge.vColorTint) * exposure;
+}
+
+#if !POSTCHAINMERGE_PIP
+// The game's bloom: the glare texture, scaled by fGlareStrength and Bloom Strength, added to the scene.
+float3 ApplyBloom(PixelSetup setup, float3 scene) {
+  float strength = cbPostChainMerge.fGlareStrength * FX_BLOOM_STRENGTH;
+  [branch]
+  if (FX_BLOOM_TYPE != 0.f) {
+    // Each pixel gives up what the Enhanced bright pass takes from it, and the glare returns that light plus the level's
+    // lens-flare ghosts and tinted streaks, read as a B-spline so the glow has no creases.
+    scene *= 1.f - (strength * BLOOM_SCATTER * ComputeBloomEdgeFade(setup.scene_uv));
+    return (strength * SampleBSpline(mapGlareTexture, samplerLinearClampNode, setup.scene_uv)) + scene;
+  }
+  return (strength * mapGlareTexture.SampleLevel(samplerLinearClampNode, setup.scene_uv, 0.f).rgb) + scene;
+}
 #endif
+
+// The game's color tint and adapted exposure.
+float3 ApplyExposure(float3 color) {
+  return (color * TONEMAP_CONSTANTS.vColorTint) * srvHDRAdaptationState[0].m_fAdaptedExposure;
 }
 
 #if POSTCHAINMERGE_HDR
@@ -350,9 +366,6 @@ float3 SampleColorGradingLUT(float3 color) {
   // The offsets center 0 and 1 on the edge texels.
   return srvColorCorrectionVolume.SampleLevel(samplerLinearClampNode, (lut_coord * 0.9375f) + 0.03125f, 0.f).rgb;
 }
-
-// The game's BT.709 luminance weights; renodx::color::y::from::BT709 derives its own, which differ in the last digits.
-static const float3 GAME_BT709_LUMINANCE = float3(0.2126f, 0.7152f, 0.0722f);
 
 // The game's SDR path from the tonemap curve on. Its output is sRGB-encoded; alpha, which only MergePIP writes, is the
 // graded luminance before dithering.
@@ -551,7 +564,14 @@ void main(
 #endif
 #endif
 
-  float3 exposed = SampleExposedScene(setup);
+  float3 scene = SampleScene(setup);
+#if POSTCHAINMERGE_PIP
+  // MergePIP has no bloom.
+  float3 bloomed_scene = scene;
+#else
+  float3 bloomed_scene = ApplyBloom(setup, scene);
+#endif
+  float3 exposed = ApplyExposure(bloomed_scene);
 
 #if POSTCHAINMERGE_HDR
   float4 output;

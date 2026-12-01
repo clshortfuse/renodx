@@ -242,10 +242,22 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Vanilla", "Enhanced"},
     },
     new renodx::utils::settings::Setting{
+        .key = "FxBloomType",
+        .binding = &shader_injection.fx_bloom_type,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Bloom Type",
+        .section = "Effects",
+        .tooltip = "Selects how the game's bloom is applied."
+                   "\nEnhanced scatters a share of every pixel's light the way a lens does and takes it from where it came from,"
+                   " so bloom spreads light instead of adding it.",
+        .labels = {"Vanilla", "Enhanced"},
+    },
+    new renodx::utils::settings::Setting{
         .key = "FxBloomStrength",
         .binding = &shader_injection.fx_bloom_strength,
         .default_value = 100.f,
-        .label = "Bloom",
+        .label = "Bloom Strength",
         .section = "Effects",
         .tooltip = "Adjusts the strength of the game's bloom.",
         .max = 100.f,
@@ -385,6 +397,7 @@ void OnPresetOff() {
       {"SDREOTFEmulation", 0.f},
       {"ColorGradeLUTScaling", 0.f},
       {"ProcessingLUTSampling", 0.f},
+      {"FxBloomType", 0.f},
       {"FxSharpeningType", 0.f},
       {"FxDitherStrength", 100.f},
   });

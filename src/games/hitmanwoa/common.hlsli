@@ -7,6 +7,9 @@
 // HDR_Resolve divides it out.
 static const float GAME_HDR_BRIGHTNESS_SCALE = 2.5f;
 
+// The game's BT.709 luminance weights; renodx::color::y::from::BT709 derives its own, which differ in the last digits.
+static const float3 GAME_BT709_LUMINANCE = float3(0.2126f, 0.7152f, 0.0722f);
+
 // The brightest the RenoDX output reaches in the post chain's units: peak brightness, or game brightness for SDR (3),
 // with UI brightness at GAME_HDR_BRIGHTNESS_SCALE. Inverted for the SDR EOTF emulation HDR_Resolve applies later.
 float ComputeRenoDXOutputPeak() {
