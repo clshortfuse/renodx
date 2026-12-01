@@ -358,11 +358,13 @@ inline std::ostream& operator<<(std::ostream& os, const reshade::api::format val
 
 inline std::ostream& operator<<(std::ostream& os, const reshade::api::pipeline_layout_param_type value) {
   switch (value) {
-    case reshade::api::pipeline_layout_param_type::push_constants:               return os << "push_constants";
-    case reshade::api::pipeline_layout_param_type::descriptor_table:             return os << "descriptor_table";
-    case reshade::api::pipeline_layout_param_type::push_descriptors:             return os << "push_descriptors";
-    case reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges: return os << "push_descriptors_with_ranges";
-    default:                                                                     return os << "unknown";
+    case reshade::api::pipeline_layout_param_type::push_constants:                        return os << "push_constants";
+    case reshade::api::pipeline_layout_param_type::descriptor_table:                      return os << "descriptor_table";
+    case reshade::api::pipeline_layout_param_type::descriptor_table_with_static_samplers: return os << "descriptor_table_with_static_samplers";
+    case reshade::api::pipeline_layout_param_type::push_descriptors:                      return os << "push_descriptors";
+    case reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges:           return os << "push_descriptors_with_ranges";
+    case reshade::api::pipeline_layout_param_type::push_descriptors_with_static_samplers:  return os << "push_descriptors_with_static_samplers";
+    default:                                                                              return os << "unknown";
   }
 }
 
