@@ -39,7 +39,7 @@ The Tone Mapper setting applies to HDR output only. SDR output always runs the g
   - LUT Scaling (`ApplyLUTScaling`) removes the lift the LUT adds to black. LUT Scaling Falloff sets, in stops, how fast that fades out above black.
   - LUT Strength mixes the finished grade with the ungraded color.
   - Saturation, Highlight Saturation and Dechroma work in BT.2020 and find highlights in the scene before tone mapping.
-  - Enhanced does the tone map, the grade upgrade and the SDR EOTF emulation in wider primaries (`BT709_TO_CUSTOM_PRIMARIES_MAT` in `common.hlsli`). Vanilla+ does them in BT.709.
+  - Enhanced does the tone map, the grade upgrade and the SDR EOTF emulation in custom primaries (`BT709_TO_CUSTOM_PRIMARIES_MAT` in `common.hlsli`). They are wider than BT.709, but the point is their tuning, which sets the hues and saturation the per-channel math produces. Vanilla+ does the same in BT.709.
 - **SDR**: the game's SDR chain shown in HDR, to see how a level looks in SDR.
 
 Every tone mapper but Vanilla then scales the image by Game Brightness over UI Brightness, multiplies it by 2.5, the scale the game draws its HDR UI at (`GAME_HDR_BRIGHTNESS_SCALE`), and clips each channel at the peak (`ComputeRenoDXOutputPeak`). HDR_Resolve divides the 2.5 back out.
