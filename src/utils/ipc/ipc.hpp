@@ -7,6 +7,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -29,6 +30,7 @@ namespace renodx::utils::ipc {
 using Payload = std::vector<uint8_t>;
 inline constexpr std::uint32_t DEFAULT_PIPE_BUFFER_SIZE = 64u * 1024u;
 inline constexpr std::uint32_t DEFAULT_MAX_MESSAGE_SIZE = 4u * 1024u * 1024u;
+inline constexpr std::uint32_t MAX_IO_OPERATION_SIZE = 16u * 1024u;
 // DACL:
 // - SYSTEM: full access
 // - Built-in Administrators: full access
@@ -211,13 +213,86 @@ inline void CloseHandleIfValid(HANDLE& handle) {
   handle = INVALID_HANDLE_VALUE;
 }
 
-inline bool WriteExact(HANDLE pipe, const void* data, std::size_t size) {
-  auto remaining = static_cast<DWORD>(size);
+class PipeConnection {
+ public:
+  explicit PipeConnection(HANDLE pipe_handle, bool is_server_end = false)
+      : pipe(pipe_handle), server_end(is_server_end) {}
+
+  PipeConnection(const PipeConnection&) = delete;
+  PipeConnection& operator=(const PipeConnection&) = delete;
+
+  ~PipeConnection() {
+    BeginClose();
+    CloseHandleIfValid(pipe);
+  }
+
+  void BeginClose() {
+    std::scoped_lock lock(operation_start_mutex);
+    if (closing) return;
+
+    closing = true;
+    if (pipe == INVALID_HANDLE_VALUE) return;
+
+    CancelIoEx(pipe, nullptr);
+    if (server_end) {
+      DisconnectNamedPipe(pipe);
+    }
+  }
+
+  void CancelPendingIo() {
+    std::scoped_lock lock(operation_start_mutex);
+    if (pipe != INVALID_HANDLE_VALUE) {
+      CancelIoEx(pipe, nullptr);
+    }
+  }
+
+  bool ExecuteOverlappedIo(
+      void* data,
+      DWORD size,
+      bool write,
+      DWORD* transferred) {
+    OVERLAPPED operation = {};
+    operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (operation.hEvent == nullptr) return false;
+
+    BOOL started = FALSE;
+    DWORD error = ERROR_OPERATION_ABORTED;
+    {
+      std::scoped_lock lock(operation_start_mutex);
+      if (!closing && pipe != INVALID_HANDLE_VALUE) {
+        started = write
+                      ? WriteFile(pipe, data, size, nullptr, &operation)
+                      : ReadFile(pipe, data, size, nullptr, &operation);
+        error = started != FALSE ? ERROR_SUCCESS : GetLastError();
+      }
+    }
+
+    bool succeeded = started != FALSE || error == ERROR_IO_PENDING;
+    if (succeeded) {
+      succeeded = GetOverlappedResult(pipe, &operation, transferred, TRUE) != FALSE;
+      error = succeeded ? ERROR_SUCCESS : GetLastError();
+    }
+
+    CloseHandle(operation.hEvent);
+    if (!succeeded) SetLastError(error);
+    return succeeded;
+  }
+
+ private:
+  HANDLE pipe = INVALID_HANDLE_VALUE;
+  bool server_end = false;
+  bool closing = false;
+  std::mutex operation_start_mutex;
+};
+
+inline bool WriteExact(PipeConnection& pipe, const void* data, std::size_t size) {
+  auto remaining = size;
   const auto* cursor = static_cast<const std::uint8_t*>(data);
 
   while (remaining > 0u) {
     DWORD written = 0u;
-    if (WriteFile(pipe, cursor, remaining, &written, nullptr) == 0) {
+    const auto operation_size = static_cast<DWORD>(std::min<std::size_t>(remaining, MAX_IO_OPERATION_SIZE));
+    if (!pipe.ExecuteOverlappedIo(const_cast<std::uint8_t*>(cursor), operation_size, true, &written)) {
       return false;
     }
     if (written == 0u) return false;
@@ -228,13 +303,14 @@ inline bool WriteExact(HANDLE pipe, const void* data, std::size_t size) {
   return true;
 }
 
-inline bool ReadExact(HANDLE pipe, void* data, std::size_t size) {
-  auto remaining = static_cast<DWORD>(size);
+inline bool ReadExact(PipeConnection& pipe, void* data, std::size_t size) {
+  auto remaining = size;
   auto* cursor = static_cast<std::uint8_t*>(data);
 
   while (remaining > 0u) {
     DWORD read = 0u;
-    if (ReadFile(pipe, cursor, remaining, &read, nullptr) == 0) {
+    const auto operation_size = static_cast<DWORD>(std::min<std::size_t>(remaining, MAX_IO_OPERATION_SIZE));
+    if (!pipe.ExecuteOverlappedIo(cursor, operation_size, false, &read)) {
       return false;
     }
     if (read == 0u) return false;
@@ -245,7 +321,7 @@ inline bool ReadExact(HANDLE pipe, void* data, std::size_t size) {
   return true;
 }
 
-inline bool SendMessage(HANDLE pipe, const Message& message) {
+inline bool SendMessage(PipeConnection& pipe, const Message& message) {
   auto name_size = message.name.size();
   auto payload_size = message.payload.size();
   if (name_size > UINT32_MAX || payload_size > UINT32_MAX) return false;
@@ -267,7 +343,7 @@ inline bool SendMessage(HANDLE pipe, const Message& message) {
   return true;
 }
 
-inline bool ReceiveMessage(HANDLE pipe, Message& message, std::uint32_t max_message_size) {
+inline bool ReceiveMessage(PipeConnection& pipe, Message& message, std::uint32_t max_message_size) {
   FrameHeader header = {};
   if (!ReadExact(pipe, &header, sizeof(header))) return false;
 
@@ -344,8 +420,11 @@ struct SecurityAttributesStorage {
 class Server {
  private:
   struct ConnectionState {
-    std::uint64_t id = 0u;
-    HANDLE pipe = INVALID_HANDLE_VALUE;
+    ConnectionState(std::uint64_t connection_id, HANDLE pipe_handle)
+        : id(connection_id), pipe(pipe_handle, true) {}
+
+    std::uint64_t id;
+    internal::PipeConnection pipe;
     mutable std::mutex write_mutex;
   };
 
@@ -400,28 +479,20 @@ class Server {
     stop_requested_ = true;
     state_condition_.notify_all();
 
-    HANDLE listener_pipe = INVALID_HANDLE_VALUE;
     std::vector<std::shared_ptr<ConnectionState>> connections;
     {
       std::scoped_lock lock(state_mutex_);
-      listener_pipe = listener_pipe_;
+      if (listener_pipe_ != INVALID_HANDLE_VALUE) {
+        CancelIoEx(listener_pipe_, nullptr);
+      }
       connections.reserve(connections_.size());
       for (const auto& [connection_id, connection] : connections_) {
         connections.push_back(connection);
       }
     }
 
-    if (listener_pipe != INVALID_HANDLE_VALUE) {
-      CancelIoEx(listener_pipe, nullptr);
-      DisconnectNamedPipe(listener_pipe);
-    }
-
     for (const auto& connection : connections) {
-      std::scoped_lock lock(connection->write_mutex);
-      if (connection->pipe != INVALID_HANDLE_VALUE) {
-        CancelIoEx(connection->pipe, nullptr);
-        DisconnectNamedPipe(connection->pipe);
-      }
+      connection->pipe.BeginClose();
     }
 
     if (worker_thread_.joinable()) {
@@ -510,7 +581,7 @@ class Server {
 
       HANDLE pipe = CreateNamedPipeW(
           pipe_name_.c_str(),
-          PIPE_ACCESS_DUPLEX,
+          PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
           PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
           max_instances_,
           output_buffer_size_,
@@ -523,14 +594,28 @@ class Server {
         break;
       }
 
-      {
-        std::scoped_lock lock(state_mutex_);
-        listener_pipe_ = pipe;
+      OVERLAPPED connect_operation = {};
+      connect_operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      bool connected = false;
+      DWORD connect_error = connect_operation.hEvent != nullptr ? ERROR_OPERATION_ABORTED : GetLastError();
+      if (connect_operation.hEvent != nullptr) {
+        {
+          std::scoped_lock lock(state_mutex_);
+          if (!stop_requested_) {
+            listener_pipe_ = pipe;
+            connected = ConnectNamedPipe(pipe, &connect_operation) != FALSE;
+            connect_error = connected ? ERROR_SUCCESS : GetLastError();
+          }
+        }
+        if (!connected && connect_error == ERROR_IO_PENDING) {
+          DWORD transferred = 0u;
+          connected = GetOverlappedResult(pipe, &connect_operation, &transferred, TRUE) != FALSE;
+          connect_error = connected ? ERROR_SUCCESS : GetLastError();
+        } else if (connect_error == ERROR_PIPE_CONNECTED) {
+          connected = true;
+        }
+        CloseHandle(connect_operation.hEvent);
       }
-
-      const auto connect_result = ConnectNamedPipe(pipe, nullptr);
-      const auto connect_error = connect_result != FALSE ? ERROR_SUCCESS : GetLastError();
-      const bool connected = connect_result != FALSE || connect_error == ERROR_PIPE_CONNECTED;
       {
         std::scoped_lock lock(state_mutex_);
         if (listener_pipe_ == pipe) {
@@ -552,9 +637,9 @@ class Server {
         break;
       }
 
-      auto connection = std::make_shared<ConnectionState>();
-      connection->id = next_connection_id_.fetch_add(1u, std::memory_order_relaxed);
-      connection->pipe = pipe;
+      auto connection = std::make_shared<ConnectionState>(
+          next_connection_id_.fetch_add(1u, std::memory_order_relaxed),
+          pipe);
       {
         std::scoped_lock lock(state_mutex_);
         connections_[connection->id] = connection;
@@ -632,12 +717,7 @@ class Server {
 
   static void CloseConnection(const std::shared_ptr<ConnectionState>& connection) {
     if (connection == nullptr) return;
-
-    std::scoped_lock lock(connection->write_mutex);
-    if (connection->pipe != INVALID_HANDLE_VALUE) {
-      DisconnectNamedPipe(connection->pipe);
-      internal::CloseHandleIfValid(connection->pipe);
-    }
+    connection->pipe.BeginClose();
   }
 
   bool SendToConnection(std::uint64_t connection_id, const Message& message) {
@@ -655,8 +735,7 @@ class Server {
   static bool SendToConnection(const std::shared_ptr<ConnectionState>& connection, const Message& message) {
     if (connection == nullptr) return false;
 
-    std::scoped_lock lock(connection->write_mutex);
-    if (connection->pipe == INVALID_HANDLE_VALUE) return false;
+    std::scoped_lock write_lock(connection->write_mutex);
     return internal::SendMessage(connection->pipe, message);
   }
 
@@ -716,36 +795,52 @@ class Client {
   }
 
   void Disconnect() {
-    std::scoped_lock lock(mutex_);
-    ResetConnectionLocked();
+    std::shared_ptr<internal::PipeConnection> connection;
+    {
+      std::scoped_lock lock(state_mutex_);
+      connection = std::move(connection_);
+      pipe_name_.clear();
+    }
+    if (connection != nullptr) {
+      connection->BeginClose();
+    }
   }
 
   [[nodiscard]] bool IsConnected() const {
-    std::scoped_lock lock(mutex_);
-    return pipe_ != INVALID_HANDLE_VALUE;
+    std::scoped_lock lock(state_mutex_);
+    return connection_ != nullptr;
   }
 
   [[nodiscard]] std::wstring GetPipeName() const {
-    std::scoped_lock lock(mutex_);
+    std::scoped_lock lock(state_mutex_);
     return pipe_name_;
   }
 
   [[nodiscard]] std::optional<DWORD> GetLastErrorCode() const {
-    std::scoped_lock lock(mutex_);
+    std::scoped_lock lock(state_mutex_);
     return last_error_code_;
   }
 
   [[nodiscard]] std::string GetLastErrorMessage() const {
-    std::scoped_lock lock(mutex_);
+    std::scoped_lock lock(state_mutex_);
     return last_error_message_;
   }
 
+  void CancelPendingIo() {
+    auto connection = GetConnection();
+    if (connection != nullptr) {
+      connection->CancelPendingIo();
+    }
+  }
+
   bool Send(const Message& message) {
-    std::scoped_lock lock(mutex_);
-    if (pipe_ == INVALID_HANDLE_VALUE) return false;
-    if (internal::SendMessage(pipe_, message)) return true;
-    SetLastErrorLocked(GetLastError());
-    ResetConnectionLocked();
+    std::scoped_lock send_lock(send_mutex_);
+    auto connection = GetConnection();
+    if (connection == nullptr) return false;
+    if (internal::SendMessage(*connection, message)) return true;
+
+    const auto error = GetLastError();
+    CloseFailedConnection(connection, error);
     return false;
   }
 
@@ -762,27 +857,16 @@ class Client {
   }
 
   std::optional<Message> Receive(std::uint32_t max_message_size = DEFAULT_MAX_MESSAGE_SIZE) {
-    std::scoped_lock lock(mutex_);
-    if (pipe_ == INVALID_HANDLE_VALUE) return std::nullopt;
-
-    Message message = {};
-    if (!internal::ReceiveMessage(pipe_, message, max_message_size)) {
-      auto error = GetLastError();
-      if (error == ERROR_SUCCESS) {
-        error = ERROR_INVALID_DATA;
-      }
-      SetLastErrorLocked(error);
-      ResetConnectionLocked();
-      return std::nullopt;
-    }
-    return message;
+    std::scoped_lock receive_lock(receive_mutex_);
+    return ReceiveLocked(max_message_size);
   }
 
   bool Request(const Message& request, Message& response, std::uint32_t max_message_size = DEFAULT_MAX_MESSAGE_SIZE) {
     if (request.kind != MessageKind::REQUEST) return false;
+    std::scoped_lock receive_lock(receive_mutex_);
     if (!Send(request)) return false;
 
-    auto received = Receive(max_message_size);
+    auto received = ReceiveLocked(max_message_size);
     if (!received.has_value()) return false;
     if (received->kind != MessageKind::RESPONSE) return false;
     if (received->id != request.id) return false;
@@ -802,7 +886,7 @@ class Client {
         0,
         nullptr,
         OPEN_EXISTING,
-        0,
+        FILE_FLAG_OVERLAPPED,
         nullptr);
 
     auto last_error = pipe == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
@@ -815,7 +899,7 @@ class Client {
             0,
             nullptr,
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_OVERLAPPED,
             nullptr);
         last_error = pipe == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
       } else {
@@ -824,25 +908,61 @@ class Client {
     }
 
     if (pipe == INVALID_HANDLE_VALUE) {
-      std::scoped_lock lock(mutex_);
+      std::scoped_lock lock(state_mutex_);
       pipe_name_.clear();
       SetLastErrorLocked(last_error);
       return false;
     }
 
-    std::scoped_lock lock(mutex_);
-    pipe_ = pipe;
-    pipe_name_ = std::move(normalized_pipe_name);
-    ClearLastErrorLocked();
+    auto connection = std::make_shared<internal::PipeConnection>(pipe);
+    std::shared_ptr<internal::PipeConnection> previous_connection;
+    {
+      std::scoped_lock lock(state_mutex_);
+      previous_connection = std::exchange(connection_, std::move(connection));
+      pipe_name_ = std::move(normalized_pipe_name);
+      ClearLastErrorLocked();
+    }
+    if (previous_connection != nullptr) {
+      previous_connection->BeginClose();
+    }
     return true;
   }
 
-  void ResetConnectionLocked() {
-    if (pipe_ != INVALID_HANDLE_VALUE) {
-      CancelIoEx(pipe_, nullptr);
-      internal::CloseHandleIfValid(pipe_);
+  [[nodiscard]] std::shared_ptr<internal::PipeConnection> GetConnection() const {
+    std::scoped_lock lock(state_mutex_);
+    return connection_;
+  }
+
+  std::optional<Message> ReceiveLocked(std::uint32_t max_message_size) {
+    auto connection = GetConnection();
+    if (connection == nullptr) return std::nullopt;
+
+    Message message = {};
+    if (internal::ReceiveMessage(*connection, message, max_message_size)) {
+      return message;
     }
-    pipe_name_.clear();
+
+    auto error = GetLastError();
+    if (error == ERROR_SUCCESS) {
+      error = ERROR_INVALID_DATA;
+    }
+    CloseFailedConnection(connection, error);
+    return std::nullopt;
+  }
+
+  void CloseFailedConnection(
+      const std::shared_ptr<internal::PipeConnection>& failed_connection,
+      DWORD error) {
+    std::shared_ptr<internal::PipeConnection> connection;
+    {
+      std::scoped_lock lock(state_mutex_);
+      if (connection_ != failed_connection) return;
+
+      SetLastErrorLocked(error);
+      connection = std::move(connection_);
+      pipe_name_.clear();
+    }
+    connection->BeginClose();
   }
 
   void ClearLastErrorLocked() {
@@ -855,8 +975,10 @@ class Client {
     last_error_message_ = internal::FormatSystemMessage(error);
   }
 
-  mutable std::mutex mutex_;
-  HANDLE pipe_ = INVALID_HANDLE_VALUE;
+  mutable std::mutex state_mutex_;
+  std::mutex receive_mutex_;
+  std::mutex send_mutex_;
+  std::shared_ptr<internal::PipeConnection> connection_;
   std::wstring pipe_name_;
   std::optional<DWORD> last_error_code_;
   std::string last_error_message_;
