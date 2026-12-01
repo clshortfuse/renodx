@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <limits>
 #include <optional>
 #include <ranges>
 #include <shared_mutex>
@@ -869,8 +870,12 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
 }
 
 inline bool IsUploadSignatureTrackable(const reshade::api::resource_desc& desc) {
-  if (desc.type != reshade::api::resource_type::texture_2d) return false;
+  if (desc.type != reshade::api::resource_type::texture_2d
+      && desc.type != reshade::api::resource_type::texture_3d) {
+    return false;
+  }
   if (desc.texture.width == 0u || desc.texture.height == 0u) return false;
+  if (desc.type == reshade::api::resource_type::texture_3d && desc.texture.depth_or_layers == 0u) return false;
   return true;
 }
 
@@ -885,7 +890,9 @@ inline bool IsFullSubresourceUpdate(
   const auto level = subresource % levels;
   const auto width = std::max<uint32_t>(desc.texture.width >> level, 1u);
   const auto height = std::max<uint32_t>(desc.texture.height >> level, 1u);
-  const auto depth = 1u;
+  const auto depth = desc.type == reshade::api::resource_type::texture_3d
+                         ? std::max<uint32_t>(desc.texture.depth_or_layers >> level, 1u)
+                         : 1u;
 
   return static_cast<uint32_t>(box->left) == 0u
          && static_cast<uint32_t>(box->top) == 0u
@@ -912,7 +919,9 @@ inline std::optional<ResourceUploadSignature> BuildUploadSignature(
   const auto level = subresource % levels;
   const auto width = std::max<uint32_t>(desc.texture.width >> level, 1u);
   const auto height = std::max<uint32_t>(desc.texture.height >> level, 1u);
-  const auto depth_or_layers = 1u;
+  const auto depth_or_layers = desc.type == reshade::api::resource_type::texture_3d
+                                   ? std::max<uint32_t>(desc.texture.depth_or_layers >> level, 1u)
+                                   : 1u;
   const auto row_pitch = data.row_pitch != 0u
                              ? data.row_pitch
                              : reshade::api::format_row_pitch(desc.texture.format, width);
@@ -920,18 +929,29 @@ inline std::optional<ResourceUploadSignature> BuildUploadSignature(
                                ? data.slice_pitch
                                : reshade::api::format_slice_pitch(desc.texture.format, row_pitch, height);
   if (slice_pitch == 0u) return std::nullopt;
+  uint64_t source_size = slice_pitch;
+  if (desc.type == reshade::api::resource_type::texture_3d) {
+    const auto row_size = reshade::api::format_row_pitch(desc.texture.format, width);
+    const auto row_count = reshade::api::format_slice_pitch(desc.texture.format, 1u, height);
+    if (row_size == 0u || row_size > row_pitch) return std::nullopt;
+    // The final row and slice need not have trailing allocation padding.
+    const auto slice_span = static_cast<uint64_t>(row_count - 1u) * row_pitch + row_size;
+    if (slice_span > slice_pitch) return std::nullopt;
+    source_size = static_cast<uint64_t>(depth_or_layers - 1u) * slice_pitch + slice_span;
+    if (source_size > std::numeric_limits<size_t>::max()) return std::nullopt;
+  }
 
   return ResourceUploadSignature{
       .source = source,
       .subresource = subresource,
-      .crc32 = utils::hash::ComputeCRC32(static_cast<const uint8_t*>(data.data), slice_pitch),
+      .crc32 = utils::hash::ComputeCRC32(static_cast<const uint8_t*>(data.data), static_cast<size_t>(source_size)),
       .format = desc.texture.format,
       .width = width,
       .height = height,
       .depth_or_layers = depth_or_layers,
       .row_pitch = row_pitch,
       .slice_pitch = slice_pitch,
-      .source_size = slice_pitch,
+      .source_size = source_size,
       .full_update = full_update,
   };
 }

@@ -87,6 +87,8 @@ Default devkit folder layout under the ReShade base path:
 `boot/` is scanned and decoded at devkit startup so matching `initial_data` uploads can be replaced immediately.
 If boot assets are found, devkit texture replacement is enabled automatically.
 Texture replacement lookup checks `live` first, then the decoded `boot` cache.
+When upload tracking is enabled, DevKit can also report signatures for complete
+3D texture uploads. Texture replacement itself remains limited to 2D textures.
 
 ## 4. Recommended investigation loop
 
