@@ -1045,8 +1045,8 @@ static sl::Result Hooked_slSetTag(const sl::ViewportHandle& viewport, const sl::
       copy_tags_until(i);
 
       rewritten_resources[rewritten_resource_count] = sl::Resource(tag.resource->type, redirected_native, tag.resource->state);
-      auto new_sl_resource_tag = sl::ResourceTag(&rewritten_resources[rewritten_resource_count++], tag.type, tag.lifecycle, &tag.extent);
-      rewritten_tags[i] = new_sl_resource_tag;
+      rewritten_tags[i] = tag;
+      rewritten_tags[i].resource = &rewritten_resources[rewritten_resource_count++];
       last_written_tag_index = i + 1u;
     }
   }
@@ -1237,8 +1237,8 @@ static sl::Result Hooked_slSetTagForFrame(const sl::FrameToken& frame, const sl:
       copy_tags_until(i);
 
       rewritten_resources[rewritten_resource_count] = sl::Resource(tag.resource->type, redirected_native, tag.resource->state);
-      auto new_sl_resource_tag = sl::ResourceTag(&rewritten_resources[rewritten_resource_count++], tag.type, tag.lifecycle, &tag.extent);
-      rewritten_tags[i] = new_sl_resource_tag;
+      rewritten_tags[i] = tag;
+      rewritten_tags[i].resource = &rewritten_resources[rewritten_resource_count++];
       last_written_tag_index = i + 1u;
     }
   }
