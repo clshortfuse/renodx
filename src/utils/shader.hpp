@@ -884,6 +884,10 @@ static void OnInitPipeline(
       {pipeline_info->shader_details.data(), pipeline_info->shader_details.size()},
       {pipeline_info->replaced_shader_subobject_indexes.data(), pipeline_info->replaced_shader_subobject_indexes.size()});
 
+  // Identity is available without bytecode caching and may outlive the live record.
+  details.subobject_shaders.assign(
+      pipeline_info->shader_details.begin(), pipeline_info->shader_details.end());
+
   if (pipeline::internal::shared.data->cache_subobjects && subobject_count != 0u) {
     reshade::api::pipeline_subobject* subobjects_clone = renodx::utils::pipeline::ClonePipelineSubObjects(subobjects, subobject_count);
 
@@ -891,15 +895,6 @@ static void OnInitPipeline(
     details.subobjects.assign(
         subobjects_clone,
         subobjects_clone + subobject_count);
-
-    // The shader bytecode cache may outlive the pipeline's live identity record.
-    for (const auto& identity : pipeline_info->shader_details) {
-      details.subobject_shaders.push_back({
-          .subobject_index = identity.subobject_index,
-          .shader_hash = identity.shader_hash,
-          .stage = identity.stage,
-      });
-    }
 
     delete[] subobjects_clone;
   }
