@@ -702,10 +702,11 @@ inline void OnBindRenderTargetsAndDepthStencil(
     reshade::api::resource_view dsv) {
   auto* cmd_list_data = renodx::utils::data::Get<CommandListData>(cmd_list);
   if (cmd_list_data == nullptr) return;
-  const bool found_swapchain_rtv = false;
+  cmd_list_data->has_swapchain_render_target_dirty = true;
   if (count != 0) {
     cmd_list_data->current_render_targets.assign(rtvs, rtvs + count);
-    cmd_list_data->has_swapchain_render_target_dirty = true;
+  } else {
+    cmd_list_data->current_render_targets.clear();
   }
   cmd_list_data->current_depth_stencil = dsv;
 }
