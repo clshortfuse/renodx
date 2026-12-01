@@ -48,20 +48,23 @@ template <class T>
 std::optional<std::string> GetD3DNameW(T* obj) {
   if (obj == nullptr) return std::nullopt;
 
-  char data[128] = {};
+  wchar_t data[1024] = {};
   UINT size = sizeof(data);
   try {
     if (obj->GetPrivateData(D3D_DEBUG_OBJECT_NAME_W_GUID, &size, data) == S_OK) {
-      if (size > 0) {
-        const std::wstring object_name{reinterpret_cast<wchar_t*>(data), static_cast<::std::size_t>(size - 1)};  // subtract 1 to exclude the null terminator
-        size_t output_size = object_name.length() + 1;                                                           // +1 for null terminator
-        auto output_string = std::make_unique<char[]>(output_size);
-        size_t chars_converted = 0;
-        auto ret = wcstombs_s(&chars_converted, output_string.get(), output_size, object_name.c_str(), object_name.length());
-
-        // wide-character-string-to-multibyte-string_safe
-        if (ret == S_OK && chars_converted > 0) {
-          return std::string(output_string.get());
+      if (size > 0 && size <= sizeof(data) && size % sizeof(wchar_t) == 0) {
+        auto count = static_cast<int>(size / sizeof(wchar_t));
+        while (count > 0 && data[count - 1] == L'\0') {
+          --count;
+        }
+        const auto output_size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data, count,
+                                                    nullptr, 0, nullptr, nullptr);
+        if (output_size > 0) {
+          std::string output(output_size, '\0');
+          if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data, count,
+                                  output.data(), output_size, nullptr, nullptr) == output_size) {
+            return output;
+          }
         }
       }
     }
