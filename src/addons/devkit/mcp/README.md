@@ -202,3 +202,7 @@ Response additions:
 - `bridgeInfo` contains `name`, `title`, `version`, and when available `sourceDateEpoch` and `buildTimestampUtc`.
 - `serverInfo` contains the same fields for the connected devkit backend.
 - Agents can compare `version` and optionally `sourceDateEpoch` or `buildTimestampUtc` to detect an older bridge or backend.
+
+## Snapshot graph
+
+`devkit_get_snapshot_graph` returns Mermaid source for recorded draws, shaders and resource bindings. Set `includeUnusedBindings` to keep bindings not referenced by a reflected shader, or `includeReadOnlyResources` to include shader reads of resources with no recorded output binding. Edges describe captured bindings and clear/copy commands, not proof of execution or per-pixel access.

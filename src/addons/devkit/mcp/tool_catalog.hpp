@@ -241,6 +241,23 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         },
     },
     {
+        "devkit_get_snapshot_graph",
+        {
+            .title = "Get Snapshot Graph",
+            .description = "Build a Mermaid flowchart of the selected device's current snapshot, deduplicating shared shaders and resources while tracing shader bindings, render targets, depth/stencil, and copies.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"includeUnusedBindings", {.types = {"boolean"}}},
+                    {"includeReadOnlyResources", {.types = {"boolean"}}},
+                },
+            },
+            .annotations = {
+                .read_only_hint = true,
+            },
+        },
+    },
+    {
         "devkit_analyze_resource",
         {
             .title = "Analyze Resource",

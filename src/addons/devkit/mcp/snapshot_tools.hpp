@@ -25,6 +25,7 @@
 #include "device_selection.hpp"
 #include "draw_summary.hpp"
 #include "shader_summary.hpp"
+#include "./snapshot_graph.hpp"
 #include "snapshot_summary.hpp"
 
 namespace renodx::addons::devkit::mcp::snapshot_tools {
@@ -51,6 +52,7 @@ struct ToolContext {
   std::function<std::vector<draw_summary::DrawSummary>(std::uint32_t device_index)> list_draws;
   std::function<draw_summary::DrawSummary(std::uint32_t device_index, std::uint32_t draw_index)> get_draw;
   std::function<snapshot_summary::SnapshotSummary(std::uint32_t device_index)> build_snapshot_summary;
+  std::function<snapshot_graph::Result(std::uint32_t, snapshot_graph::Options)> build_snapshot_graph;
   std::function<ToolResult(std::uint32_t device_index)> queue_snapshot;
 };
 
@@ -420,6 +422,33 @@ inline ToolResult HandleGetDrawTool(const json& arguments, const ToolContext& co
   return ToolResult{
       .text = text,
       .structured_content = result,
+  };
+}
+
+inline ToolResult HandleGetSnapshotGraphTool(const json& arguments, const ToolContext& context) {
+  const auto device_index = internal::ResolveDeviceIndex(arguments, context);
+  const auto include_unused_bindings =
+      mcp_arguments::GetOptional<bool>(arguments, "includeUnusedBindings").value_or(false);
+  const auto include_read_only_resources =
+      mcp_arguments::GetOptional<bool>(arguments, "includeReadOnlyResources").value_or(false);
+  const auto result = context.build_snapshot_graph(
+      device_index,
+      snapshot_graph::Options{
+          .include_unused_bindings = include_unused_bindings,
+          .include_read_only_resources = include_read_only_resources,
+      });
+  json structured_content = result;
+  structured_content["deviceIndex"] = device_index;
+  structured_content["includeUnusedBindings"] = include_unused_bindings;
+  structured_content["includeReadOnlyResources"] = include_read_only_resources;
+  return ToolResult{
+      .text = std::format(
+          "Built a Mermaid snapshot graph for device #{} with {} draw, {} shader, and {} resource node(s).",
+          device_index,
+          result.draw_nodes,
+          result.shader_nodes,
+          result.resource_nodes),
+      .structured_content = std::move(structured_content),
   };
 }
 

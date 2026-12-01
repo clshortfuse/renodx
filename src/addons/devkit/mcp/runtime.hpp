@@ -101,6 +101,10 @@ inline void RegisterTools(renodx::utils::mcp::Server& server, const Registration
                                         const renodx::utils::mcp::json& arguments) {
     return snapshot_tools::HandleGetDrawTool(arguments, build_snapshot_tools_context());
   });
+  register_tool("devkit_get_snapshot_graph", [build_snapshot_tools_context = context.build_snapshot_tools_context](
+                                                   const renodx::utils::mcp::json& arguments) {
+    return snapshot_tools::HandleGetSnapshotGraphTool(arguments, build_snapshot_tools_context());
+  });
   register_tool("devkit_analyze_resource", [build_analyze_resource_tool_context = context.build_analyze_resource_tool_context](
                                                const renodx::utils::mcp::json& arguments) {
     return resource_analysis::HandleAnalyzeResourceTool(arguments, build_analyze_resource_tool_context());

@@ -81,6 +81,7 @@
 #include "./mcp/server_session.hpp"
 #include "./mcp/shader_inspection.hpp"
 #include "./mcp/shader_summary.hpp"
+#include "./mcp/snapshot_graph.hpp"
 #include "./mcp/snapshot_tools.hpp"
 #include "./mcp/texture_replace.hpp"
 #include "./tools_path.hpp"
@@ -100,6 +101,7 @@ namespace devkit_draw_summary = renodx::addons::devkit::mcp::draw_summary;
 namespace devkit_shader_inspection = renodx::addons::devkit::mcp::shader_inspection;
 namespace devkit_shader_summary = renodx::addons::devkit::mcp::shader_summary;
 namespace devkit_live_shaders = renodx::addons::devkit::mcp::live_shaders;
+namespace devkit_snapshot_graph = renodx::addons::devkit::mcp::snapshot_graph;
 namespace devkit_mcp_runtime = renodx::addons::devkit::mcp::runtime;
 namespace devkit_mcp_server_session = renodx::addons::devkit::mcp::server_session;
 namespace devkit_snapshot_tools = renodx::addons::devkit::mcp::snapshot_tools;
@@ -3946,6 +3948,22 @@ void ProcessPendingLiveShaderRequests(
             .snapshot_rows = device_data->snapshot_rows.size(),
             .snapshot_rows_valid = device_data->snapshot_rows_valid,
         }; },
+      .build_snapshot_graph = [](uint32_t device_index, devkit_snapshot_graph::Options options) {
+        std::vector<devkit_draw_summary::DrawSummary> draws;
+        {
+          std::shared_lock list_lock(device_data_list_mutex);
+          if (device_index >= device_data_list.size()) {
+            throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+          }
+          auto* data = device_data_list[device_index];
+          std::shared_lock device_lock(data->mutex);
+          draws.reserve(data->draw_details_list.size());
+          for (std::size_t index = 0u; index < data->draw_details_list.size(); ++index) {
+            draws.push_back(BuildDrawSummary(index, data->draw_details_list[index], true));
+          }
+        }
+        return devkit_snapshot_graph::Build(draws, options);
+      },
       .queue_snapshot = [](uint32_t device_index) {
         std::shared_lock list_lock(device_data_list_mutex);
         if (device_index >= device_data_list.size()) {
