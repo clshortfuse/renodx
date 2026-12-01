@@ -75,6 +75,7 @@
 #include "./mcp/draw_summary.hpp"
 #include "./mcp/live_shaders.hpp"
 #include "./mcp/resource_analysis.hpp"
+#include "./mcp/resource_history.hpp"
 #include "./mcp/resource_clone.hpp"
 #include "./mcp/resource_view_summary.hpp"
 #include "./mcp/runtime.hpp"
@@ -3948,6 +3949,99 @@ void ProcessPendingLiveShaderRequests(
             .snapshot_rows = device_data->snapshot_rows.size(),
             .snapshot_rows_valid = device_data->snapshot_rows_valid,
         }; },
+      .get_resource_history = [](uint32_t device_index, uint64_t resource_handle) {
+        using renodx::addons::devkit::mcp::resource_history::Event;
+        std::shared_lock list_lock(device_data_list_mutex);
+        if (device_index >= device_data_list.size()) {
+          throw std::runtime_error(std::format("Device #{} is not available.", device_index));
+        }
+        auto* data = device_data_list[device_index];
+        std::shared_lock device_lock(data->mutex);
+        std::vector<Event> events;
+        for (std::size_t index = 0u; index < data->draw_details_list.size(); ++index) {
+          const auto& draw = data->draw_details_list[index];
+          std::optional<devkit_draw_summary::DrawSummary> summary;
+          const auto get_summary = [&]() -> const devkit_draw_summary::DrawSummary& {
+            if (!summary.has_value()) {
+              summary = BuildDrawSummary(index, draw, false);
+            }
+            return *summary;
+          };
+          const auto add_event = [&](std::string binding, std::string access,
+                                     const ResourceViewDetails* view, json metadata,
+                                     std::optional<uint32_t> slot = std::nullopt,
+                                     std::optional<uint32_t> space = std::nullopt,
+                                     bool used = false) {
+            const auto& row = get_summary();
+            metadata["submissionOrder"] = draw.submission_order;
+            metadata["commandListDrawIndex"] = draw.cmd_list_draw_index;
+            if (view != nullptr && !metadata.contains("resourceView")) {
+              metadata["resourceView"] = BuildResourceViewSummary(*view);
+            }
+            events.push_back({
+                .draw_index = index,
+                .method = row.method,
+                .binding = std::move(binding),
+                .access = std::move(access),
+                .slot = slot,
+                .space = space,
+                .resource_view_handle = (view == nullptr ? std::nullopt
+                                                         : std::optional<std::string>(FormatHandle(view->resource_view.handle))),
+                .used_by_active_shader = used,
+                .shader_hashes = row.shader_hashes,
+                .metadata = std::move(metadata),
+            });
+          };
+          for (const auto& [slot_space, view] : draw.srv_binds) {
+            if (view.resource.handle != resource_handle) continue;
+            const auto& [slot, space] = slot_space;
+            const bool used = IsResourceBindUsedByShader(draw.resource_binds, ResourceBind::BindType::SRV, slot, space);
+            if (draw.resource_binds.has_value() && !used) continue;
+            add_event("SRV", "read", &view, json::object(), slot, space, used);
+          }
+          for (const auto& [slot_space, view] : draw.uav_binds) {
+            if (view.resource.handle != resource_handle) continue;
+            const auto& [slot, space] = slot_space;
+            const bool used = IsResourceBindUsedByShader(draw.resource_binds, ResourceBind::BindType::UAV, slot, space);
+            if (draw.resource_binds.has_value() && !used) continue;
+            add_event("UAV", "readWrite", &view, json::object(), slot, space, used);
+          }
+          for (const auto& [slot, view] : draw.render_targets) {
+            if (view.resource.handle == resource_handle) {
+              add_event("RTV", "write", &view, json::object(), slot);
+            }
+          }
+          if (draw.depth_stencil.has_value() && draw.depth_stencil->resource.handle == resource_handle) {
+            const auto& row = get_summary();
+            json metadata = {{"resourceView", *row.depth_stencil}};
+            std::string access = "attachment";
+            if (!draw.depth_clear.is_null()) {
+              metadata["clear"] = draw.depth_clear;
+              metadata["accessScope"] = "depthStencil";
+              access = "write";
+            } else if (row.depth_state.has_value()) {
+              metadata["depthState"] = *row.depth_state;
+              metadata["accessScope"] = "depth";
+              const auto& depth = *row.depth_state;
+              if (depth.depth_enable == false) {
+                access = "none";
+              } else if (depth.depth_enable == true && depth.depth_write_enable == false) {
+                access = "read";
+              } else if (depth.depth_enable == true && depth.depth_write_enable == true) {
+                access = "readWrite";
+              }
+            }
+            add_event("DSV", std::move(access), &*draw.depth_stencil, std::move(metadata));
+          }
+          if (draw.copy_source.handle == resource_handle) {
+            add_event("CopySource", "read", nullptr, {{"destinationHandle", FormatHandle(draw.copy_destination.handle)}});
+          }
+          if (draw.copy_destination.handle == resource_handle) {
+            add_event("CopyDestination", "write", nullptr, {{"sourceHandle", FormatHandle(draw.copy_source.handle)}});
+          }
+        }
+        return events;
+      },
       .build_snapshot_graph = [](uint32_t device_index, devkit_snapshot_graph::Options options) {
         std::vector<devkit_draw_summary::DrawSummary> draws;
         {

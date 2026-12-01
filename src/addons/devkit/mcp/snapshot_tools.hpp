@@ -25,6 +25,8 @@
 #include "device_selection.hpp"
 #include "draw_summary.hpp"
 #include "shader_summary.hpp"
+#include "./resource_handle.hpp"
+#include "./resource_history.hpp"
 #include "./snapshot_graph.hpp"
 #include "snapshot_summary.hpp"
 
@@ -52,6 +54,7 @@ struct ToolContext {
   std::function<std::vector<draw_summary::DrawSummary>(std::uint32_t device_index)> list_draws;
   std::function<draw_summary::DrawSummary(std::uint32_t device_index, std::uint32_t draw_index)> get_draw;
   std::function<snapshot_summary::SnapshotSummary(std::uint32_t device_index)> build_snapshot_summary;
+  std::function<std::vector<resource_history::Event>(std::uint32_t, std::uint64_t)> get_resource_history;
   std::function<snapshot_graph::Result(std::uint32_t, snapshot_graph::Options)> build_snapshot_graph;
   std::function<ToolResult(std::uint32_t device_index)> queue_snapshot;
 };
@@ -422,6 +425,55 @@ inline ToolResult HandleGetDrawTool(const json& arguments, const ToolContext& co
   return ToolResult{
       .text = text,
       .structured_content = result,
+  };
+}
+
+inline ToolResult HandleGetResourceHistoryTool(const json& arguments, const ToolContext& context) {
+  const auto limit = mcp_arguments::ValidateRange(
+      "limit",
+      mcp_arguments::GetOptional<std::uint32_t>(arguments, "limit").value_or(1000u),
+      1u,
+      5000u);
+  const auto offset = mcp_arguments::ValidateRange(
+      "offset",
+      mcp_arguments::GetOptional<std::uint32_t>(arguments, "offset").value_or(0u),
+      0u,
+      (std::numeric_limits<std::uint32_t>::max)());
+  const auto resource_handle_value = resource_handle::GetRequired(arguments, "resourceHandle");
+  if (resource_handle_value == 0u) {
+    throw std::runtime_error("resourceHandle must identify a resource, not 0.");
+  }
+  const auto device_index = internal::ResolveDeviceIndex(arguments, context);
+  auto events = context.get_resource_history(device_index, resource_handle_value);
+  const auto total_count = events.size();
+  const auto clamped_offset = std::min<std::size_t>(offset, total_count);
+  const auto end_index = clamped_offset + std::min<std::size_t>(limit, total_count - clamped_offset);
+
+  std::vector<resource_history::Event> paged_events;
+  paged_events.reserve(end_index - clamped_offset);
+  for (std::size_t index = clamped_offset; index < end_index; ++index) {
+    paged_events.push_back(std::move(events[index]));
+  }
+
+  const auto formatted_handle = std::format("0x{:016X}", resource_handle_value);
+  json result = {
+      {"deviceIndex", device_index},
+      {"resourceHandle", formatted_handle},
+      {"totalEvents", total_count},
+      {"offset", clamped_offset},
+      {"limit", limit},
+      {"returned", paged_events.size()},
+      {"events", paged_events},
+  };
+  return ToolResult{
+      .text = std::format(
+          "Returned {} resource-history event(s) for {} from device #{} (offset {} of {}).",
+          paged_events.size(),
+          formatted_handle,
+          device_index,
+          clamped_offset,
+          total_count),
+      .structured_content = std::move(result),
   };
 }
 

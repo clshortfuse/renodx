@@ -241,6 +241,25 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         },
     },
     {
+        "devkit_get_resource_history",
+        {
+            .title = "Get Resource History",
+            .description = "Return the ordered SRV, UAV, render-target, depth/stencil, and copy usage history for a resource in the selected device's current snapshot cache.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"resourceHandle", MakeFlexibleHandleProperty()},
+                    {"limit", {.types = {"integer"}, .minimum = 1, .maximum = 5000}},
+                    {"offset", {.types = {"integer"}, .minimum = 0}},
+                },
+                .required = {"resourceHandle"},
+            },
+            .annotations = {
+                .read_only_hint = true,
+            },
+        },
+    },
+    {
         "devkit_get_snapshot_graph",
         {
             .title = "Get Snapshot Graph",
