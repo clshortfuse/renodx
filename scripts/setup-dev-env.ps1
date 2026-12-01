@@ -43,22 +43,11 @@ function Write-Err($m) { Write-Host "[ERROR] $m" -ForegroundColor Red }
 $doAction = $Install -or $Update
 $isDryRun = -not $doAction
 
-# Do not change the caller's current working directory. Determine the bin directory as:
-# - if --Bin was provided, use that (resolve relative to caller cwd if needed)
-# - otherwise default to the current working directory + 'bin'
-if ($PSBoundParameters.ContainsKey('Bin') -and $Bin -and $Bin.Trim().Length -gt 0) {
-  try {
-    $resolved = Resolve-Path -Path $Bin -ErrorAction SilentlyContinue
-    if ($resolved) { $binDir = $resolved.ProviderPath } else { $binDir = Join-Path (Get-Location).Path $Bin }
-  } catch { $binDir = Join-Path (Get-Location).Path $Bin }
-} else {
-  $binDir = Join-Path (Get-Location).Path 'bin'
-}
+# Resolve against PowerShell's current directory even when the target does not exist.
+$binPath = if ([string]::IsNullOrWhiteSpace($Bin)) { 'bin' } else { $Bin }
+$binDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($binPath)
 
-# Helper/module and path variables (no action at top-level)
 $modulePath = Join-Path $PSScriptRoot 'helper-module.psm1'
-# Normalize bin path to an absolute path (variable setup only)
-$binDir = [System.IO.Path]::GetFullPath($binDir)
 
 $toolVersionsPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'cmake\tool-versions.cmake'
 if (-not (Test-Path $toolVersionsPath)) {
