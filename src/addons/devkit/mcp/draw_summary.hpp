@@ -135,6 +135,21 @@ inline void to_json(json& j, const BlendStateSummary& value) {
   };
 }
 
+struct DepthStateSummary {
+  std::optional<bool> depth_enable;
+  std::optional<bool> depth_write_enable;
+  std::optional<std::string> depth_compare_op;
+};
+
+// NOLINTNEXTLINE(readability-identifier-naming)
+inline void to_json(json& j, const DepthStateSummary& value) {
+  j = {
+      {"depthEnable", (value.depth_enable.has_value() ? json(*value.depth_enable) : json(nullptr))},
+      {"depthWriteEnable", (value.depth_write_enable.has_value() ? json(*value.depth_write_enable) : json(nullptr))},
+      {"depthCompareOp", (value.depth_compare_op.has_value() ? json(*value.depth_compare_op) : json(nullptr))},
+  };
+}
+
 struct RenderTargetSummary {
   std::uint32_t rtv_index = 0u;
   resource_view_summary::ResourceViewSummary resource_view;
@@ -172,6 +187,7 @@ struct DrawSummary {
   std::optional<BlendStateSummary> blend_state = std::nullopt;
   std::optional<resource_view_summary::ResourceViewSummary> depth_stencil = std::nullopt;
   json depth_clear = nullptr;
+  std::optional<DepthStateSummary> depth_state;
 };
 
 // NOLINTNEXTLINE(readability-identifier-naming)
@@ -222,6 +238,9 @@ inline void to_json(json& j, const DrawSummary& value) {
   }
   if (!value.depth_clear.is_null()) {
     j["depthClear"] = value.depth_clear;
+  }
+  if (value.depth_state.has_value()) {
+    j["depthState"] = *value.depth_state;
   }
 }
 

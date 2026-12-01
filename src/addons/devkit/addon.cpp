@@ -251,6 +251,7 @@ struct DrawDetails {
 
   std::optional<ResourceViewDetails> depth_stencil;
   json depth_clear = nullptr;
+  std::optional<renodx::utils::state::DepthAttachmentState> depth_state;
 
   reshade::api::resource copy_source = {0u};
   reshade::api::resource copy_destination = {0u};
@@ -398,7 +399,12 @@ ResourceViewDetails GetResourceViewDetails(reshade::api::resource_view resource_
   return details;
 }
 
-struct __declspec(uuid("2b59bd06-aecd-4e87-b3e3-986714742cfa")) DeviceData {
+struct DepthPipelineState {
+  std::optional<reshade::api::depth_stencil_desc> depth;
+  std::vector<reshade::api::dynamic_state> dynamic_states;
+};
+
+struct __declspec(uuid("a2af2ce9-a0db-4f13-84f5-a4e4bf43836e")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -408,6 +414,7 @@ struct __declspec(uuid("2b59bd06-aecd-4e87-b3e3-986714742cfa")) DeviceData {
   std::unordered_map<uint64_t, std::unordered_map<reshade::api::format, reshade::api::resource_view>> preview_srvs;
   std::shared_mutex mutex;
   std::unordered_map<uint64_t, reshade::api::blend_desc> pipeline_blends;
+  std::unordered_map<uint64_t, DepthPipelineState> depth_states_by_pipeline;
 
   reshade::api::effect_runtime* runtime = nullptr;
   std::deque<std::shared_ptr<devkit_resource_analysis::PendingRequest>> pending_resource_analysis_requests;
@@ -2446,6 +2453,25 @@ std::vector<DeviceData*> device_data_list;
     draw_summary.depth_stencil = BuildResourceViewSummary(*draw_details.depth_stencil);
     draw_summary.depth_clear = draw_details.depth_clear;
   }
+  if (draw_details.depth_state.has_value()) {
+    const auto& depth = *draw_details.depth_state;
+    draw_summary.depth_state = devkit_draw_summary::DepthStateSummary{
+        .depth_enable = depth.depth_enable,
+        .depth_write_enable = depth.depth_write_enable,
+    };
+    if (depth.depth_compare_op.has_value()) {
+      switch (*depth.depth_compare_op) {
+        case reshade::api::compare_op::never:         draw_summary.depth_state->depth_compare_op = "never"; break;
+        case reshade::api::compare_op::less:          draw_summary.depth_state->depth_compare_op = "less"; break;
+        case reshade::api::compare_op::equal:         draw_summary.depth_state->depth_compare_op = "equal"; break;
+        case reshade::api::compare_op::less_equal:    draw_summary.depth_state->depth_compare_op = "less_equal"; break;
+        case reshade::api::compare_op::greater:       draw_summary.depth_state->depth_compare_op = "greater"; break;
+        case reshade::api::compare_op::not_equal:     draw_summary.depth_state->depth_compare_op = "not_equal"; break;
+        case reshade::api::compare_op::greater_equal: draw_summary.depth_state->depth_compare_op = "greater_equal"; break;
+        case reshade::api::compare_op::always:        draw_summary.depth_state->depth_compare_op = "always"; break;
+      }
+    }
+  }
 
   if (!include_details) {
     return draw_summary;
@@ -4329,18 +4355,43 @@ void OnInitPipeline(
     const reshade::api::pipeline_subobject* subobjects,
     reshade::api::pipeline pipeline) {
   if (pipeline.handle == 0u) return;
-  if (layout.handle == 0u) return;
 
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
   const std::unique_lock lock(data->mutex);
-  data->live_pipelines.emplace(pipeline.handle);
+  if (layout.handle != 0u) {
+    data->live_pipelines.emplace(pipeline.handle);
+  }
+
+  DepthPipelineState depth_state;
 
   for (const auto& subobject : std::span<const reshade::api::pipeline_subobject>(subobjects, subobject_count)) {
-    if (subobject.type == reshade::api::pipeline_subobject_type::blend_state) {
-      const auto* blend_desc = reinterpret_cast<const reshade::api::blend_desc*>(subobject.data);
-      data->pipeline_blends[pipeline.handle] = *blend_desc;
+    switch (subobject.type) {
+      case reshade::api::pipeline_subobject_type::blend_state:
+        if (layout.handle != 0u) {
+          data->pipeline_blends[pipeline.handle] = *static_cast<const reshade::api::blend_desc*>(subobject.data);
+        }
+        break;
+      case reshade::api::pipeline_subobject_type::depth_stencil_state:
+        depth_state.depth = *static_cast<const reshade::api::depth_stencil_desc*>(subobject.data);
+        break;
+      case reshade::api::pipeline_subobject_type::dynamic_pipeline_states:
+        for (const auto state : std::span(static_cast<const reshade::api::dynamic_state*>(subobject.data), subobject.count)) {
+          switch (state) {
+            case reshade::api::dynamic_state::depth_enable:
+            case reshade::api::dynamic_state::depth_write_mask:
+            case reshade::api::dynamic_state::depth_func:
+              depth_state.dynamic_states.push_back(state);
+              break;
+            default: break;
+          }
+        }
+        break;
+      default: break;
     }
+  }
+  if (depth_state.depth.has_value() || !depth_state.dynamic_states.empty()) {
+    data->depth_states_by_pipeline.emplace(pipeline.handle, std::move(depth_state));
   }
 }
 
@@ -4353,6 +4404,7 @@ void OnDestroyPipeline(
   const std::unique_lock lock(data->mutex);
   data->live_pipelines.erase(pipeline.handle);
   data->pipeline_blends.erase(pipeline.handle);
+  data->depth_states_by_pipeline.erase(pipeline.handle);
 }
 
 void OnBindPipeline(
@@ -4773,11 +4825,11 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
     std::vector<PipelineBindDetails> pipelines;
   };
   std::optional<BoundShaders> bound_shaders;
+  renodx::utils::state::CommandListStateCache state_cache = std::nullopt;
   const auto& get_bound_shaders = [&]() -> const BoundShaders& {
     if (bound_shaders.has_value()) return *bound_shaders;
 
     bound_shaders.emplace();
-    renodx::utils::state::CommandListStateCache state_cache = std::nullopt;
     std::unordered_map<uint64_t, const renodx::utils::pipeline::PipelineInfo*> pipeline_infos;
     for (const auto stage : renodx::utils::pipeline::SHADER_STAGES) {
       if (draw_method == DrawDetails::DrawMethods::DISPATCH) {
@@ -5137,6 +5189,29 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
     draw_details.render_targets.clear();
 
     if (draw_method != DrawDetails::DrawMethods::DISPATCH) {
+      const auto api = device->get_api();
+      const auto pipeline = renodx::utils::state::GetBoundShaderPipeline(
+          cmd_list,
+          (api == reshade::api::device_api::d3d12 || api == reshade::api::device_api::vulkan
+               ? reshade::api::pipeline_stage::pixel_shader
+               : reshade::api::pipeline_stage::depth_stencil),
+          &state_cache);
+      const auto tracked_depth = device_data->depth_states_by_pipeline.find(pipeline.handle);
+      auto depth = (tracked_depth != device_data->depth_states_by_pipeline.end()
+                        ? renodx::utils::state::GetDepthAttachmentState(
+                              cmd_list,
+                              (tracked_depth->second.depth.has_value() ? &*tracked_depth->second.depth : nullptr),
+                              tracked_depth->second.dynamic_states)
+                        : renodx::utils::state::GetDepthAttachmentState(cmd_list));
+      if (depth.view.handle != 0u) {
+        draw_details.depth_stencil = get_cached_resource_view_details(depth.view).details;
+        if (pipeline.handle != 0u && tracked_depth == device_data->depth_states_by_pipeline.end()) {
+          depth.depth_enable.reset();
+          depth.depth_write_enable.reset();
+          depth.depth_compare_op.reset();
+        }
+        draw_details.depth_state = depth;
+      }
       uint32_t rtv_index = 0u;
       for (auto render_target : renodx::utils::swapchain::GetRenderTargets(cmd_list)) {
         if (render_target.handle != 0u) {
@@ -5144,7 +5219,7 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
         }
         ++rtv_index;
       }
-      if (draw_details.render_targets.empty()) {
+      if (draw_details.render_targets.empty() && !draw_details.depth_stencil.has_value()) {
         reshade::log::message(reshade::log::level::warning, "Draw with no RTVs");
       }
     }
@@ -9150,6 +9225,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::descriptor::Use(fdw_reason);
       renodx::utils::state::use_pipeline_tracking = true;
       renodx::utils::state::use_descriptor_tables = true;
+      renodx::utils::state::use_render_target_tracking = true;
+      renodx::utils::state::use_dynamic_state_tracking = true;
       renodx::utils::state::Use(fdw_reason);
       renodx::utils::pipeline_layout::Use(fdw_reason);
       renodx::utils::shader::Use(fdw_reason);

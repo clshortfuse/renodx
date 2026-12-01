@@ -163,6 +163,8 @@ Keep the split consistent:
 
 Depth/stencil clears recorded during a snapshot appear as `ClearDepthStencil` rows in `devkit_list_draws` and `devkit_get_draw`. The `depthStencil` field identifies the view; `depthClear` gives the cleared aspects (an absent aspect is `null`) and any rectangles exposed by ReShade. Vulkan rows set `rangeKnown` to `false` because the event does not expose the exact cleared range.
 
+Draws with a tracked depth/stencil view also report `depthStencil` and `depthState`. Unavailable depth-test, write-enable, and comparison values are `null`.
+
 `devkit_list_draws` now supports optional filtering so MCP clients can narrow large snapshots before paging.
 
 Supported filter fields:
