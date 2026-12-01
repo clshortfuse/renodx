@@ -4,8 +4,7 @@
 
 [submodule "external/Streamline"]
   path = external/Streamline
-  url = https://github.com/clshortfuse/Streamline.git
-  branch = patch-1
+  url = https://github.com/NVIDIA-RTX/Streamline.git
 
 [submodule "external/gtl"]
   path = external/gtl
