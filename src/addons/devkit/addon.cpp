@@ -9014,13 +9014,11 @@ void OnPresent(
     snapshot_device = nullptr;
     auto* device_data = get_data();
     std::unique_lock lock(device_data->mutex);
-    std::ranges::sort(device_data->draw_details_list, [](const DrawDetails& a, const DrawDetails& b) {
-      const bool a_unknown_submission = a.submission_order == 0u;
-      const bool b_unknown_submission = b.submission_order == 0u;
-      if (a_unknown_submission != b_unknown_submission) return !a_unknown_submission;
-      if (!a_unknown_submission && a.submission_order != b.submission_order) return a.submission_order < b.submission_order;
-      if (a.cmd_list_handle == b.cmd_list_handle) return a.cmd_list_draw_index < b.cmd_list_draw_index;
-      return a.timestamp < b.timestamp;
+    // Equal submissions retain the order in which snapshot rows were recorded.
+    std::ranges::stable_sort(device_data->draw_details_list, [](const DrawDetails& left, const DrawDetails& right) {
+      if (left.submission_order == 0u) return false;
+      if (right.submission_order == 0u) return true;
+      return left.submission_order < right.submission_order;
     });
 
     device_data->draw_detail_indexes_by_cmd_list.clear();
