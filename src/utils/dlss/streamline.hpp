@@ -427,6 +427,7 @@ static void ObserveQueueDevice(IUnknown* object) {
 
 static const OuterSwapchainCallbacks* GetOuterSwapchainCallbacks() {
   static const OuterSwapchainCallbacks CALLBACKS = {
+      .is_creating_swapchain = []() { return swapchain_creation_depth != 0u; },
       .get_buffer = [](IDXGISwapChain* wrapper, IDXGISwapChain4* outer, UINT index, REFIID iid, void** surface) {
         const HRESULT hr = outer->GetBuffer(index, iid, surface);
         if (SUCCEEDED(hr) && surface != nullptr && *surface != nullptr && buffer_callback != nullptr) {
@@ -1630,7 +1631,7 @@ using ConstantsObservationCallback = constants::Callback;
 
 namespace internal {
 
-struct __declspec(uuid("5e240bda-2f60-49cb-83df-785f972169a3")) SharedData {
+struct __declspec(uuid("97369d61-50c4-42ab-aa2c-8024ce7beeec")) SharedData {
   std::atomic<InterposerApi> interposer_api = InterposerApi::UNKNOWN;
   CallbackRegistry<swapchain::PresentCallback> swapchain_present_callbacks;
   CallbackRegistry<SwapchainGetBufferCallback> swapchain_get_buffer_callbacks;
@@ -2327,7 +2328,8 @@ static reshade::api::swapchain* FindReShadeSwapchain(IDXGISwapChain* swapchain) 
 }
 
 static bool IsCreatingSwapchain() {
-  return internal::swapchain::swapchain_creation_depth != 0u;
+  const auto* callbacks = internal::swapchain::outer_swapchain_dispatch->callbacks.load(std::memory_order_acquire);
+  return callbacks != nullptr && callbacks->is_creating_swapchain();
 }
 
 [[nodiscard]] static internal::swapchain::HookStatus GetSwapchainHookStatus() {

@@ -18,6 +18,7 @@ namespace renodx::utils::dlss::streamline::internal::swapchain {
 // Callback addresses belong to the currently pinned owner. A live wrapper
 // retains the process-shared dispatch, not a ReShade object.
 struct OuterSwapchainCallbacks {
+  bool (*is_creating_swapchain)();
   HRESULT (*get_buffer)(IDXGISwapChain*, IDXGISwapChain4*, UINT, REFIID, void**);
   HRESULT (*present)(IDXGISwapChain*, IDXGISwapChain4*, UINT, UINT,
                      const DXGI_PRESENT_PARAMETERS*, bool);
@@ -32,7 +33,7 @@ struct OuterSwapchainDispatch {
   std::atomic_uint32_t count = 0u;
 };
 
-class __declspec(uuid("2a973dd3-8b20-4994-9868-5d34f52bb5b4")) OuterSwapchain final
+class __declspec(uuid("ac77cc87-c61a-4abf-abc0-ff2bef248439")) OuterSwapchain final
     : public DXGISwapChainWrapper {
  public:
   // Takes the caller's reference on the Streamline object.
