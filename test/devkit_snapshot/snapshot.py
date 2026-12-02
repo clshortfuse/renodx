@@ -76,6 +76,9 @@ with (root / 'app.log').open('w') as app_log:
         lists = [int(row['commandListHandle'], 16) for row in copies]
         assert all(int(handle, 16) for handle in queues[:3]) and queues[0] != queues[1] == queues[2] and queues[3:] == [None] * 3, queues
         assert all(lists) and len(set(lists)) == 3 and lists[1] == lists[2] and lists[3:] == [lists[3]] * 3, lists
+        recordings = [row['commandListRecordingId'] for row in copies]
+        assert all(recordings) and len(set(recordings)) == 4, recordings
+        assert recordings[1] == recordings[2] and recordings[3] == recordings[4] != recordings[5], recordings
         print('Verified two distinct submitting queues, null queues for unsubmitted rows, and three recording lists.')
         bridge.stdin.close()
         assert bridge.wait(timeout=10) == 0

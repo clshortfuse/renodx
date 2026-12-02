@@ -248,6 +248,7 @@ struct DrawDetails {
   uint64_t cmd_list_handle = 0u;
   uint64_t command_queue_handle = 0u;
   uint32_t cmd_list_draw_index = 0u;
+  uint64_t command_list_recording_id = 0u;
   uint32_t submission_order = 0u;
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> srv_binds;
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> uav_binds;
@@ -340,7 +341,9 @@ struct SnapshotRow {
   reshade::api::resource resource = {0u};
 };
 
-struct __declspec(uuid("3224946b-5c5f-478a-8691-83fbb9f88f1b")) CommandListData {
+std::atomic_uint64_t command_list_recording_sequence = 0u;
+
+struct __declspec(uuid("2080a66c-873d-49ac-8b13-b895bb29ffa3")) CommandListData {
   // State
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> pixel_srv_binds;
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> pixel_uav_binds;
@@ -351,6 +354,7 @@ struct __declspec(uuid("3224946b-5c5f-478a-8691-83fbb9f88f1b")) CommandListData 
   std::optional<reshade::api::blend_desc> blend_desc = std::nullopt;
   std::optional<reshade::api::rasterizer_desc> rasterizer_desc = std::nullopt;
   uint32_t draw_counter = 0u;
+  const uint64_t recording_id = command_list_recording_sequence.fetch_add(1u, std::memory_order_relaxed) + 1u;
 
   // std::vector<PipelineBindDetails> pipeline_binds;
 };
@@ -414,7 +418,7 @@ struct DepthPipelineState {
   std::vector<reshade::api::dynamic_state> dynamic_states;
 };
 
-struct __declspec(uuid("d4ca7fb6-efe4-49a4-80d1-f12636bd70cd")) DeviceData {
+struct __declspec(uuid("1947bba7-0e2a-46b2-a265-b4305cc4a6df")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -2440,6 +2444,7 @@ std::vector<DeviceData*> device_data_list;
                                  ? std::nullopt
                                  : std::optional<std::string>(FormatHandle(draw_details.cmd_list_handle)),
       .command_list_draw_index = draw_details.cmd_list_draw_index,
+      .command_list_recording_id = draw_details.command_list_recording_id,
       .submission_order = draw_details.submission_order,
       .srv_count = draw_details.srv_binds.size(),
       .uav_count = draw_details.uav_binds.size(),
@@ -4035,6 +4040,7 @@ void ProcessPendingLiveShaderRequests(
             const auto& row = get_summary();
             metadata["submissionOrder"] = draw.submission_order;
             metadata["commandListDrawIndex"] = draw.cmd_list_draw_index;
+            metadata["commandListRecordingId"] = draw.command_list_recording_id;
             if (view != nullptr && !metadata.contains("resourceView")) {
               metadata["resourceView"] = BuildResourceViewSummary(*view);
             }
@@ -4692,6 +4698,7 @@ bool OnCopyResource(
     if (auto* command_list_data = renodx::utils::data::Get<CommandListData>(cmd_list);
         command_list_data != nullptr) {
       draw_details.cmd_list_draw_index = command_list_data->draw_counter++;
+      draw_details.command_list_recording_id = command_list_data->recording_id;
     }
 
     auto* device_data = renodx::utils::data::Get<DeviceData>(device);
@@ -4753,6 +4760,7 @@ bool OnCopyTextureRegion(
     if (auto* command_list_data = renodx::utils::data::Get<CommandListData>(cmd_list);
         command_list_data != nullptr) {
       draw_details.cmd_list_draw_index = command_list_data->draw_counter++;
+      draw_details.command_list_recording_id = command_list_data->recording_id;
     }
 
     auto* device_data = renodx::utils::data::Get<DeviceData>(device);
@@ -4805,6 +4813,7 @@ bool OnClearDepthStencilView(
   if (device != snapshot_device) return false;
   if (auto* command_data = renodx::utils::data::Get<CommandListData>(cmd_list); command_data != nullptr) {
     draw.cmd_list_draw_index = command_data->draw_counter++;
+    draw.command_list_recording_id = command_data->recording_id;
   }
   const auto draw_index = data->draw_details_list.size();
   data->draw_details_list.push_back(std::move(draw));
@@ -5102,6 +5111,7 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
     draw_details.cmd_list_handle = reinterpret_cast<uint64_t>(cmd_list);
     draw_details.cmd_list_draw_index = command_list_data->draw_counter++;
     draw_details.constants = command_list_data->constants;
+    draw_details.command_list_recording_id = command_list_data->recording_id;
     // draw_details.pipeline_binds = command_list_data->pipeline_binds;
     if (draw_method == DrawDetails::DrawMethods::DISPATCH) {
       draw_details.srv_binds = command_list_data->compute_srv_binds;
