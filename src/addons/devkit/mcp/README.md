@@ -18,6 +18,8 @@ The design is intentionally split into layers:
 
 The stdio bridge forwards one backend request at a time. While a tool call or tool listing is pending, overlapping requests receive JSON-RPC error `-32001` (`Backend is busy`); `ping` remains available. A matching `notifications/cancelled` drops the pending response and closes the backend connection. This stops the bridge waiting, but does not guarantee that the backend undid an operation. Closing stdin shuts down the bridge; keep stdin open until you receive any reply you need.
 
+To verify cancellation without a game or GPU, run the [serial bridge regression](../../../../test/mcp_bridge/serial.ps1) from the repository root: `pwsh -File test\mcp_bridge\serial.ps1 -Bridge build\Debug\renodx-mcp-bridge.exe`. It uses an isolated Windows named pipe and a backend that intentionally never replies to the tool call.
+
 ```mermaid
 flowchart LR
     Client["MCP Client"]
