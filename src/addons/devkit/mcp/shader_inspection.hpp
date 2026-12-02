@@ -248,14 +248,6 @@ inline ToolResult HandleGetShaderTool(const json& arguments, const ToolContext& 
   const auto shader_hash = shader_hash::GetRequired(arguments, "shaderHash");
   const auto view_mode = internal::GetRequestedViewMode(arguments);
   const auto max_text_length = internal::GetOptionalMaxTextLength(arguments, "maxTextLength");
-  auto shader_summary = context.get_shader_summary(device_index, shader_hash);
-
-  json result = {
-      {"deviceIndex", device_index},
-      {"view", internal::GetViewModeName(view_mode)},
-      {"views", internal::GetViewSectionNames(view_mode)},
-      {"shader", shader_summary},
-  };
 
   json sections = json::object();
   std::vector<std::string_view> section_names;
@@ -289,6 +281,12 @@ inline ToolResult HandleGetShaderTool(const json& arguments, const ToolContext& 
     append_section("decompilation", context.get_decompilation);
   }
 
+  json result = {
+      {"deviceIndex", device_index},
+      {"view", internal::GetViewModeName(view_mode)},
+      {"views", internal::GetViewSectionNames(view_mode)},
+      {"shader", context.get_shader_summary(device_index, shader_hash)},
+  };
   if (!sections.empty()) {
     result["sections"] = sections;
   }
