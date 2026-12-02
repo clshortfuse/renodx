@@ -9,6 +9,7 @@
 #include <dxgi1_6.h>
 
 #include <atomic>
+#include <cassert>
 
 #include "./DXGISwapChainWrapper.hpp"
 
@@ -31,7 +32,7 @@ struct OuterSwapchainDispatch {
   std::atomic_uint32_t count = 0u;
 };
 
-class __declspec(uuid("21cf05d1-9d24-478a-868e-b67aff52a084")) OuterSwapchain final
+class __declspec(uuid("2a973dd3-8b20-4994-9868-5d34f52bb5b4")) OuterSwapchain final
     : public DXGISwapChainWrapper {
  public:
   // Takes the caller's reference on the Streamline object.
@@ -58,7 +59,19 @@ class __declspec(uuid("21cf05d1-9d24-478a-868e-b67aff52a084")) OuterSwapchain fi
   }
 
   ULONG STDMETHODCALLTYPE AddRef() override {
-    return ++references;
+    const ULONG retained = TryAddRef();
+    assert(retained != 0u && "Cannot retain a destroyed swapchain wrapper");
+    return retained;
+  }
+  // The caller holds the association-map lock, so final Release cannot finish
+  // removing the lookup entry and destroy this object during the attempt.
+  ULONG TryAddRef() {
+    ULONG current = references.load(std::memory_order_acquire);
+    while (current != 0u) {
+      if (references.compare_exchange_weak(current, current + 1u,
+                                          std::memory_order_acq_rel)) return current + 1u;
+    }
+    return 0u;
   }
   ULONG STDMETHODCALLTYPE Release() override {
     const ULONG remaining = --references;
@@ -125,6 +138,10 @@ class __declspec(uuid("21cf05d1-9d24-478a-868e-b67aff52a084")) OuterSwapchain fi
   OuterSwapchainDispatch* dispatch;
   void* destroy_context;
   void (*destroy)(IDXGISwapChain*, void*);
+
+ public:
+  // Append-only wrapper layout: shared scopes may run on different threads.
+  std::atomic_uint32_t active_presents = 0u;
 };
 
 }  // namespace renodx::utils::dlss::streamline::internal::swapchain

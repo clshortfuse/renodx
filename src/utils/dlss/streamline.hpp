@@ -163,6 +163,32 @@ static SwapchainPairs* swapchain_pairs = &local_swapchain_pairs;
 static VulkanSwapchainPairs* vulkan_swapchain_pairs = &local_vulkan_swapchain_pairs;
 static OuterSwapchainDispatch local_outer_swapchain_dispatch;
 static OuterSwapchainDispatch* outer_swapchain_dispatch = &local_outer_swapchain_dispatch;
+struct NativePresentAssociation {
+  OuterSwapchain* wrapper = nullptr;
+  std::array<void*, 2> targets;
+  bool reported = false;
+};
+static cross_addon::parallel_flat_hash_map<IDXGISwapChain*, NativePresentAssociation, std::shared_mutex>
+  local_native_present_associations;
+// Like the pinned wrapper dispatch, cleanup must keep using process-shared
+// storage after the creating add-on detaches. Do not reset this to the fallback.
+static decltype(local_native_present_associations)* native_present_associations = &local_native_present_associations;
+static thread_local IDXGISwapChain* active_present_wrapper = nullptr;
+struct ActivePresentScope {
+  IDXGISwapChain* previous = active_present_wrapper;
+  OuterSwapchain* wrapper;
+  bool nested;
+  explicit ActivePresentScope(OuterSwapchain* wrapper)
+      : wrapper(wrapper), nested(wrapper->active_presents.fetch_add(1u, std::memory_order_acq_rel) != 0u) {
+    active_present_wrapper = wrapper;
+  }
+  ~ActivePresentScope() {
+    active_present_wrapper = previous;
+    wrapper->active_presents.fetch_sub(1u, std::memory_order_acq_rel);
+  }
+  ActivePresentScope(const ActivePresentScope&) = delete;
+  ActivePresentScope& operator=(const ActivePresentScope&) = delete;
+};
 static thread_local reshade::api::swapchain** creating_reshade_swapchain = nullptr;
 struct SwapchainCreationScope {
   reshade::api::swapchain* reshade_swapchain = nullptr;
@@ -415,6 +441,7 @@ static const OuterSwapchainCallbacks* GetOuterSwapchainCallbacks() {
         return hr; },
       .present = [](IDXGISwapChain* wrapper, IDXGISwapChain4* outer, UINT interval, UINT flags,
                     const DXGI_PRESENT_PARAMETERS* parameters, bool present1) {
+        const ActivePresentScope scope(static_cast<OuterSwapchain*>(wrapper));
         const bool diagnostics = infrastructure_state->diagnostics_enabled.load(std::memory_order_relaxed);
 #if !defined(NDEBUG)
         constexpr bool ordering = true;
@@ -517,6 +544,19 @@ static const OuterSwapchainCallbacks* GetOuterSwapchainCallbacks() {
         }
         return hr; },
       .destroy = [](IDXGISwapChain* wrapper, void* context) {
+        std::vector<IDXGISwapChain*> extracted;
+        native_present_associations->for_each([&](const auto& entry) {
+          const auto& [native, association] = entry;
+          if (association.wrapper == wrapper) {
+            extracted.push_back(native);
+          }
+        });
+        for (auto* native : extracted) {
+          native_present_associations->erase_if(native, [&](const auto& entry) {
+            const auto& [native_swapchain, association] = entry;
+            return association.wrapper == wrapper;
+          });
+        }
         static_cast<SwapchainPairs*>(context)->erase(wrapper);
       },
   };
@@ -901,8 +941,133 @@ static const auto FACTORY_EXPORTS = std::array{
     detour::Export("CreateDXGIFactory2", &real_acquire_factory2, &HookAcquireFactory2),
 };
 
+static sl::Result (*real_get_native_interface)(void*, void**) = nullptr;
+static HRESULT (STDMETHODCALLTYPE* real_native_present)(IDXGISwapChain*, UINT, UINT) = nullptr;
+static HRESULT (STDMETHODCALLTYPE* real_native_present1)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) = nullptr;
+static void* native_present_target = nullptr;
+static void* native_present1_target = nullptr;
+
+template <typename F>
+static HRESULT DispatchNativePresent(IDXGISwapChain* native, UINT interval, UINT flags,
+                                    const DXGI_PRESENT_PARAMETERS* parameters, bool present1,
+                                    F&& forward) {
+  Microsoft::WRL::ComPtr<IDXGISwapChain> identity;
+  if (FAILED(native->QueryInterface(IID_PPV_ARGS(&identity)))) return forward();
+  OuterSwapchain* wrapper = nullptr;
+  native_present_associations->modify_if(identity.Get(), [&](auto& entry) {
+    auto& [native_swapchain, association] = entry;
+    if (association.wrapper != active_present_wrapper && association.wrapper->TryAddRef()) {
+      wrapper = association.wrapper;
+    }
+  });
+  if (wrapper == nullptr) return forward();
+  const std::unique_ptr<OuterSwapchain, void (*)(OuterSwapchain*)> retained_wrapper(
+      wrapper, [](OuterSwapchain* value) { value->Release(); });
+  const ActivePresentScope scope(wrapper);
+  // The game-facing scope owns NR processing through forwarding and return.
+  // Worker/native Presents inside it must forward, not consume another capture.
+  if (scope.nested) return forward();
+  bool report = false;
+  native_present_associations->modify_if(identity.Get(), [&](auto& entry) {
+    auto& [native_swapchain, association] = entry;
+    if (association.wrapper == wrapper && !association.reported) {
+      association.reported = true;
+      report = true;
+    }
+  });
+  if (report) {
+    utils::log::i("StreamlineSwapchain: extracted interface Present observed native=", native,
+                  " game_facing=", wrapper, " present1=", present1);
+  }
+  const auto callback = present_callback.load(std::memory_order_acquire);
+  HRESULT result = S_OK;
+  if (callback == nullptr || callback(wrapper, interval, flags, parameters, present1, false, S_OK, false)) {
+    result = forward();
+    if (callback != nullptr) {
+      (void)callback(wrapper, interval, flags, parameters, present1, true, result, false);
+    }
+  }
+  return result;
+}
+
+static HRESULT STDMETHODCALLTYPE HookNativePresent(IDXGISwapChain* native, UINT interval, UINT flags) {
+  return DispatchNativePresent(native, interval, flags, nullptr, false,
+                               [&]() { return real_native_present(native, interval, flags); });
+}
+
+static HRESULT STDMETHODCALLTYPE HookNativePresent1(IDXGISwapChain1* native, UINT interval, UINT flags,
+                                                   const DXGI_PRESENT_PARAMETERS* parameters) {
+  return DispatchNativePresent(native, interval, flags, parameters, true,
+                               [&]() { return real_native_present1(native, interval, flags, parameters); });
+}
+
+static bool InstallNativePresentHooks(const std::array<void*, 2>& targets) {
+  const std::unique_lock lock(hook_mutex);
+  if (native_present_target != nullptr) {
+    if (native_present_target == targets[0] && native_present1_target == targets[1]) return true;
+    utils::log::e("StreamlineSwapchain: distinct native Present implementation is not hooked");
+    return false;
+  }
+  real_native_present = reinterpret_cast<decltype(real_native_present)>(targets[0]);
+  real_native_present1 = reinterpret_cast<decltype(real_native_present1)>(targets[1]);
+  try {
+    detour::Install(std::array{detour::Function(&real_native_present, &HookNativePresent),
+                               detour::Function(&real_native_present1, &HookNativePresent1)});
+  } catch (const std::exception& error) {
+    real_native_present = nullptr;
+    real_native_present1 = nullptr;
+    utils::log::e("StreamlineSwapchain: native Present hook installation failed: ", error.what());
+    return false;
+  }
+  native_present_target = targets[0];
+  native_present1_target = targets[1];
+  return true;
+}
+
+static sl::Result HookGetNativeInterface(void* object, void** native_object) {
+  const auto result = real_get_native_interface(object, native_object);
+  // Failed calls do not promise an initialized output. Observing extraction
+  // does not establish that the application subsequently uses this interface.
+  utils::log::i("StreamlineSwapchain: slGetNativeInterface input=", object,
+                " output=", (result == sl::Result::eOk && native_object != nullptr ? *native_object : nullptr),
+                " result=", static_cast<uint32_t>(result), " usage=not_observed");
+  if (result != sl::Result::eOk || object == nullptr || native_object == nullptr || *native_object == nullptr) return result;
+  OuterSwapchain* wrapper = nullptr;
+  if (FAILED(static_cast<IUnknown*>(object)->QueryInterface(IID_PPV_ARGS(&wrapper)))) return result;
+  IDXGISwapChain1* native = nullptr;
+  if (SUCCEEDED(static_cast<IUnknown*>(*native_object)->QueryInterface(IID_PPV_ARGS(&native)))) {
+    auto** table = *reinterpret_cast<void***>(native);
+    const std::array targets{table[8u], table[22u]};
+    if (InstallNativePresentHooks(targets)) {
+        IDXGISwapChain* identity = nullptr;
+        if (SUCCEEDED(native->QueryInterface(IID_PPV_ARGS(&identity)))) {
+          bool ambiguous = false;
+          native_present_associations->lazy_emplace_l(identity,
+              [&](auto& entry) {
+                auto& [native_swapchain, association] = entry;
+                if (association.wrapper != wrapper) {
+                  ambiguous = true;
+                }
+              },
+              [&](const auto& constructor) {
+                constructor(identity, NativePresentAssociation{.wrapper = wrapper, .targets = targets});
+              });
+          if (ambiguous) {
+            native_present_associations->erase(identity);
+            utils::log::e("StreamlineSwapchain: ambiguous extracted interface association removed native=", identity);
+          }
+          identity->Release();
+        }
+    }
+    native->Release();
+  }
+  wrapper->Release();
+  return result;
+}
+
 static const auto UPGRADE_V2_EXPORTS = std::array{
     detour::Export("slUpgradeInterface", &real_upgrade_interface, &HookUpgradeInterface),
+    detour::Export("slGetNativeInterface", &real_get_native_interface, &HookGetNativeInterface),
 };
 static const auto UPGRADE_V1_EXPORTS = std::array{
     detour::Export("slUpgradeInterface", &real_upgrade_interface_v1, &HookUpgradeInterfaceV1),
@@ -1465,7 +1630,7 @@ using ConstantsObservationCallback = constants::Callback;
 
 namespace internal {
 
-struct __declspec(uuid("739c5781-b8bf-4142-bd02-40284610b6d3")) SharedData {
+struct __declspec(uuid("5e240bda-2f60-49cb-83df-785f972169a3")) SharedData {
   std::atomic<InterposerApi> interposer_api = InterposerApi::UNKNOWN;
   CallbackRegistry<swapchain::PresentCallback> swapchain_present_callbacks;
   CallbackRegistry<SwapchainGetBufferCallback> swapchain_get_buffer_callbacks;
@@ -1484,6 +1649,8 @@ struct __declspec(uuid("739c5781-b8bf-4142-bd02-40284610b6d3")) SharedData {
   CallbackRegistry<FeatureEvaluationCompletedCallback> feature_evaluation_completed_callbacks;
   CallbackRegistry<ConstantsObservationCallback> constants_observation_callbacks;
   swapchain::OuterSwapchainDispatch outer_swapchain_dispatch;
+  cross_addon::parallel_flat_hash_map<IDXGISwapChain*, swapchain::NativePresentAssociation, std::shared_mutex>
+      native_present_associations;
   CallbackRegistry<swapchain::PresentCallback> game_facing_present_callbacks;
 };
 
@@ -1699,6 +1866,13 @@ static bool RefreshSharedHooks(bool update_config) {
     }
   }
   if (!swapchain::internal::ConfigureLoadRetry()) return false;
+  if (update_config && wants_swapchain_hooks) {
+    std::array<void*, 2> retained_targets = {};
+    shared.data->native_present_associations.for_each([&](const auto& entry) {
+      retained_targets = entry.second.targets;
+    });
+    if (retained_targets[0] != nullptr && !swapchain::internal::InstallNativePresentHooks(retained_targets)) return false;
+  }
   shared.data->outer_swapchain_dispatch.callbacks.store(
       swapchain::internal::GetOuterSwapchainCallbacks(), std::memory_order_release);
   const auto module_path = GetInterposerPath();
@@ -2041,7 +2215,7 @@ static void UnregisterOnSwapchainPresentCallback(internal::swapchain::PresentCal
 }
 
 // Only the host-facing outer Present boundary delivers this subscription.
-// Extracted native interfaces forward directly without notifying subscribers.
+// Extracted/native calls retain the legacy subscription and forwarding path.
 static void RegisterOnGameFacingSwapchainPresentCallback(internal::swapchain::PresentCallback callback) {
   if (!RegisterCallback(&internal::game_facing_present_callbacks, callback)) return;
   if (internal::attached) {
@@ -2277,6 +2451,7 @@ static bool Use(DWORD fdw_reason, const Config& new_config = internal::requested
       internal::swapchain::swapchain_pairs = &internal::shared.data->swapchain_pairs;
       internal::swapchain::vulkan_swapchain_pairs = &internal::shared.data->vulkan_swapchain_pairs;
       internal::swapchain::outer_swapchain_dispatch = &internal::shared.data->outer_swapchain_dispatch;
+      internal::swapchain::native_present_associations = &internal::shared.data->native_present_associations;
       internal::shared.RegisterCallback(
           &internal::SharedData::swapchain_owner_refresh_callbacks, &internal::RefreshSharedHooks);
       internal::shared.RegisterEvent<reshade::addon_event::init_swapchain>(internal::swapchain::ObserveReShadeSwapchain);
@@ -2429,6 +2604,14 @@ static bool Use(DWORD fdw_reason, const Config& new_config = internal::requested
         try {
           const std::unique_lock lock(internal::swapchain::internal::hook_mutex);
           std::vector<detour::Function> factory_hooks;
+          if (internal::swapchain::internal::native_present_target != nullptr) {
+            factory_hooks.emplace_back(&internal::swapchain::internal::real_native_present,
+                                       &internal::swapchain::internal::HookNativePresent);
+          }
+          if (internal::swapchain::internal::native_present1_target != nullptr) {
+            factory_hooks.emplace_back(&internal::swapchain::internal::real_native_present1,
+                                       &internal::swapchain::internal::HookNativePresent1);
+          }
           if (internal::swapchain::internal::create_hook_installed) {
             factory_hooks.emplace_back(&internal::swapchain::internal::real_create_swapchain,
                                        &internal::swapchain::internal::HookCreateSwapchain);
@@ -2459,6 +2642,10 @@ static bool Use(DWORD fdw_reason, const Config& new_config = internal::requested
           internal::swapchain::internal::hwnd_distinct_implementation_hook_installed = false;
           internal::swapchain::internal::composition_hook_installed = false;
           internal::swapchain::internal::real_create_swapchain = nullptr;
+          internal::swapchain::internal::native_present_target = nullptr;
+          internal::swapchain::internal::native_present1_target = nullptr;
+          internal::swapchain::internal::real_native_present = nullptr;
+          internal::swapchain::internal::real_native_present1 = nullptr;
           internal::swapchain::internal::real_create_swapchain_for_hwnd = nullptr;
           internal::swapchain::internal::real_create_swapchain_for_hwnd_distinct_implementation = nullptr;
           internal::swapchain::internal::hwnd_hook_target = nullptr;
