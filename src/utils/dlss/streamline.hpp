@@ -211,6 +211,18 @@ struct SwapchainCreationScope {
 
 // Borrowed parameters are valid only during the callback. Entry has no result yet.
 using PresentCallback = bool (*)(IDXGISwapChain*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*, bool, bool, HRESULT);
+// One output compositor may claim this invocation. Keep its counter alive even
+// if a callback resizes the chain before Present returns.
+struct GameFacingPresentScope {
+  std::shared_ptr<std::atomic_uint32_t> conversions;
+  ~GameFacingPresentScope() {
+    if (conversions) conversions->fetch_sub(1u, std::memory_order_release);
+  }
+  GameFacingPresentScope() = default;
+  GameFacingPresentScope(const GameFacingPresentScope&) = delete;
+  GameFacingPresentScope& operator=(const GameFacingPresentScope&) = delete;
+};
+using GameFacingPresentCallback = bool (*)(IDXGISwapChain*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*, bool, bool, HRESULT, GameFacingPresentScope*);
 
 struct HookStatus {
   bool diagnostics_enabled = false;
@@ -294,7 +306,7 @@ namespace internal {
 
 // The final argument identifies our concrete outer entry, not wrapper topology
 // inferred from an extracted interface or the calling thread.
-using PresentDispatchCallback = bool (*)(IDXGISwapChain*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*, bool, bool, HRESULT, bool);
+using PresentDispatchCallback = bool (*)(IDXGISwapChain*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*, bool, bool, HRESULT, GameFacingPresentScope*);
 static std::atomic<PresentDispatchCallback> present_callback = nullptr;
 static std::shared_mutex hook_mutex;
 
@@ -464,7 +476,8 @@ static const OuterSwapchainCallbacks* GetOuterSwapchainCallbacks() {
           }
         }
         const auto callback = present_callback.load(std::memory_order_acquire);
-        if (callback != nullptr && !callback(wrapper, interval, flags, parameters, present1, false, S_OK, true)) return S_OK;
+        GameFacingPresentScope game_facing;
+        if (callback != nullptr && !callback(wrapper, interval, flags, parameters, present1, false, S_OK, &game_facing)) return S_OK;
         HRESULT hr;
         if (present1) {
           hr = outer->Present1(interval, flags, parameters);
@@ -476,7 +489,7 @@ static const OuterSwapchainCallbacks* GetOuterSwapchainCallbacks() {
           infrastructure_state->latest_streamline_present_after_sequence = ++infrastructure_state->observation_sequence;
         }
         if (callback != nullptr) {
-          (void)callback(wrapper, interval, flags, parameters, present1, true, hr, true);
+          (void)callback(wrapper, interval, flags, parameters, present1, true, hr, &game_facing);
         }
         return hr; },
       .resize = [](IDXGISwapChain* wrapper, IDXGISwapChain4* outer, UINT count, UINT width,
@@ -982,10 +995,10 @@ static HRESULT DispatchNativePresent(IDXGISwapChain* native, UINT interval, UINT
   }
   const auto callback = present_callback.load(std::memory_order_acquire);
   HRESULT result = S_OK;
-  if (callback == nullptr || callback(wrapper, interval, flags, parameters, present1, false, S_OK, false)) {
+  if (callback == nullptr || callback(wrapper, interval, flags, parameters, present1, false, S_OK, nullptr)) {
     result = forward();
     if (callback != nullptr) {
-      (void)callback(wrapper, interval, flags, parameters, present1, true, result, false);
+      (void)callback(wrapper, interval, flags, parameters, present1, true, result, nullptr);
     }
   }
   return result;
@@ -1631,7 +1644,7 @@ using ConstantsObservationCallback = constants::Callback;
 
 namespace internal {
 
-struct __declspec(uuid("97369d61-50c4-42ab-aa2c-8024ce7beeec")) SharedData {
+struct __declspec(uuid("5ab6612c-46b2-4be9-b96b-f8ccc9aabb17")) SharedData {
   std::atomic<InterposerApi> interposer_api = InterposerApi::UNKNOWN;
   CallbackRegistry<swapchain::PresentCallback> swapchain_present_callbacks;
   CallbackRegistry<SwapchainGetBufferCallback> swapchain_get_buffer_callbacks;
@@ -1652,12 +1665,12 @@ struct __declspec(uuid("97369d61-50c4-42ab-aa2c-8024ce7beeec")) SharedData {
   swapchain::OuterSwapchainDispatch outer_swapchain_dispatch;
   cross_addon::parallel_flat_hash_map<IDXGISwapChain*, swapchain::NativePresentAssociation, std::shared_mutex>
       native_present_associations;
-  CallbackRegistry<swapchain::PresentCallback> game_facing_present_callbacks;
+  CallbackRegistry<swapchain::GameFacingPresentCallback> game_facing_present_callbacks;
 };
 
 static cross_addon::Shared<SharedData> shared;
 static std::vector<swapchain::PresentCallback> swapchain_present_callbacks;
-static std::vector<swapchain::PresentCallback> game_facing_present_callbacks;
+static std::vector<swapchain::GameFacingPresentCallback> game_facing_present_callbacks;
 static std::vector<SwapchainGetBufferCallback> swapchain_get_buffer_callbacks;
 static std::vector<SwapchainGetBufferOverrideCallback> swapchain_get_buffer_override_callbacks;
 static std::vector<swapchain::BeforeResizeCallback> swapchain_before_resize_callbacks;
@@ -1751,7 +1764,7 @@ static HRESULT DispatchBeforeSwapchainResize(IDXGISwapChain* swapchain) {
 
 static bool DispatchSwapchainPresent(IDXGISwapChain* swapchain, UINT interval, UINT flags,
                                      const DXGI_PRESENT_PARAMETERS* parameters, bool present1,
-                                     bool after, HRESULT result, bool game_facing) {
+                                     bool after, HRESULT result, swapchain::GameFacingPresentScope* game_facing) {
   bool continue_present = true;
   for (const auto callback : shared.data->swapchain_present_callbacks.Callbacks()) {
     continue_present = callback(swapchain, interval, flags, parameters, present1, after, result)
@@ -1759,7 +1772,7 @@ static bool DispatchSwapchainPresent(IDXGISwapChain* swapchain, UINT interval, U
   }
   if (game_facing) {
     for (const auto callback : shared.data->game_facing_present_callbacks.Callbacks()) {
-      continue_present = callback(swapchain, interval, flags, parameters, present1, after, result)
+      continue_present = callback(swapchain, interval, flags, parameters, present1, after, result, game_facing)
                          && continue_present;
     }
   }
@@ -2217,14 +2230,14 @@ static void UnregisterOnSwapchainPresentCallback(internal::swapchain::PresentCal
 
 // Only the host-facing outer Present boundary delivers this subscription.
 // Extracted/native calls retain the legacy subscription and forwarding path.
-static void RegisterOnGameFacingSwapchainPresentCallback(internal::swapchain::PresentCallback callback) {
+static void RegisterOnGameFacingSwapchainPresentCallback(internal::swapchain::GameFacingPresentCallback callback) {
   if (!RegisterCallback(&internal::game_facing_present_callbacks, callback)) return;
   if (internal::attached) {
     v2::RegisterCallback(&internal::shared.data->game_facing_present_callbacks, callback);
   }
 }
 
-static void UnregisterOnGameFacingSwapchainPresentCallback(internal::swapchain::PresentCallback callback) {
+static void UnregisterOnGameFacingSwapchainPresentCallback(internal::swapchain::GameFacingPresentCallback callback) {
   if (!UnregisterCallback(&internal::game_facing_present_callbacks, callback)) return;
   if (internal::attached) {
     internal::shared.data->game_facing_present_callbacks.Unregister(callback);

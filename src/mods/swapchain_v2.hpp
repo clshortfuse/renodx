@@ -10,6 +10,7 @@
 #include <d3d9.h>
 #include <dxgi.h>
 #include <dxgi1_6.h>
+#include <wrl/client.h>
 #include <windef.h>
 
 #include <frozen/unordered_map.h>
@@ -35,6 +36,9 @@
 #include <include/reshade.hpp>
 
 #include "../utils/bitwise.hpp"
+#include "../utils/custom_command_list.hpp"
+#include "../utils/dlss/streamline.hpp"
+#include "../utils/gpu_fence.hpp"
 #include "../utils/data.hpp"
 #include "../utils/device_proxy.hpp"
 #include "../utils/device_upgrade.hpp"
@@ -136,6 +140,47 @@ struct __declspec(uuid("ae120887-1452-4d54-b697-b27e84d0b616")) NativeCompositio
   std::unordered_map<uint64_t, std::unique_ptr<utils::draw::SwapchainProxyPass>> passes_by_back_buffer;
 };
 
+struct OuterRecording {
+  utils::custom_command_list::CustomCommandList<reshade::api::device_api::d3d12> commands;
+  utils::gpu_fence::Fence fence;
+  utils::swapchain::Handler pass;
+  uint64_t retirement = 0;
+
+  OuterRecording(reshade::api::device* device, UINT node_mask, const utils::swapchain::HandlerSettings& settings)
+      : commands(utils::custom_command_list::Create<reshade::api::device_api::d3d12>(device, D3D12_COMMAND_LIST_TYPE_DIRECT, node_mask)),
+        fence(device), pass(settings) {}
+
+  ~OuterRecording() {
+    if (commands != nullptr) {
+      if (!fence.WaitForCompletion(retirement)) {
+        utils::log::e("swapchain v2: cannot release outer recording before GPU retirement");
+        std::terminate();
+      }
+      pass.Destroy(commands->get_device());
+    }
+  }
+};
+
+struct OuterBuffer {
+  reshade::api::device* device;
+  Microsoft::WRL::ComPtr<ID3D12Resource> original;
+  reshade::api::resource replacement;
+  std::vector<std::unique_ptr<OuterRecording>> recordings;
+
+  ~OuterBuffer() {
+    recordings.clear();
+    utils::resource::OnDestroyResource(device, replacement);
+    device->destroy_resource(replacement);
+  }
+};
+
+struct __declspec(uuid("162dd05e-7240-4be9-a413-016a163433db")) OuterComposition {
+  const std::shared_ptr<std::atomic_uint32_t> conversions =
+      std::allocate_shared<std::atomic_uint32_t>(utils::cross_addon::allocator<std::atomic_uint32_t>{}, 0u);
+  std::shared_mutex mutex;
+  std::unordered_map<UINT, OuterBuffer> buffers;
+};
+
 struct __declspec(uuid("9b967dd3-cf41-47ae-aba3-e4163cec0afa")) DeviceData {
   std::shared_mutex mutex;
 
@@ -184,6 +229,7 @@ struct __declspec(uuid("9b967dd3-cf41-47ae-aba3-e4163cec0afa")) DeviceData {
 // Variables
 
 static bool attached = false;
+static bool use_streamline = false;
 static bool device_proxy_attached = false;
 static std::vector<utils::resource::ResourceUpgradeInfo> resource_upgrade_infos = {};
 
@@ -593,6 +639,130 @@ static bool RenderBridgeOutput(reshade::api::command_list* commands,
                                const utils::swapchain::HandlerRecordingCompletion& completion) {
   return swapchain_handler.RenderOutput(&bridge_renderers_by_back_buffer[target.handle][queue][commands],
                                         commands, source, target, completion);
+}
+
+static bool OnOuterGetBuffer(IDXGISwapChain* chain, UINT index, REFIID iid, IUnknown* resource, IUnknown** result) {
+  auto* paired = utils::dlss::streamline::FindReShadeSwapchain(chain);
+  if (paired == nullptr) return true;
+  auto* composition = utils::data::Get<OuterComposition>(paired);
+  if (composition == nullptr) return true;
+  Microsoft::WRL::ComPtr<ID3D12Resource> original;
+  if (FAILED(resource->QueryInterface(IID_PPV_ARGS(&original)))) return true;
+  const reshade::api::resource handle{reinterpret_cast<uintptr_t>(original.Get())};
+  reshade::api::device* device = nullptr;
+  reshade::api::resource_desc desc{};
+  if (!utils::resource::GetLiveResourceInfo(handle, [&](const auto& info) {
+        device = info.device;
+        desc = info.desc;
+      })) return true;
+  auto* data = utils::data::Get<DeviceData>(device);
+  if (data == nullptr) return true;
+  const std::unique_lock lock(composition->mutex);
+  auto& buffers = composition->buffers;
+  auto it = buffers.find(index);
+  const bool first_acquisition = it == buffers.end();
+  if (first_acquisition) {
+    desc.texture.format = data->swap_chain_clone_info.new_format;
+    desc.flags = reshade::api::resource_flags::none;
+    desc.usage |= reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::render_target;
+    reshade::api::resource replacement{};
+    if (!device->create_resource(desc, nullptr, reshade::api::resource_usage::present, &replacement)) {
+      utils::log::e("swapchain v2: failed to create outer replacement buffer ", index);
+      return false;
+    }
+    utils::resource::OnInitResource(device, desc, nullptr, reshade::api::resource_usage::present, replacement);
+    it = buffers.try_emplace(index, device, std::move(original), replacement).first;
+  }
+  const HRESULT hr = reinterpret_cast<ID3D12Resource*>(it->second.replacement.handle)->QueryInterface(iid, reinterpret_cast<void**>(result));
+  if (FAILED(hr)) {
+    utils::log::e("swapchain v2: replacement buffer interface unavailable: ", hr);
+    if (first_acquisition) buffers.erase(it);
+  }
+  return false;
+}
+
+static HRESULT OnOuterBeforeResize(IDXGISwapChain* chain) {
+  auto* paired = utils::dlss::streamline::FindReShadeSwapchain(chain);
+  if (paired == nullptr) return S_OK;
+  auto* composition = utils::data::Get<OuterComposition>(paired);
+  if (composition == nullptr) return S_OK;
+  const std::unique_lock lock(composition->mutex);
+  for (const auto& [index, buffer] : composition->buffers) {
+    for (const auto& recording : buffer.recordings) {
+      if (!recording->fence.IsComplete(recording->retirement)) return E_FAIL;
+    }
+  }
+  composition->buffers.clear();
+  return S_OK;
+}
+
+static bool OnOuterPresent(IDXGISwapChain* chain, UINT, UINT flags, const DXGI_PRESENT_PARAMETERS*, bool, bool after, HRESULT,
+                           utils::dlss::streamline::internal::swapchain::GameFacingPresentScope* scope) {
+  if (after) return true;
+  if ((flags & DXGI_PRESENT_TEST) != 0) return true;
+  auto* paired = utils::dlss::streamline::FindReShadeSwapchain(chain);
+  if (paired == nullptr) return true;
+  auto* composition = utils::data::Get<OuterComposition>(paired);
+  if (composition == nullptr) return true;
+  Microsoft::WRL::ComPtr<IDXGISwapChain3> indexed;
+  if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&indexed)))) return true;
+  const UINT index = indexed->GetCurrentBackBufferIndex();
+  const std::unique_lock lock(composition->mutex);
+  const auto found = composition->buffers.find(index);
+  if (found == composition->buffers.end()) return true;
+  auto& buffer = found->second;
+  auto* data = utils::data::Get<DeviceData>(buffer.device);
+  const reshade::api::resource target{reinterpret_cast<uintptr_t>(buffer.original.Get())};
+  Microsoft::WRL::ComPtr<utils::dlss::streamline::SwapchainData> owner_data;
+  UINT size = sizeof(void*);
+  Microsoft::WRL::ComPtr<IUnknown> owner;
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+  if (SUCCEEDED(chain->GetPrivateData(__uuidof(utils::dlss::streamline::SwapchainData), &size, owner_data.GetAddressOf()))) {
+    owner.Attach(owner_data->GetOwner(reshade::api::device_api::d3d12));
+  }
+  if (!owner || FAILED(owner.As(&queue))) {
+    utils::log::e("swapchain v2: outer Present has no D3D12 queue");
+    return false;
+  }
+  auto it = std::find_if(buffer.recordings.begin(), buffer.recordings.end(), [](const auto& slot) {
+    return slot->fence.IsComplete(slot->retirement);
+  });
+  if (it == buffer.recordings.end()) {
+    auto slot = std::make_unique<OuterRecording>(buffer.device, queue->GetDesc().NodeMask, utils::swapchain::HandlerSettings{
+        .vertex_shader = data->swap_chain_proxy_vertex_shader, .pixel_shader = data->swap_chain_proxy_pixel_shader,
+        .expected_constant_buffer_index = data->expected_constant_buffer_index,
+        .expected_constant_buffer_space = data->expected_constant_buffer_space,
+        .shader_injection = shader_injection, .shader_injection_size = shader_injection_size});
+    if (!slot->commands) {
+      utils::log::e("swapchain v2: outer Present command list unavailable");
+      return false;
+    }
+    it = buffer.recordings.insert(it, std::move(slot));
+  }
+  auto& slot = **it;
+  if (!utils::custom_command_list::Reset(slot.commands)) return false;
+  auto* list = slot.commands.get();
+  list->barrier(buffer.replacement, reshade::api::resource_usage::present, reshade::api::resource_usage::shader_resource_pixel);
+  const bool rendered = slot.pass.TryRecordOutput(list, buffer.replacement, target);
+  list->barrier(buffer.replacement, reshade::api::resource_usage::shader_resource_pixel, reshade::api::resource_usage::present);
+  if (!utils::custom_command_list::Close(slot.commands)) return false;
+  if (!rendered) {
+    utils::log::e("swapchain v2: outer Present conversion was not recorded");
+    return false;
+  }
+  ID3D12CommandList* submitted[]{reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native())};
+  queue->ExecuteCommandLists(1, submitted);
+  slot.retirement = utils::gpu_fence::QueueSignal(queue.Get(), &slot.fence);
+  if (slot.retirement == utils::gpu_fence::NO_SIGNAL) {
+    slot.retirement = utils::gpu_fence::QueueSignal(queue.Get(), &slot.fence);
+    if (slot.retirement == utils::gpu_fence::NO_SIGNAL) {
+      utils::log::e("swapchain v2: submitted conversion has no retirement point");
+      std::terminate();
+    }
+  }
+  scope->conversions = composition->conversions;
+  scope->conversions->fetch_add(1u, std::memory_order_release);
+  return true;
 }
 
 static void OnDestroyDevice(reshade::api::device* device) {
@@ -1027,6 +1197,9 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   const bool compose = use_resource_cloning && !data->swap_chain_proxy_pixel_shader.empty();
   if (compose) {
     utils::data::Create<NativeComposition>(swapchain);
+    if (use_streamline && device->get_api() == reshade::api::device_api::d3d12 && !data->swap_chain_proxy_vertex_shader.empty()) {
+      utils::data::Create<OuterComposition>(swapchain);
+    }
   }
 
   // Handle directly here instead of OnInitResourceInfo
@@ -1077,6 +1250,9 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
 }
 
 static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (auto* outer = utils::data::Get<OuterComposition>(swapchain)) {
+    utils::data::Delete(swapchain, outer);
+  }
   if (auto* composition = utils::data::Get<NativeComposition>(swapchain)) {
     for (auto& [handle, pass] : composition->passes_by_back_buffer) {
       pass->Destroy(swapchain->get_device());
@@ -1372,6 +1548,8 @@ inline void OnPresent(
     return;
   }
 
+  if (auto* outer = utils::data::Get<OuterComposition>(swapchain);
+      outer != nullptr && outer->conversions->load(std::memory_order_acquire) != 0u) return;
   auto* composition = utils::data::Get<NativeComposition>(swapchain);
   if (composition == nullptr) return;
   const auto back_buffer_handle = swapchain->get_current_back_buffer().handle;
@@ -1467,6 +1645,13 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
     case DLL_PROCESS_ATTACH:
       if (attached) return;
       attached = true;
+      if (use_streamline && use_resource_cloning) {
+        utils::custom_command_list::Use(fdw_reason);
+        utils::dlss::streamline::RegisterOnSwapchainGetBufferOverrideCallback(OnOuterGetBuffer);
+        utils::dlss::streamline::RegisterOnSwapchainBeforeResizeCallback(OnOuterBeforeResize);
+        utils::dlss::streamline::RegisterOnGameFacingSwapchainPresentCallback(OnOuterPresent);
+        utils::dlss::streamline::Use(fdw_reason);
+      }
       reshade::log::message(reshade::log::level::info, "mods::swapchain attached.");
 #if RESHADE_API_VERSION >= 17
       // create_device handled by utils::device_proxy
@@ -1505,6 +1690,13 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
     case DLL_PROCESS_DETACH:
       if (!attached) return;
       attached = false;
+      if (use_streamline && use_resource_cloning) {
+        utils::dlss::streamline::UnregisterOnGameFacingSwapchainPresentCallback(OnOuterPresent);
+        utils::dlss::streamline::UnregisterOnSwapchainBeforeResizeCallback(OnOuterBeforeResize);
+        utils::dlss::streamline::UnregisterOnSwapchainGetBufferOverrideCallback(OnOuterGetBuffer);
+        utils::dlss::streamline::Use(fdw_reason);
+        utils::custom_command_list::Use(fdw_reason);
+      }
 #if RESHADE_API_VERSION >= 17
       // create_device handled by utils::device_proxy
 #endif
