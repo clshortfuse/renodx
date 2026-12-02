@@ -216,53 +216,59 @@ struct Handler : HandlerCallbacks {
       *recording = std::make_unique<Handler>(settings);
     }
     (*recording)->recording_completion = completion;
+    return (*recording)->TryRecordOutput(commands, source, target);
+  }
+
+  /// The source must already be shader-readable. The caller submits the list and
+  /// keeps this handler alive until completion. D3D12 targets enter and leave in PRESENT.
+  bool TryRecordOutput(reshade::api::command_list* commands, reshade::api::resource source,
+                       reshade::api::resource target) {
     const auto api = commands->get_device()->get_api();
     if (api == reshade::api::device_api::d3d12) {
       commands->barrier(target, reshade::api::resource_usage::present, reshade::api::resource_usage::render_target);
     }
-    auto& renderer = **recording;
-    if (renderer.pass.render_target_slots.resources.size() != 1 || renderer.pass.render_target_slots.resources[0].handle != target.handle) {
-      renderer.pass.render_target_slots.views.clear();
-      renderer.pass.render_target_slots.view_descs.clear();
-      renderer.pass.render_target_slots.render_pass_descs.clear();
-      renderer.pass.render_target_slots.resources = {target};
-      renderer.pass.render_target_slots.resource_descs.clear();
+    if (pass.render_target_slots.resources.size() != 1 || pass.render_target_slots.resources[0].handle != target.handle) {
+      pass.render_target_slots.views.clear();
+      pass.render_target_slots.view_descs.clear();
+      pass.render_target_slots.render_pass_descs.clear();
+      pass.render_target_slots.resources = {target};
+      pass.render_target_slots.resource_descs.clear();
     }
-    if (renderer.pass.shader_resource_slots.resources.size() != 1 || renderer.pass.shader_resource_slots.resources[0].handle != source.handle) {
-      renderer.pass.shader_resource_slots.views.clear();
-      renderer.pass.shader_resource_slots.view_descs.clear();
-      renderer.pass.shader_resource_slots.resources = {source};
-      renderer.pass.shader_resource_slots.resource_descs.clear();
+    if (pass.shader_resource_slots.resources.size() != 1 || pass.shader_resource_slots.resources[0].handle != source.handle) {
+      pass.shader_resource_slots.views.clear();
+      pass.shader_resource_slots.view_descs.clear();
+      pass.shader_resource_slots.resources = {source};
+      pass.shader_resource_slots.resource_descs.clear();
     }
-    renderer.pass.render_target_load_op = reshade::api::render_pass_load_op::discard;
-    renderer.pass.pipeline_subobjects.vertex_shader = renderer.settings.vertex_shader;
-    renderer.pass.pipeline_subobjects.pixel_shader = renderer.settings.pixel_shader;
-    renderer.pass.pipeline_subobjects.compute_shader = {};
-    if (renderer.pass.sampler_descs.empty()) {
-      renderer.pass.sampler_descs.push_back(reshade::api::sampler_desc{});
+    pass.render_target_load_op = reshade::api::render_pass_load_op::discard;
+    pass.pipeline_subobjects.vertex_shader = settings.vertex_shader;
+    pass.pipeline_subobjects.pixel_shader = settings.pixel_shader;
+    pass.pipeline_subobjects.compute_shader = {};
+    if (pass.sampler_descs.empty()) {
+      pass.sampler_descs.push_back(reshade::api::sampler_desc{});
     }
-    renderer.pass.push_constants.clear();
+    pass.push_constants.clear();
     const bool root_constants = api == reshade::api::device_api::d3d12 || api == reshade::api::device_api::vulkan;
-    if (renderer.settings.shader_injection_size != 0u) {
+    if (settings.shader_injection_size != 0u) {
       uint8_t register_index;
-      if (renderer.settings.expected_constant_buffer_index == -1) {
+      if (settings.expected_constant_buffer_index == -1) {
         register_index = (root_constants ? 0 : 13);
       } else {
-        register_index = static_cast<uint8_t>(renderer.settings.expected_constant_buffer_index);
+        register_index = static_cast<uint8_t>(settings.expected_constant_buffer_index);
       }
       const render::ConstantBuffersSlots slot = {
           .slot = register_index,
-          .space = (root_constants ? static_cast<uint8_t>(renderer.settings.expected_constant_buffer_space) : uint8_t{0}),
+          .space = (root_constants ? static_cast<uint8_t>(settings.expected_constant_buffer_space) : uint8_t{0}),
       };
-      renderer.pass.push_constants[slot] = std::span<const float>(renderer.settings.shader_injection, renderer.settings.shader_injection_size);
+      pass.push_constants[slot] = std::span<const float>(settings.shader_injection, settings.shader_injection_size);
     }
-    renderer.pass.revert_state_after_render = false;
-    renderer.pass.flush_after_render = false;
-    if (!renderer.pass.Render(commands)) return false;
+    pass.revert_state_after_render = false;
+    pass.flush_after_render = false;
+    const bool rendered = pass.Render(commands);
     if (api == reshade::api::device_api::d3d12) {
       commands->barrier(target, reshade::api::resource_usage::render_target, reshade::api::resource_usage::present);
     }
-    return true;
+    return rendered;
   }
 
   // Restore the original bindings before clone destruction. Null queue is
