@@ -5,289 +5,372 @@
 
 #pragma once
 
-#define NOMINMAX
+#define SL1_NO_API_DECLARATIONS
+#include "../../../include/streamline_v1/sl.h"
+#undef SL1_NO_API_DECLARATIONS
 
-#include <cstdlib>
-#include <unordered_map>
+#include <algorithm>
+#include <atomic>
+#include <exception>
+#include <vector>
 
-#include <detours.h>
-
-#include <d3d11.h>
-#include <d3d12.h>
-#include <dxgi.h>
-#include <dxgi1_6.h>
-
-#include <Dbghelp.h>  // For ImageDirectoryEntryToData
-#include <Psapi.h>    // For MODULEINFO
-#include <Windows.h>
-#include <wrl/client.h>
-
-#pragma comment(lib, "Dbghelp.lib")
-
-#include <cstdint>
-#include <filesystem>
-#include <format>
-#include <gtl/phmap.hpp>
-
-#include <iostream>
-#include <sstream>
-
+#include <sl.h>
 #include <include/reshade.hpp>
-#include "../../../external/reshade/source/dxgi/dxgi_factory.hpp"
-#include "../../../external/reshade/source/dxgi/dxgi_swapchain.hpp"
-#include "../format.hpp"
-#include "../iat_hook.hpp"
-#include "../resource.hpp"
 
-// https://github.com/NVIDIAGameWorks/Streamline/blob/main/docs/ProgrammingGuide.md
-// https://github.com/NVIDIAGameWorks/Streamline/blob/main/docs/ProgrammingGuideDLSS_G.md
-// https://github.com/NVIDIAGameWorks/Streamline/blob/main/docs/ProgrammingGuideManualHooking.md
+#include "../detour.hpp"
+#include "../directx.hpp"
+#include "./streamline_callback_registry.hpp"
+#include "./streamline_constants.hpp"
+#include "./streamline_evaluation.hpp"
+#include "./streamline_resource_tag_replacement.hpp"
 
-namespace renodx::utils::streamline::v1 {
+namespace renodx::utils::dlss::streamline::v1 {
 
-#include <streamline_v1/sl.h>
+static sl1::PFunSlSetTag* Real_slSetTag = nullptr;
+static sl1::PFunSlSetConstants* Real_slSetConstants = nullptr;
+static sl1::PFunSlSetFeatureEnabled* Real_slSetFeatureEnabled = nullptr;
+static sl1::PFunSlEvaluateFeature* Real_slEvaluateFeature = nullptr;
 
-namespace internal {
+static std::atomic<resource_tag_replacement::DispatchCallback> dispatch_tag_replacements = nullptr;
+static resource_tag_replacement::ResourceLookupCallback lookup_tagged_resource = nullptr;
+static evaluation::BeforeCallback dispatch_evaluation_before = nullptr;
+static evaluation::AfterCallback dispatch_evaluation_after = nullptr;
+static constants::Callback dispatch_constants = nullptr;
+template <typename FunctionPointer>
+struct FunctionPointerCallbacks;
 
-static bool is_primary_hook = false;
-
-static bool attached = false;
-}  // namespace internal
-
-std::unordered_map<void*, void*> fg_wrapped_to_unwrapped;
-
-struct __declspec(uuid("0197a8da-3f36-7bc7-8233-dc4b149e14e7")) SwapchainData {
-  reshade::api::swapchain* swapchain = nullptr;
-  void* device_wrapper = nullptr;
+template <typename Result, typename... Arguments>
+struct FunctionPointerCallbacks<Result (*)(Arguments...)> {
+  using Before = void (*)(Arguments...);
+  using After = void (*)(Arguments..., Result result);
 };
 
-HMODULE sl_interposer_dll = nullptr;
-decltype(&sl1::slInit) real_slInit = nullptr;
-SL_API bool hooked_slInit(const sl1::Preferences& pref, int applicationId = sl1::kUniqueApplicationId) {
-  /*
-      //! Optional - In non-production builds it is useful to enable debugging console window
-    bool showConsole = false;
-    //! Optional - Various logging levels
-    LogLevel logLevel = eLogLevelDefault;
-    //! Optional - Absolute paths to locations where to look for plugins, first path in the list has the highest priority
-    const wchar_t** pathsToPlugins = {};
-    //! Optional - Number of paths to search
-    uint32_t numPathsToPlugins = 0;
-    //! Optional - Absolute path to location where logs and other data should be stored
-    //! NOTE: Set this to nullptr in order to disable logging to a file
-    const wchar_t* pathToLogsAndData = {};
-    //! Optional - Allows resource allocation tracking on the host side
-    pfunResourceAllocateCallback* allocateCallback = {};
-    //! Optional - Allows resource deallocation tracking on the host side
-    pfunResourceReleaseCallback* releaseCallback = {};
-    //! Optional - Allows log message tracking including critical errors if they occur
-    pfunLogMessageCallback* logMessageCallback = {};
-    //! Optional - Flags used to enable or disable advanced options
-    PreferenceFlags flags{};
-    //! Required - Features to load (assuming appropriate plugins are found), if not specified NO features will be loaded by default
-    const Feature* featuresToLoad = {};
-    //! Required - Number of features to load, only used when list is not a null pointer
-    uint32_t numFeaturesToLoad = 0;
-    //! Reserved for future expansion, must be set to null
-    void* ext = {};
-  */
+using SetTagCallback = FunctionPointerCallbacks<decltype(Real_slSetTag)>::After;
+using SetConstantsCallback = FunctionPointerCallbacks<decltype(Real_slSetConstants)>::After;
+using SetFeatureEnabledCallback = FunctionPointerCallbacks<decltype(Real_slSetFeatureEnabled)>::After;
+using FeatureEvaluateCallback = FunctionPointerCallbacks<decltype(Real_slEvaluateFeature)>::Before;
+using FeatureEvaluatedCallback = FunctionPointerCallbacks<decltype(Real_slEvaluateFeature)>::After;
 
-  std::stringstream s;
-  s << "utils::dlss_hook::slInit(pref = {";
-  s << " showConsole: " << std::boolalpha << pref.showConsole;
-  s << ", logLevel: " << static_cast<uint32_t>(pref.logLevel);
-  if (pref.pathsToPlugins != nullptr && pref.numPathsToPlugins > 0)
-    for (auto i = 0u; i < pref.numPathsToPlugins; ++i) {
-      auto item = pref.pathsToPlugins[i];
-      s << ", pathToPlugin[" << i << "]: ";
-      if (item == nullptr) {
-        s << "nullptr";
-        break;
-      } else {
-        auto path = std::filesystem::path(item);
-        s << path.string();
-      }
-    }
-  s << ", pathToLogsAndData: " << (pref.pathToLogsAndData != nullptr ? std::filesystem::path(pref.pathToLogsAndData).string() : "");
-  s << ", flags:";
-  bool has_flag = false;
-  if (pref.flags & sl1::PreferenceFlags::ePreferenceFlagDisableCLStateTracking) {
-    s << " DisableCLStateTracking";
-    has_flag = true;
-  }
-  if (pref.flags & sl1::PreferenceFlags::ePreferenceFlagDisableDebugText) {
-    s << " DisableDebugText";
-    has_flag = true;
-  }
-  if (!has_flag) {
-    s << " None";
-  }
+struct __declspec(uuid("dd1a2dae-1a80-485e-9efb-2468580bd103")) CallbackSharedData {
+  CallbackRegistry<SetTagCallback> set_tag_callbacks;
+  CallbackRegistry<SetConstantsCallback> set_constants_callbacks;
+  CallbackRegistry<SetFeatureEnabledCallback> set_feature_enabled_callbacks;
+  CallbackRegistry<FeatureEvaluateCallback> feature_evaluate_callbacks;
+  CallbackRegistry<FeatureEvaluatedCallback> feature_evaluated_callbacks;
+};
+static cross_addon::Shared<CallbackSharedData> callback_shared;
 
-  if (pref.numFeaturesToLoad > 0) {
-    s << ", featuresToLoad: ";
-    for (auto i = 0u; i < pref.numFeaturesToLoad; ++i) {
-      switch ((uint32_t)pref.featuresToLoad[i]) {
-        case 0:    s << "DLSS"; break;
-        case 1:    s << "NRD"; break;
-        case 2:    s << "NIS"; break;
-        case 3:    s << "Reflex"; break;
-        case 4:    s << "PCL"; break;
-        case 5:    s << "DeepDVC"; break;
-        case 6:    s << "Latewarp"; break;
-        case 1000: s << "DLSS_G"; break;  // Undocumented eFeatureDLSS_G;
-        case 1001: s << "DLSS_RR"; break;
-        case 1002: s << "NvPerf"; break;
-        case 1003: s << "DirectSR"; break;
-        case 9999: s << "ImGUI"; break;
-        default:
-          s << std::format("Unknown ({})", static_cast<uint32_t>(pref.featuresToLoad[i]));
-          break;
-      }
+// Return true to consume a tag submission without calling Streamline. Consumed
+// calls return success; post-call observers only receive actual vendor calls.
+using SetTagBlockCallback = bool (*)(const sl1::Resource*, sl1::BufferType, uint32_t, const sl1::Extent*);
+struct __declspec(uuid("ebca78cd-df8f-4953-9e45-3aef79dd5015")) TagBlockCallbackSharedData {
+  CallbackRegistry<SetTagBlockCallback> callbacks;
+};
+static cross_addon::Shared<TagBlockCallbackSharedData> tag_block_callback_shared;
 
-      if (i < pref.numFeaturesToLoad - 1) {
-        s << ", ";
-      }
-    }
-  }
+using TagSubmissionCallback = void (*)(const sl1::Resource*, sl1::BufferType, uint32_t, const sl1::Extent*);
+struct __declspec(uuid("9a7189be-fdbb-43a8-b71c-e43475289c2d")) TagSubmissionSharedData {
+  CallbackRegistry<TagSubmissionCallback> callbacks;
+};
+static cross_addon::Shared<TagSubmissionSharedData> tag_submission_shared;
 
-  // s << ", applicationId: " << pref.applicationId;
-  // s << ", engine: " << static_cast<uint32_t>(pref.engine);
-  // s << ", engineVersion: " << (pref.engineVersion != nullptr ? pref.engineVersion : "nullptr");
-  // s << ", projectId: " << (pref.projectId != nullptr ? pref.projectId : "nullptr");
-  // s << ", renderAPI: " << static_cast<uint32_t>(pref.renderAPI);
-  s << " })";
-  reshade::log::message(reshade::log::level::debug, s.str().c_str());
+static bool callback_registry_attached = false;
+static void (*notify_callback_demand_changed)() = nullptr;
 
-  auto pref_copy = pref;
-#ifndef NDEBUG
-  pref_copy.showConsole = true;
-  // pref_copy.flags &= ~sl1::PreferenceFlags::eUseManualHooking;
-  pref_copy.logLevel = sl1::LogLevel::eLogLevelVerbose;
-#endif
-
-  return real_slInit(pref_copy, applicationId);
+static void AttachCallbackRegistryModule() {
+  callback_registry_attached = true;
+  tag_submission_shared.RegisterModule();
+  callback_shared.RegisterModule();
+  tag_block_callback_shared.RegisterModule();
 }
 
-static gtl::parallel_node_hash_map<uint64_t, sl1::Resource> resource_map;
-static gtl::parallel_node_hash_map<sl::BufferType, sl1::Resource> resource_tags;
-
-static decltype(&sl1::slSetTag) real_slSetTag = nullptr;
-SL_API bool hooked_slSetTag(const sl1::Resource* resource, sl1::BufferType tag, uint32_t id = 0, const sl1::Extent* extent = nullptr) {
-  auto known_resource = resource_tags.find(tag);
-  if (known_resource == resource_tags.end() || known_resource->second.native != resource->native) {
-    std::stringstream s;
-    s << "utils::streamline_v1::slSetTag(";
-    switch (tag) {
-      case sl1::BufferType::eBufferTypeDepth:                    s << "Depth"; break;
-      case sl1::BufferType::eBufferTypeMVec:                     s << "MVec"; break;
-      case sl1::BufferType::eBufferTypeHUDLessColor:             s << "HUDLessColor"; break;
-      case sl1::BufferType::eBufferTypeScalingInputColor:        s << "ScalingInputColor"; break;
-      case sl1::BufferType::eBufferTypeScalingOutputColor:       s << "ScalingOutputColor"; break;
-      case sl1::BufferType::eBufferTypeNormals:                  s << "Normals"; break;
-      case sl1::BufferType::eBufferTypeRoughness:                s << "Roughness"; break;
-      case sl1::BufferType::eBufferTypeAlbedo:                   s << "Albedo"; break;
-      case sl1::BufferType::eBufferTypeSpecularAlbedo:           s << "SpecularAlbedo"; break;
-      case sl1::BufferType::eBufferTypeIndirectAlbedo:           s << "IndirectAlbedo"; break;
-      case sl1::BufferType::eBufferTypeSpecularMVec:             s << "SpecularMVec"; break;
-      case sl1::BufferType::eBufferTypeDisocclusionMask:         s << "DisocclusionMask"; break;
-      case sl1::BufferType::eBufferTypeEmissive:                 s << "Emissive"; break;
-      case sl1::BufferType::eBufferTypeExposure:                 s << "Exposure"; break;
-      case sl1::BufferType::eBufferTypeNormalRoughness:          s << "NormalRoughness"; break;
-      case sl1::BufferType::eBufferTypeDiffuseHitNoisy:          s << "DiffuseHitNoisy"; break;
-      case sl1::BufferType::eBufferTypeDiffuseHitDenoised:       s << "DiffuseHitDenoised"; break;
-      case sl1::BufferType::eBufferTypeSpecularHitNoisy:         s << "SpecularHitNoisy"; break;
-      case sl1::BufferType::eBufferTypeSpecularHitDenoised:      s << "SpecularHitDenoised"; break;
-      case sl1::BufferType::eBufferTypeShadowNoisy:              s << "ShadowNoisy"; break;
-      case sl1::BufferType::eBufferTypeShadowDenoised:           s << "ShadowDenoised"; break;
-      case sl1::BufferType::eBufferTypeAmbientOcclusionNoisy:    s << "AmbientOcclusionNoisy"; break;
-      case sl1::BufferType::eBufferTypeAmbientOcclusionDenoised: s << "AmbientOcclusionDenoised"; break;
-      case sl1::BufferType::eBufferTypeUIHint:                   s << "UIHint"; break;
-      case sl1::BufferType::eBufferTypeShadowHint:               s << "ShadowHint"; break;
-      case sl1::BufferType::eBufferTypeReflectionHint:           s << "ReflectionHint"; break;
-      case sl1::BufferType::eBufferTypeParticleHint:             s << "ParticleHint"; break;
-      case sl1::BufferType::eBufferTypeTransparencyHint:         s << "TransparencyHint"; break;
-      case sl1::BufferType::eBufferTypeAnimatedTextureHint:      s << "AnimatedTextureHint"; break;
-      case sl1::BufferType::eBufferTypeBiasCurrentColorHint:     s << "BiasCurrentColorHint"; break;
-      case sl1::BufferType::eBufferTypeRaytracingDistance:       s << "RaytracingDistance"; break;
-      case sl1::BufferType::eBufferTypeReflectionMotionVectors:  s << "ReflectionMotionVectors"; break;
-      case sl1::BufferType::eBufferTypePosition:                 s << "Position"; break;
-      case sl1::BufferType::eBufferTypeInvalidDepthMotionHint:   s << "InvalidDepthMotionHint"; break;
-
-      default:
-        s << std::format("Unknown ({})", static_cast<uint32_t>(tag));
-        break;
-    }
-    s << ": ";
-    s << PRINT_PTR((uintptr_t)resource->native);
-
-    s << ")";
-    reshade::log::message(reshade::log::level::debug, s.str().c_str());
-    resource_tags[tag] = *resource;
-  }
-
-  auto& value = resource_map[(uint64_t)resource->native];
-  if (value.native == nullptr) {
-    auto* info = renodx::utils::resource::GetResourceInfo(reshade::api::resource{(uint64_t)resource->native});
-    if (info == nullptr) {
-      reshade::log::message(
-          reshade::log::level::error,
-          std::format("utils::dlss_hook::slSetTag() - Resource info not found for resource: {}", (void*)resource->native).c_str());
-      real_slSetTag(resource, tag, id, extent);
-    }
-    if (info->clone_info != nullptr) {
-      reshade::log::message(reshade::log::level::debug,
-                            std::format("utils::dlss_hook::slSetTag() - Using clone resource: {}", (void*)info->clone.handle).c_str());
-      value.native = (void*)info->clone.handle;
-    } else {
-      value.native = resource->native;
-    }
-    value.type = resource->type;
-    value.state = resource->state;
-  }
-
-  if (value.native != resource->native) {
-    value.state = resource->state;
-    return real_slSetTag(&value, tag, id, extent);
-  }
-
-  // return sl1::Result::eOk;
-
-  return real_slSetTag(resource, tag, id, extent);
+static void DetachCallbackRegistryModule() {
+  callback_registry_attached = false;
+  tag_submission_shared.data->callbacks.WithdrawModule();
+  tag_submission_shared.UnregisterModule();
+  tag_block_callback_shared.data->callbacks.WithdrawModule();
+  tag_block_callback_shared.UnregisterModule();
+  callback_shared.data->set_tag_callbacks.WithdrawModule();
+  callback_shared.data->set_constants_callbacks.WithdrawModule();
+  callback_shared.data->set_feature_enabled_callbacks.WithdrawModule();
+  callback_shared.data->feature_evaluate_callbacks.WithdrawModule();
+  callback_shared.data->feature_evaluated_callbacks.WithdrawModule();
+  callback_shared.UnregisterModule();
 }
 
-bool (*real_slUpgradeInterface)(void** baseInterface) = nullptr;
-SL_API bool hooked_slUpgradeInterface(void** baseInterface) {
-  reshade::log::message(reshade::log::level::debug, "utils::dlss_hook::slUpgradeInterface()");
-  return real_slUpgradeInterface(baseInterface);
+static void RegisterOnTagSubmissionCallback(TagSubmissionCallback callback) {
+  if (!callback_registry_attached) return;
+  if (tag_submission_shared.data == nullptr) return;
+  tag_submission_shared.data->callbacks.Register(callback);
 }
 
-static const std::vector<std::tuple<const char*, void**, void*>> VTABLE_HOOKS = {
-    {"slInit", (void**)&real_slInit, &hooked_slInit},
-    {"slSetTag", (void**)&real_slSetTag, &hooked_slSetTag},
-    // {"slSetD3DDevice", (void**)&real_slSetD3DDevice, &hooked_slSetD3DDevice},
-    // {"slSetTagForFrame", &real_slSetTagForFrame, &hooked_slSetTagForFrame},
-    {"slUpgradeInterface", (void**)&real_slUpgradeInterface, &hooked_slUpgradeInterface},
-    // {"slGetNativeInterface", (void**)&real_slGetNativeInterface, &hooked_slGetNativeInterface},
-    // {"slDLSSSetOptions", (void**)&real_slDLSSSetOptions, &hooked_slDLSSSetOptions},
-    // {"CreateDXGIFactory", &real_CreateDXGIFactory, &hooked_CreateDXGIFactory},
-    // {"CreateDXGIFactory1", &real_CreateDXGIFactory1, &hooked_CreateDXGIFactory1},
-    // {"CreateDXGIFactory2", &real_CreateDXGIFactory2, &hooked_CreateDXGIFactory2},
-    // {"D3D12CreateDevice", &real_D3D12CreateDevice, &hooked_D3D12CreateDevice},
+static void UnregisterOnTagSubmissionCallback(TagSubmissionCallback callback) {
+  if (tag_submission_shared.data == nullptr) return;
+  tag_submission_shared.data->callbacks.Unregister(callback);
+}
+
+static void RegisterOnSetTagCallback(SetTagCallback callback) {
+  if (!callback_registry_attached) return;
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data == nullptr) return;
+  callback_shared.data->set_tag_callbacks.Register(callback);
+}
+
+static void RegisterOnSetTagBlockCallback(SetTagBlockCallback callback) {
+  if (!callback_registry_attached) return;
+  if (tag_block_callback_shared.data == nullptr) return;
+  tag_block_callback_shared.data->callbacks.Register(callback);
+}
+
+static void UnregisterOnSetTagBlockCallback(SetTagBlockCallback callback) {
+  if (tag_block_callback_shared.data == nullptr) return;
+  tag_block_callback_shared.data->callbacks.Unregister(callback);
+}
+
+static void UnregisterOnSetTagCallback(SetTagCallback callback) {
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data == nullptr) return;
+  callback_shared.data->set_tag_callbacks.Unregister(callback);
+}
+
+static void RegisterOnSetConstantsCallback(SetConstantsCallback callback) {
+  if (!callback_registry_attached) return;
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data == nullptr) return;
+  if (callback_shared.data->set_constants_callbacks.Register(callback) && notify_callback_demand_changed != nullptr) {
+    notify_callback_demand_changed();
+  }
+}
+
+static void UnregisterOnSetConstantsCallback(SetConstantsCallback callback) {
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data == nullptr) return;
+  if (callback_shared.data->set_constants_callbacks.Unregister(callback) && notify_callback_demand_changed != nullptr) {
+    notify_callback_demand_changed();
+  }
+}
+
+static void RegisterOnSetFeatureEnabledCallback(SetFeatureEnabledCallback callback) {
+  if (!callback_registry_attached) return;
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data == nullptr) return;
+  if (callback_shared.data->set_feature_enabled_callbacks.Register(callback) && notify_callback_demand_changed != nullptr) {
+    notify_callback_demand_changed();
+  }
+}
+
+static void UnregisterOnSetFeatureEnabledCallback(SetFeatureEnabledCallback callback) {
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data == nullptr) return;
+  if (callback_shared.data->set_feature_enabled_callbacks.Unregister(callback) && notify_callback_demand_changed != nullptr) {
+    notify_callback_demand_changed();
+  }
+}
+
+static void RegisterOnFeatureEvaluateCallback(FeatureEvaluateCallback callback) {
+  if (!callback_registry_attached) return;
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data == nullptr) return;
+  if (callback_shared.data->feature_evaluate_callbacks.Register(callback) && notify_callback_demand_changed != nullptr) {
+    notify_callback_demand_changed();
+  }
+}
+
+static void UnregisterOnFeatureEvaluateCallback(FeatureEvaluateCallback callback) {
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data == nullptr) return;
+  if (callback_shared.data->feature_evaluate_callbacks.Unregister(callback) && notify_callback_demand_changed != nullptr) {
+    notify_callback_demand_changed();
+  }
+}
+
+static void RegisterOnFeatureEvaluatedCallback(FeatureEvaluatedCallback callback) {
+  if (!callback_registry_attached) return;
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data == nullptr) return;
+  if (callback_shared.data->feature_evaluated_callbacks.Register(callback) && notify_callback_demand_changed != nullptr) {
+    notify_callback_demand_changed();
+  }
+}
+
+static void UnregisterOnFeatureEvaluatedCallback(FeatureEvaluatedCallback callback) {
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data == nullptr) return;
+  if (callback_shared.data->feature_evaluated_callbacks.Unregister(callback) && notify_callback_demand_changed != nullptr) {
+    notify_callback_demand_changed();
+  }
+}
+
+static bool Hooked_slSetTag(const sl1::Resource* resource, sl1::BufferType type, uint32_t viewport,
+                            const sl1::Extent* extent) {
+  if (tag_submission_shared.data != nullptr) {
+    for (const auto callback : tag_submission_shared.data->callbacks.Callbacks()) {
+      callback(resource, type, viewport, extent);
+    }
+  }
+  cross_addon::vector<resource_tag_replacement::Replacement> replacements;
+  if (const auto dispatch = dispatch_tag_replacements.load(std::memory_order_acquire); dispatch != nullptr) {
+    const resource_tag_replacement::Tag tag = {
+        .type = static_cast<sl::BufferType>(type),
+        .native = resource == nullptr ? nullptr : resource->native,
+        .extent = (extent == nullptr ? sl::Extent{} : sl::Extent{
+            .top = extent->top, .left = extent->left, .width = extent->width, .height = extent->height}),
+    };
+    dispatch({.viewport = sl::ViewportHandle(viewport),
+              .tags = &tag,
+              .count = 1u,
+              .v1 = true},
+             &replacements);
+  }
+  sl1::Resource replacement_resource = {};
+  bool replaced = false;
+  for (auto replacement_it = replacements.rbegin(); replacement_it != replacements.rend(); ++replacement_it) {
+    const auto& replacement = *replacement_it;
+    if (replacement.type != static_cast<sl::BufferType>(type)) continue;
+    replaced = true;
+    if (replacement.resource == nullptr) {
+      resource = nullptr;
+      break;
+    }
+    replacement_resource = {
+        .type = replacement.resource->type == sl::ResourceType::eBuffer
+                    ? sl1::eResourceTypeBuffer
+                    : sl1::eResourceTypeTex2d,
+        .native = replacement.resource->native,
+        .memory = replacement.resource->memory,
+        .view = replacement.resource->view,
+        .state = replacement.resource->state,
+    };
+    resource = &replacement_resource;
+    break;
+  }
+  if (!replaced && tag_block_callback_shared.data != nullptr) {
+    for (const auto callback : tag_block_callback_shared.data->callbacks.Callbacks()) {
+      if (callback(resource, type, viewport, extent)) return true;
+    }
+  }
+  sl1::Resource redirected_resource;
+  if (!replaced && resource != nullptr && resource->native != nullptr && lookup_tagged_resource != nullptr) {
+    resource_tag_replacement::ResourceLookup lookup;
+    if (lookup_tagged_resource(resource->native, &lookup) && lookup.cloned) {
+      redirected_resource = *resource;
+      redirected_resource.native = lookup.native;
+      resource = &redirected_resource;
+    }
+  }
+
+  const bool result = Real_slSetTag(resource, type, viewport, extent);
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data != nullptr) {
+    for (const auto callback : callback_shared.data->set_tag_callbacks.Callbacks()) {
+      callback(resource, type, viewport, extent, result);
+    }
+  }
+  return result;
+}
+
+static bool Hooked_slSetConstants(const sl1::Constants& constants, uint32_t frame_index, uint32_t viewport) {
+  const bool result = Real_slSetConstants(constants, frame_index, viewport);
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data != nullptr) {
+    for (const auto callback : callback_shared.data->set_constants_callbacks.Callbacks()) {
+      callback(constants, frame_index, viewport, result);
+    }
+  }
+  if (dispatch_constants != nullptr) {
+    dispatch_constants({.frame_index = frame_index,
+                        .viewport = viewport,
+                        .jitter_x = constants.jitterOffset.x,
+                        .jitter_y = constants.jitterOffset.y,
+                        .motion_vector_scale_x = constants.mvecScale.x,
+                        .motion_vector_scale_y = constants.mvecScale.y,
+                        .camera_near = constants.cameraNear,
+                        .camera_far = constants.cameraFar,
+                        .succeeded = result});
+  }
+  return result;
+}
+
+static bool Hooked_slSetFeatureEnabled(sl1::Feature feature, bool enabled) {
+  const bool result = Real_slSetFeatureEnabled(feature, enabled);
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data != nullptr) {
+    for (const auto callback : callback_shared.data->set_feature_enabled_callbacks.Callbacks()) {
+      callback(feature, enabled, result);
+    }
+  }
+  return result;
+}
+
+static bool Hooked_slEvaluateFeature(sl1::CommandBuffer* command_buffer, sl1::Feature feature, uint32_t frame_index,
+                                     uint32_t viewport) {
+  assert(callback_shared.data != nullptr);
+  if (callback_shared.data != nullptr) {
+    for (const auto callback : callback_shared.data->feature_evaluate_callbacks.Callbacks()) {
+      callback(command_buffer, feature, frame_index, viewport);
+    }
+  }
+  const evaluation::Event event = {
+      .feature = static_cast<uint32_t>(feature),
+      .frame_index = frame_index,
+      .viewport = viewport,
+      .application_command_buffer = command_buffer,
+      .evaluation_command_buffer = command_buffer,
+      .has_viewport = true,
+      .v1 = true,
+  };
+  if (dispatch_evaluation_before != nullptr) dispatch_evaluation_before(event);
+
+  const auto complete = [&](bool result, std::exception_ptr failure) {
+    if (callback_shared.data != nullptr) {
+      for (const auto callback : callback_shared.data->feature_evaluated_callbacks.Callbacks()) {
+        try {
+          callback(command_buffer, feature, frame_index, viewport, result);
+        } catch (...) {
+          if (failure == nullptr) failure = std::current_exception();
+        }
+      }
+    }
+    if (dispatch_evaluation_after != nullptr) {
+      try {
+        dispatch_evaluation_after(event, static_cast<uint32_t>(result));
+      } catch (...) {
+        if (failure == nullptr) failure = std::current_exception();
+      }
+    }
+    if (failure != nullptr) {
+      std::rethrow_exception(failure);
+    }
+  };
+  bool result;
+  try {
+    result = Real_slEvaluateFeature(command_buffer, feature, frame_index, viewport);
+  } catch (...) {
+    complete(false, std::current_exception());
+    throw;
+  }
+  complete(result, nullptr);
+  return result;
+}
+
+static const std::vector<renodx::utils::detour::Export> FEATURE_EVALUATION_INTERPOSER_HOOKS = {
+    {"slEvaluateFeature", reinterpret_cast<void**>(&Real_slEvaluateFeature), &Hooked_slEvaluateFeature},
 };
 
-static const std::vector<std::tuple<const char*, void**, void*>> VTABLE_COMMON_HOOKS = {
-
-    {"slInit", (void**)&real_slInit, &hooked_slInit},
-    {"slSetTag", (void**)&real_slSetTag, &hooked_slSetTag},
-    // {"slSetD3DDevice", (void**)&real_slSetD3DDevice, &hooked_slSetD3DDevice},
-    // {"slSetTagForFrame", &real_slSetTagForFrame, &hooked_slSetTagForFrame},
-    {"slUpgradeInterface", (void**)&real_slUpgradeInterface, &hooked_slUpgradeInterface},
-    // {"slGetNativeInterface", (void**)&real_slGetNativeInterface, &hooked_slGetNativeInterface},
-    // {"slDLSSSetOptions", (void**)&real_slDLSSSetOptions, &hooked_slDLSSSetOptions},
-    // {"CreateDXGIFactory", &real_CreateDXGIFactory, &hooked_CreateDXGIFactory},
-    // {"CreateDXGIFactory1", &real_CreateDXGIFactory1, &hooked_CreateDXGIFactory1},
-    // {"CreateDXGIFactory2", &real_CreateDXGIFactory2, &hooked_CreateDXGIFactory2},
-    // {"D3D12CreateDevice", &real_D3D12CreateDevice, &hooked_D3D12CreateDevice},
+static const std::vector<renodx::utils::detour::Export> CONSTANTS_INTERPOSER_HOOKS = {
+    {"slSetConstants", reinterpret_cast<void**>(&Real_slSetConstants), &Hooked_slSetConstants},
 };
 
-}  // namespace renodx::utils::streamline::v1
+static const std::vector<renodx::utils::detour::Export> FEATURE_ENABLED_INTERPOSER_HOOKS = {
+    {"slSetFeatureEnabled", reinterpret_cast<void**>(&Real_slSetFeatureEnabled), &Hooked_slSetFeatureEnabled},
+};
+
+static const std::vector<renodx::utils::detour::Export> RESOURCE_TAG_INTERPOSER_HOOKS = {
+    {"slSetTag", reinterpret_cast<void**>(&Real_slSetTag), &Hooked_slSetTag},
+};
+
+static bool IsReconstructionEvaluationObserverActive() {
+  return Real_slSetTag != nullptr && Real_slSetConstants != nullptr && Real_slEvaluateFeature != nullptr;
+}
+
+}  // namespace renodx::utils::dlss::streamline::v1
