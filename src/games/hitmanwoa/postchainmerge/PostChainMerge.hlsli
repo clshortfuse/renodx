@@ -215,9 +215,10 @@ float3 ApplyBloom(PixelSetup setup, float3 scene) {
   float strength = cbPostChainMerge.fGlareStrength * FX_BLOOM_STRENGTH;
   [branch]
   if (FX_BLOOM_TYPE != 0.f) {
-    // Each pixel gives up what the Enhanced bright pass takes from it, and the glare returns that light plus the level's
+    // Each pixel gives up its BLOOM_SCATTER share, and the glare returns it BLOOM_GLOW_GAIN times over with the level's
     // lens-flare ghosts and tinted streaks, read as a B-spline so the glow has no creases.
-    scene *= 1.f - (strength * BLOOM_SCATTER * ComputeBloomEdgeFade(setup.scene_uv));
+    float threshold = srvHDRAdaptationState[0].m_fAdaptedBrightPassThreshold;
+    scene *= 1.f - (strength * BLOOM_SCATTER * ComputeBloomEdgeFade(setup.scene_uv) * ComputeEnhancedBrightPassShare(scene, threshold));
     return (strength * SampleBSpline(mapGlareTexture, samplerLinearClampNode, setup.scene_uv)) + scene;
   }
   return (strength * mapGlareTexture.SampleLevel(samplerLinearClampNode, setup.scene_uv, 0.f).rgb) + scene;

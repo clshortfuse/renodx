@@ -34,8 +34,7 @@ void main(
                              cbGlareBloom.vLensFlareColorD.rgb };
   [branch]
   if (FX_BLOOM_TYPE != 0.f) {
-    float3 glare = ComposeEnhancedGlare(mapTLB2, samplerLinearBorderBlackNode, uv, bloom.rgb, ghost_colors, cbGlareBloom.vLensFlareThresholds,
-                                        cbGlareBloom.fLensFlareAttenuation);
+    float3 glare = ComposeEnhancedGlare(mapTLB2, samplerLinearBorderBlackNode, uv, bloom.rgb, ghost_colors, cbGlareBloom.vLensFlareThresholds);
     SV_Target = float4(glare, bloom.w);
     return;
   }

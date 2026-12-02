@@ -36,7 +36,8 @@ void main(uint3 SV_DispatchThreadID: SV_DispatchThreadID) {
   if (FX_BLOOM_TYPE != 0.f) {
     uint2 output_size;
     uavOutput.GetDimensions(output_size.x, output_size.y);
-    uavOutput[SV_DispatchThreadID.xy] = ComputeEnhancedBrightPass(mapInputBuffer, SV_DispatchThreadID.xy, output_size);
+    uavOutput[SV_DispatchThreadID.xy] = ComputeEnhancedBrightPass(mapInputBuffer, SV_DispatchThreadID.xy, output_size,
+                                                                  srvHDRAdaptationState[0].m_fAdaptedBrightPassThreshold);
     return;
   }
   float3 color = ComputeBloomEdgeFade(uv)

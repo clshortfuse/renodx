@@ -225,7 +225,7 @@ renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "ColorGradeLUTScalingFalloff",
         .binding = &shader_injection.color_grade_lut_scaling_falloff,
-        .default_value = 2.f,
+        .default_value = 0.f,
         .label = "LUT Scaling Falloff",
         .section = "Color Grading",
         .tooltip = "How far above black LUT Scaling reaches.\nHigher keeps it to the darkest shadows; lower reaches brighter tones.",
@@ -251,8 +251,9 @@ renodx::utils::settings::Settings settings = {
         .default_value = 1.f,
         .label = "Bloom Type",
         .section = "Effects",
-        .tooltip = "Enhanced spreads light into a glow like a real lens instead of adding light on top,"
-                   " so bloom no longer washes the image out.",
+        .tooltip = "Enhanced keeps the game's look while behaving more like a real lens.\n"
+                   "Bright lights give part of their light to their glow, and the glow stays closer around them,"
+                   " so bloom washes the image out less.",
         .labels = {"Vanilla", "Enhanced"},
     },
     new renodx::utils::settings::Setting{

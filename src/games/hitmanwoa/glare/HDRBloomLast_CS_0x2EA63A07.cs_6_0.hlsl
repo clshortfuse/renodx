@@ -33,7 +33,7 @@ void main(uint3 SV_DispatchThreadID: SV_DispatchThreadID) {
   [branch]
   if (FX_BLOOM_TYPE != 0.f) {
     uavOutput[SV_DispatchThreadID.xy] = ComposeEnhancedGlare(mapTLB2, samplerLinearBorderBlackNode, uv, bloom.rgb, ghost_colors,
-                                                             cbGlareBloom.vLensFlareThresholds, cbGlareBloom.fLensFlareAttenuation);
+                                                             cbGlareBloom.vLensFlareThresholds);
     return;
   }
   float3 glare = cbGlareBloom.fBloomScale * bloom.rgb;

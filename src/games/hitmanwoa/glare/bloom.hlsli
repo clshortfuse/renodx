@@ -3,18 +3,31 @@
 
 #include "../common.hlsli"
 
-// Enhanced bloom (Bloom Type). Like a lens, every scene pixel scatters the same share of its light however bright it is, so bright
-// things bloom only because they have more light. The bright pass averages that light, the game's glare passes spread it with the
-// level's authored falloff (its pyramid weights add up to 1), and PostChainMerge takes it from each pixel, so bloom moves light
-// instead of adding it. Only the level's tinted lens-flare ghosts and star streaks add light, as the game's do, to keep its hues.
+// Enhanced bloom (Bloom Type). Every scene pixel gives up a share of its light above the level's bright-pass threshold, and the
+// game's glare passes spread BLOOM_GLOW_GAIN times that light with the level's falloff, tightened toward the light. PostChainMerge
+// takes the given-up share from each pixel, so highlights pay for part of their glow while it still adds light, as Vanilla's does.
+// Lens-flare ghosts add the level's tint. README.md gives the reason for each constant.
 // Nothing depends on the display. Shares are at Bloom Strength 100.
 
-// The share of every pixel's light that scatters (veiling glare). A good modern lens scatters a few percent; 0.4 is a hazy lens, or
-// rain and haze in front of it. Higher spreads more light and leaves highlights less sharp.
+// The share of a pixel's light above the threshold that PostChainMerge takes from it, so highlights pay for their glow. Higher
+// leaves highlights less sharp.
 static const float BLOOM_SCATTER = 0.4f;
-// Each lens-flare ghost adds its authored color times this of the light it comes from, so the level's tinted ghosts warm the screen
-// as the game intends. Capped so all ghosts together never add more than their source's light.
-static const float BLOOM_GHOST_SCALE = 2.f;
+// Enhanced eases the threshold in over this many thresholds above it, so bloom starts with no corner. Wider is softer and takes
+// less from pixels just above the threshold.
+static const float BLOOM_THRESHOLD_KNEE = 0.5f;
+// The glow carries this times the light taken. 1 only moves light and looked much weaker than Vanilla; 2.5 comes close while
+// highlights keep most of their light.
+static const float BLOOM_GLOW_GAIN = 2.5f;
+// Levels weight each wider blur level by a ratio over the one before it (1.48 on Chongqing). Enhanced raises that ratio to this
+// power, so more of the glow stays close to the light, where it makes lights look brighter, and less spreads as haze. 1 keeps the
+// level's falloff.
+static const float BLOOM_FALLOFF_POWER = 0.5f;
+// Each lens-flare ghost adds its authored color times this, enough to carry the level's tint, such as Miami's red corners. Capped
+// so the ghosts' colors together never pass 1 in any channel.
+static const float BLOOM_GHOST_SCALE = 0.7f;
+// Ghosts level off toward this, as Vanilla's clamp at 1 does, so a very bright source can't cast a hard, solid ghost. Above 1, very
+// bright sources keep a little more ghost than in Vanilla.
+static const float BLOOM_GHOST_PEAK = 2.f;
 // A lens-flare ghost is an out-of-focus image of its source, so Enhanced averages each over a disc this share of the screen height
 // in radius. Smaller keeps the source's shape, such as a sharp rectangle from a neon sign.
 static const float BLOOM_GHOST_DEFOCUS = 0.125f;
@@ -30,21 +43,35 @@ float ComputeBloomEdgeFade(float2 uv) {
   return 16.f * uv.x * (1.f - uv.x) * uv.y * (1.f - uv.y);
 }
 
-// The game's bright pass: four point taps a scene pixel apart, each losing the threshold in proportion to its brightness.
+// The game's bright-pass threshold: the share of a color it keeps, losing the threshold in proportion to the color's luminance.
+float ComputeBrightPassShare(float3 color, float threshold) {
+  return saturate(1.f - (threshold / (dot(color, GAME_BT709_LUMINANCE) + 1e-6f)));
+}
+
+// Enhanced's share: the game's formula times a C-infinity step from the threshold to BLOOM_THRESHOLD_KNEE thresholds above it. The
+// step and all its derivatives are 0 at the threshold and its derivatives 0 at the top, so the share is smooth everywhere and still 0
+// below the threshold.
+float ComputeEnhancedBrightPassShare(float3 color, float threshold) {
+  float threshold_ratio = renodx::color::y::from::BT709(color) / threshold;
+  return saturate(1.f - rcp(threshold_ratio)) * CInfinityTransition((threshold_ratio - 1.f) / BLOOM_THRESHOLD_KNEE).x;
+}
+
+// The game's bright pass: four point taps a scene pixel apart.
 float3 ComputeVanillaBrightPass(Texture2D<float4> scene, SamplerState point_sampler, float2 uv, float2 tap_step, float threshold) {
   float2 tap_offsets[4] = { float2(0.f, 0.f), float2(0.f, tap_step.y), float2(tap_step.x, 0.f), tap_step };
   float3 sum = 0.f;
   [unroll]
   for (int i = 0; i < 4; ++i) {
     float3 tap = scene.SampleLevel(point_sampler, uv + tap_offsets[i], 0.f).rgb;
-    sum += saturate(1.f - (threshold / (dot(tap, GAME_BT709_LUMINANCE) + 1e-6f))) * tap;
+    sum += ComputeBrightPassShare(tap, threshold) * tap;
   }
   return sum / 4.f;
 }
 
-// The Enhanced bright pass: the light the scene pixels under one output pixel scatter, each faded as PostChainMerge fades it. Every
-// scene pixel falls under exactly one output pixel, and dividing by the average block area keeps the total exact at any resolution.
-float3 ComputeEnhancedBrightPass(Texture2D<float4> scene, uint2 output_pixel, uint2 output_size) {
+// The Enhanced bright pass: the glow from the scene pixels under one output pixel, each thresholded and faded as PostChainMerge does.
+// Every scene pixel falls under exactly one output pixel, and dividing by the average block area keeps the total exact at any
+// resolution.
+float3 ComputeEnhancedBrightPass(Texture2D<float4> scene, uint2 output_pixel, uint2 output_size, float threshold) {
   uint2 scene_size;
   scene.GetDimensions(scene_size.x, scene_size.y);
   float2 block_size = float2(scene_size) / float2(output_size);
@@ -55,18 +82,18 @@ float3 ComputeEnhancedBrightPass(Texture2D<float4> scene, uint2 output_pixel, ui
   for (uint y = start.y; y < end.y; ++y) {
     [loop]
     for (uint x = start.x; x < end.x; ++x) {
-      sum += ComputeBloomEdgeFade((float2(x, y) + 0.5f) / float2(scene_size)) * scene.Load(int3(x, y, 0)).rgb;
+      float3 color = scene.Load(int3(x, y, 0)).rgb;
+      sum += (ComputeBloomEdgeFade((float2(x, y) + 0.5f) / float2(scene_size)) * ComputeEnhancedBrightPassShare(color, threshold)) * color;
     }
   }
-  float3 average = (BLOOM_SCATTER / (block_size.x * block_size.y)) * sum;
+  float3 average = ((BLOOM_SCATTER * BLOOM_GLOW_GAIN) / (block_size.x * block_size.y)) * sum;
   return select(isfinite(dot(average, 1.f)), average, 0.f);
 }
 
-// The Enhanced glare: the bloom plus its lens-flare ghosts, each read from the vignetted bloom over a defocus disc. A ghost scaled by s
-// spreads its source over s^-2 the area, so s^2 keeps its light at its color times its source's. Levels author HDRBloomVignette's
-// factor v up to 10 as a gain, so a ghost divides it back out where it exceeds 1.
+// The Enhanced glare: the bloom plus its lens-flare ghosts, each read from the vignetted bloom over a defocus disc. Like Vanilla's,
+// each ghost levels off, so its tint doesn't follow the scene's brightness, but smoothly (Neutwo) instead of with a clamp's corner.
 float3 ComposeEnhancedGlare(Texture2D<float4> ghost_source, SamplerState linear_sampler, float2 uv, float3 bloom, float3 ghost_colors[4],
-                            float4 thresholds, float attenuation) {
+                            float4 thresholds) {
   float2 size;
   ghost_source.GetDimensions(size.x, size.y);
   float2 defocus_radius = BLOOM_GHOST_DEFOCUS * float2(size.y / size.x, 1.f);
@@ -84,11 +111,11 @@ float3 ComposeEnhancedGlare(Texture2D<float4> ghost_source, SamplerState linear_
       [loop]
       for (uint tap = 0u; tap < BLOOM_GHOST_DEFOCUS_TAPS; ++tap) {
         float2 source_uv = center + ((sqrt((float(tap) + 0.5f) / float(BLOOM_GHOST_DEFOCUS_TAPS)) * defocus_radius) * direction);
-        ghost += max(ghost_source.SampleLevel(linear_sampler, source_uv, 0.f).rgb - thresholds[i], 0.f)
-                 / max(attenuation - length((source_uv - 0.5f) * 2.f), 1.f);
+        ghost += renodx::tonemap::neutwo::PerChannel(max(ghost_source.SampleLevel(linear_sampler, source_uv, 0.f).rgb - thresholds[i], 0.f),
+                                                     BLOOM_GHOST_PEAK);
         direction = float2(dot(direction, GOLDEN_ANGLE_ROTATION.xy), dot(direction, GOLDEN_ANGLE_ROTATION.zw));
       }
-      glare += ((GAME_GHOST_SCALES[i] * GAME_GHOST_SCALES[i]) * reflectance_scale / float(BLOOM_GHOST_DEFOCUS_TAPS)) * ghost_colors[i] * ghost;
+      glare += (reflectance_scale / float(BLOOM_GHOST_DEFOCUS_TAPS)) * ghost_colors[i] * ghost;
     }
   }
   return glare;

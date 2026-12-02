@@ -1,4 +1,4 @@
-#include "../common.hlsli"
+#include "./bloom.hlsli"
 
 struct S_cbGlareUpsample {
   float2 vPixelSize;
@@ -35,5 +35,27 @@ float4 main(
   float3 bottom_right = mapInputBuffer.SampleLevel(samplerLinearClampNode, high, 0.f).rgb;
 
   float3 tent = ((top_left + top_right + bottom_left + bottom_right) + (2.f * (top + left + right + bottom)) + (4.f * middle)) / 16.f;
-  return float4(min(tent * cbGlareUpsample.fColorScale, 7936.f), cbGlareUpsample.fAlpha);
+
+  float color_scale = cbGlareUpsample.fColorScale;
+  float alpha = cbGlareUpsample.fAlpha;
+  [branch]
+  if (FX_BLOOM_TYPE != 0.f) {
+    // The level weights are geometric: each wider level gets ratio times the one before, and they add up to 1. The middle passes
+    // (fAlpha 0) scale by the ratio; the last keeps the finest level at 1 - fAlpha and the rest at fColorScale. Enhanced raises
+    // the ratio to BLOOM_FALLOFF_POWER and renormalizes, so the total glow stays the same.
+    if (alpha == 0.f) {
+      color_scale = pow(color_scale, BLOOM_FALLOFF_POWER);
+    } else {
+      float finest = 1.f - alpha;
+      float ratio = color_scale / finest;
+      if (abs(ratio - 1.f) > 1e-3f) {
+        float level_count = log2(1.f + ((ratio - 1.f) / finest)) / log2(ratio);
+        float new_ratio = pow(ratio, BLOOM_FALLOFF_POWER);
+        float new_finest = (new_ratio - 1.f) / (pow(new_ratio, level_count) - 1.f);
+        alpha = 1.f - new_finest;
+        color_scale = new_finest * new_ratio;
+      }
+    }
+  }
+  return float4(min(tent * color_scale, 7936.f), alpha);
 }
