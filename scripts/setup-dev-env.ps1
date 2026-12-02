@@ -907,17 +907,13 @@ Initialize-BinDir
 [void](Test-WindowsSdk)
 
 function Get-MissingCoreToolFiles {
-  $required = @('fxc.exe')
-  foreach ($name in $selectedTools) {
-    $required += @(Get-ToolExpectedFiles -Name $name)
-  }
-
   $missing = @()
-  foreach ($exe in @($required | Select-Object -Unique)) {
-    if (-not (Test-Path (Join-Path $binDir $exe))) { $missing += $exe }
+  if (!(Test-Path (Join-Path $binDir 'fxc.exe'))) { $missing += 'fxc.exe' }
+  foreach ($name in $selectedTools) {
+    $missing += @(Get-ToolMissingFiles -Name $name)
   }
 
-  return $missing
+  return @($missing | Select-Object -Unique)
 }
 
 $toolActionCount = Install-Tools
