@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <span>
 #include <unordered_map>
@@ -104,6 +105,7 @@ struct Handler : HandlerCallbacks {
     if (recording_completion.wait != nullptr) {
       if (!recording_completion.wait(recording_completion.context)) {
         log::e("swapchain::Handler: recording completion wait failed; GPU retirement was not established");
+        std::terminate();
       }
       recording_completion = {};
     }

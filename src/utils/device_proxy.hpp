@@ -823,6 +823,7 @@ struct PresentRecording {
   ~PresentRecording() {
     if (!WaitForCompletion()) {
       log::e("utils::device_proxy: present recording completion wait failed; GPU retirement was not established");
+      std::terminate();
     }
     for (auto* resource : pass_resources) {
       if (resource != nullptr) {
