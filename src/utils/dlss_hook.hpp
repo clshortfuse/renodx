@@ -8,7 +8,7 @@
 #include <include/reshade.hpp>
 
 #include "./dlss/nvngx.hpp"
-#include "./dlss/streamline_v2.hpp"
+#include "./dlss/streamline.hpp"
 #include "./log.hpp"
 #include "./platform.hpp"
 #include "./vtable.hpp"
@@ -31,17 +31,15 @@ static void Use(DWORD fdw_reason) {
       utils::log::i("utils::dlss_hook attached.");
 
       {
-        auto* sl_interposer = utils::platform::FindModule(streamline_interposer_file_path);
-        if (sl_interposer != nullptr) {
-          utils::vtable::Hook(sl_interposer, streamline::v2::INTERPOSER_HOOKS);
-          reshade::register_event<reshade::addon_event::init_device>(streamline::v2::OnInitDevice);
-          reshade::register_event<reshade::addon_event::destroy_device>(streamline::v2::OnDestroyDevice);
-          reshade::register_event<reshade::addon_event::init_command_queue>(streamline::v2::OnInitCommandQueue);
-          reshade::register_event<reshade::addon_event::destroy_command_queue>(streamline::v2::OnDestroyCommandQueue);
-          reshade::register_event<reshade::addon_event::init_command_list>(streamline::v2::OnInitCommandList);
-          reshade::register_event<reshade::addon_event::destroy_command_list>(streamline::v2::OnDestroyCommandList);
-        } else {
-          utils::log::w("Streamline interposer not found: ", streamline_interposer_file_path.c_str());
+        // The legacy adapter loads the configured runtime before installing hooks.
+        utils::platform::FindModule(streamline_interposer_file_path);
+        if (!dlss::streamline::Use(DLL_PROCESS_ATTACH, {
+                .interposer_file_path = streamline_interposer_file_path,
+                .load_missing_modules = false,
+                .wrap_outer_swapchains = false,
+                .rewrite_resource_tags_to_clones = true,
+            })) {
+          utils::log::w("Streamline hooks are not ready at attach: ", streamline_interposer_file_path.c_str());
         }
         auto* nvngx_dlss = utils::platform::FindModule(nvngx_dlss_file_path);
         if (nvngx_dlss != nullptr) {
@@ -56,15 +54,7 @@ static void Use(DWORD fdw_reason) {
     case DLL_PROCESS_DETACH:
       if (!internal::attached) return;
       internal::attached = false;
-      reshade::unregister_event<reshade::addon_event::init_device>(streamline::v2::OnInitDevice);
-      reshade::unregister_event<reshade::addon_event::destroy_device>(streamline::v2::OnDestroyDevice);
-      reshade::unregister_event<reshade::addon_event::init_command_queue>(streamline::v2::OnInitCommandQueue);
-      reshade::unregister_event<reshade::addon_event::destroy_command_queue>(streamline::v2::OnDestroyCommandQueue);
-      reshade::unregister_event<reshade::addon_event::init_command_list>(streamline::v2::OnInitCommandList);
-      reshade::unregister_event<reshade::addon_event::destroy_command_list>(streamline::v2::OnDestroyCommandList);
-      // utils::vtable::Unhook(streamline_interposer_file_path.c_str(), streamline::v2::INTERPOSER_HOOKS);
-      // utils::vtable::Unhook(nvngx_dlss_file_path.c_str(), dlss::nvngx::DLSS_HOOKS);
-      // internal::attached = false;
+      // The add-on is resident. Process exit does not hand off live vendor hooks.
       break;
     default:
       break;

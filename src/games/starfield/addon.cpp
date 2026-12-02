@@ -1270,7 +1270,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       } else if (renodx::utils::settings::FindSetting("FrameGenSupport")->GetValue() == 2.f) {
         ConfigureDlssHookPaths();
         DetectDlssFrameGenLoadMode(h_module);
-        renodx::utils::streamline::v2::override_dlssg_set_options = &OverrideDlssgOptions;
+        renodx::utils::dlss::streamline::v2::override_dlssg_set_options = &OverrideDlssgOptions;
         renodx::utils::dlss_hook::Use(DLL_PROCESS_ATTACH);
 
         dlss_hooks_attached = true;
@@ -1318,7 +1318,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
       if (dlss_hooks_attached) {
-        renodx::utils::streamline::v2::override_dlssg_set_options = nullptr;
         renodx::utils::dlss_hook::Use(DLL_PROCESS_DETACH);
         dlss_hooks_attached = false;
       }
