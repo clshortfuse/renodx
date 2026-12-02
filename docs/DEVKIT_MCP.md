@@ -91,6 +91,14 @@ Texture replacement lookup checks `live` first, then the decoded `boot` cache.
 When upload tracking is enabled, DevKit can also report signatures for complete
 3D texture uploads. Texture replacement itself remains limited to 2D textures.
 
+An upload signature's `crc32` covers `sourceSize` bytes from the source pointer
+through the last storage row. It includes padding between rows or depth slices,
+but not padding after the final row. For example, two 8-byte rows at a 16-byte
+pitch contribute 24 bytes to the upload CRC. A readback of the same two rows
+contributes only 16 bytes to `liveCrc32`, so the CRCs need not match even if no
+pixels changed. If a replacement stopped matching after updating DevKit, check
+its key against the new upload signature rather than the live readback CRC.
+
 ## 4. Recommended investigation loop
 
 For a new game, work backward from the end of the frame.
