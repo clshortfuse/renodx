@@ -1621,23 +1621,18 @@ void RenderTextureReplaceabilityCell(
   }
   if (!renodx::utils::resource::replace::IsSupportedPngFormat(destination_desc.texture.format)) return false;
   if (destination_desc.texture.depth_or_layers != 1u) return false;
-  if (source_data.data == nullptr) return false;
-
-  const auto source_slice_pitch = renodx::utils::resource::replace::GetEffectiveSlicePitch(
+  const auto signature = renodx::utils::resource::BuildUploadSignature(
       destination_desc,
       source_data,
-      context.dest_subresource);
-  if (source_slice_pitch == 0u) return false;
-
-  const auto crc32 = renodx::utils::hash::ComputeCRC32(
-      static_cast<const std::uint8_t*>(source_data.data),
-      source_slice_pitch);
+      context.dest_subresource,
+      renodx::utils::resource::ResourceUploadSource::INITIAL_DATA);
+  if (!signature.has_value()) return false;
   const auto format_name = StreamToString(destination_desc.texture.format);
   const auto boot_key = BuildTextureReplacementSuffixKey(
       format_name,
       destination_desc.texture.width,
       destination_desc.texture.height,
-      crc32);
+      signature->crc32);
 
   std::shared_lock lock(boot_texture_cache_mutex);
   auto iterator = boot_texture_cache.find(boot_key);

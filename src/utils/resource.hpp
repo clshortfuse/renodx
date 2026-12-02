@@ -922,24 +922,29 @@ inline std::optional<ResourceUploadSignature> BuildUploadSignature(
   const auto depth_or_layers = desc.type == reshade::api::resource_type::texture_3d
                                    ? std::max<uint32_t>(desc.texture.depth_or_layers >> level, 1u)
                                    : 1u;
-  const auto row_pitch = data.row_pitch != 0u
-                             ? data.row_pitch
-                             : reshade::api::format_row_pitch(desc.texture.format, width);
+  auto row_size = reshade::api::format_row_pitch(desc.texture.format, width);
+  switch (desc.texture.format) {
+    case reshade::api::format::r1_unorm:
+      row_size = (width + 7u) / 8u;
+      break;
+    case reshade::api::format::r8g8_b8g8_unorm:
+    case reshade::api::format::g8r8_g8b8_unorm:
+      row_size = ((width + 1u) / 2u) * 4u;
+      break;
+    default:
+      break;
+  }
+  const auto row_pitch = (data.row_pitch != 0u ? data.row_pitch : row_size);
   const auto slice_pitch = data.slice_pitch != 0u
                                ? data.slice_pitch
                                : reshade::api::format_slice_pitch(desc.texture.format, row_pitch, height);
-  if (slice_pitch == 0u) return std::nullopt;
-  uint64_t source_size = slice_pitch;
-  if (desc.type == reshade::api::resource_type::texture_3d) {
-    const auto row_size = reshade::api::format_row_pitch(desc.texture.format, width);
-    const auto row_count = reshade::api::format_slice_pitch(desc.texture.format, 1u, height);
-    if (row_size == 0u || row_size > row_pitch) return std::nullopt;
-    // The final row and slice need not have trailing allocation padding.
-    const auto slice_span = static_cast<uint64_t>(row_count - 1u) * row_pitch + row_size;
-    if (slice_span > slice_pitch) return std::nullopt;
-    source_size = static_cast<uint64_t>(depth_or_layers - 1u) * slice_pitch + slice_span;
-    if (source_size > std::numeric_limits<size_t>::max()) return std::nullopt;
-  }
+  const auto row_count = reshade::api::format_slice_pitch(desc.texture.format, 1u, height);
+  if (row_size == 0u || row_size > row_pitch) return std::nullopt;
+  // Pitch includes internal padding, but the final row need not have trailing padding.
+  const auto slice_span = static_cast<uint64_t>(row_count - 1u) * row_pitch + row_size;
+  if (depth_or_layers > 1u && slice_span > slice_pitch) return std::nullopt;
+  const auto source_size = static_cast<uint64_t>(depth_or_layers - 1u) * slice_pitch + slice_span;
+  if (source_size > std::numeric_limits<size_t>::max()) return std::nullopt;
 
   return ResourceUploadSignature{
       .source = source,
