@@ -27,6 +27,18 @@ To verify a mode switch, check the output chain's actual format, successful
 the host image, not what the display received. A successful `Present` does not
 prove that Streamline generated a frame.
 
+## Registering the outer D3D12 presentation provider
+
+When the adapter selects ReShade on Streamline output, initialize the device
+proxy registry before calling `compatible_presentation::Use(DLL_PROCESS_ATTACH)`.
+The registry accepts one D3D12 backend provider; an occupied slot is not
+replaced. On unload, call `Use(DLL_PROCESS_DETACH)` before tearing down the
+registry. A rejected attach has nothing to withdraw.
+
+Registration installs queue and factory callbacks. It does not create a
+swapchain or establish that Frame Generation is ready. Check swapchain creation
+and presentation on the intended window separately from generated-frame counts.
+
 ## Streamline hook-owner lifetime
 
 Add-ons participating in the shared Streamline hook owner stay loaded for the
