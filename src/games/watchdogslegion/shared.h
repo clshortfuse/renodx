@@ -1,5 +1,5 @@
-#ifndef SRC_CONTROL_RESONANT_SHARED_H_
-#define SRC_CONTROL_RESONANT_SHARED_H_
+#ifndef SRC_WATCHDOGSLEGION_SHARED_H_
+#define SRC_WATCHDOGSLEGION_SHARED_H_
 
 // Must be 32bit aligned
 // Should be 4x32
@@ -57,4 +57,4 @@ cbuffer shader_injection : register(b0, space50) {
 
 #endif
 
-#endif  // SRC_CONTROL_RESONANT_SHARED_H_
+#endif  // SRC_WATCHDOGSLEGION_SHARED_H_
