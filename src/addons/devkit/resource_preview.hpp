@@ -24,7 +24,8 @@
 
 namespace devkit_resource_preview {
 
-inline bool IsSupportedFormat(reshade::api::format format) {
+inline bool IsSupportedFormat(reshade::api::device_api api, reshade::api::format format) {
+  if (api == reshade::api::device_api::d3d9) return format == reshade::api::format::b8g8r8a8_unorm;
   switch (reshade::api::format_to_default_typed(format)) {
     case reshade::api::format::r8_unorm:
     case reshade::api::format::r8g8_unorm:
@@ -127,7 +128,7 @@ static void OnSourcePresent(
     const reshade::api::rect* source_rect, const reshade::api::rect* dest_rect,
     uint32_t dirty_rect_count, const reshade::api::rect* dirty_rects) {
   auto* device = swapchain->get_device();
-  if (device->get_api() != reshade::api::device_api::d3d11) return;
+  if (device->get_api() != reshade::api::device_api::d3d11 && device->get_api() != reshade::api::device_api::d3d9) return;
   const std::unique_lock lock(mutex);
   for (auto& [key, preview] : previews) {
     if (key.first != device || preview.source_destroyed) continue;
@@ -150,7 +151,7 @@ static void OnSourcePresent(
     if (!found
         || desc.type != reshade::api::resource_type::texture_2d
         || desc.texture.samples != 1u || desc.texture.depth_or_layers != 1u) continue;
-    if (!IsSupportedFormat(desc.texture.format)) continue;
+    if (!IsSupportedFormat(device->get_api(), desc.texture.format)) continue;
     desc.texture.format = reshade::api::format_to_default_typed(desc.texture.format);
     desc.type = reshade::api::resource_type::texture_2d;
     desc.texture.levels = 1u;
@@ -158,6 +159,9 @@ static void OnSourcePresent(
     desc.flags = reshade::api::resource_flags::none;
     desc.usage = reshade::api::resource_usage::copy_source | reshade::api::resource_usage::copy_dest
                  | reshade::api::resource_usage::shader_resource;
+    if (device->get_api() == reshade::api::device_api::d3d9) {
+      desc.usage |= reshade::api::resource_usage::render_target;
+    }
     (void)renodx::utils::device_proxy::AccessD3D12Context([&](reshade::api::command_queue* proxy_queue, ID3D12Device*, ID3D12CommandQueue*) {
       if (!renodx::utils::device_proxy::AccessProxySharedResourcePair(
               device, desc, reshade::api::resource_usage::general, &preview.transport,

@@ -8713,14 +8713,14 @@ void RenderResourceViewPreview(reshade::api::effect_runtime* runtime, reshade::a
 
   if (runtime->get_device() != device) {
     const auto* proxy = renodx::utils::device_proxy::shared.data;
-    if (device->get_api() != reshade::api::device_api::d3d11
+    if ((device->get_api() != reshade::api::device_api::d3d11 && !data->is_d3d9_ex)
         || runtime->get_device()->get_api() != reshade::api::device_api::d3d12
         || proxy == nullptr || proxy->proxy_reshade_device.load(std::memory_order_acquire) != runtime->get_device()) {
       ImGui::TextDisabled("Preview unavailable on this device.");
       return;
     }
     if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.samples != 1
-        || desc.texture.depth_or_layers != 1 || !devkit_resource_preview::IsSupportedFormat(desc.texture.format)) {
+        || desc.texture.depth_or_layers != 1 || !devkit_resource_preview::IsSupportedFormat(device->get_api(), desc.texture.format)) {
       ImGui::TextDisabled("Preview unavailable for this texture.");
       return;
     }
