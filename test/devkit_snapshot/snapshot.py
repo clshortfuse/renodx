@@ -66,6 +66,8 @@ with (root / 'app.log').open('w') as app_log:
         print('Captured:', [hex(handle) for handle in actual], flush=True)
         assert len(expected) == 6 and actual == expected, draws
         copies = [row for row in draws if 'copyDestinationHandle' in row]
+        handles = {row[key] for row in copies for key in ('copySourceHandle', 'copyDestinationHandle')}
+        assert len(handles) == 12 and tool('devkit_snapshot_summary', 14)['resourceUsageEntries'] == len(handles)
         sequences = [row['recordSequence'] for row in copies]
         assert 0 < sequences[1] < sequences[3] < sequences[2] < sequences[4] < sequences[0] < sequences[5], sequences
         submissions = [row['submissionOrder'] for row in copies]

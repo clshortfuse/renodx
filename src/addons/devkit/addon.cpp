@@ -302,6 +302,7 @@ struct SnapshotResourceUsage {
   bool seen_srv = false;
   bool seen_uav = false;
   bool seen_rtv = false;
+  bool seen_copy = false;
 };
 
 struct SnapshotRow {
@@ -419,7 +420,7 @@ struct DepthPipelineState {
   std::vector<reshade::api::dynamic_state> dynamic_states;
 };
 
-struct __declspec(uuid("6ef15e76-7f3e-44b7-abd0-77db1a83901d")) DeviceData {
+struct __declspec(uuid("9863e7ee-14d5-49bb-9e89-b27e155a28c5")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -7544,6 +7545,7 @@ void RenderResourcesPane(reshade::api::device* device, DeviceData* data) {
     bool seen_srv = false;
     bool seen_uav = false;
     bool seen_rtv = false;
+    bool seen_copy = false;
     bool can_enable = false;
     std::string blocked_reason;
     std::string reflection;
@@ -7574,7 +7576,7 @@ void RenderResourcesPane(reshade::api::device* device, DeviceData* data) {
     const bool seen_uav = usage != nullptr && usage->seen_uav;
     const bool seen_rtv = usage != nullptr && usage->seen_rtv;
     const int snapshot_index = usage != nullptr ? usage->first_snapshot_index : -1;
-    const bool is_snapshot_resource = seen_srv || seen_uav || seen_rtv;
+    const bool is_snapshot_resource = usage != nullptr;
     const bool is_cloned_resource = has_clone || enabled;
 
     // Only show resources that are part of the captured snapshot activity,
@@ -7592,6 +7594,7 @@ void RenderResourcesPane(reshade::api::device* device, DeviceData* data) {
         .seen_srv = seen_srv,
         .seen_uav = seen_uav,
         .seen_rtv = seen_rtv,
+        .seen_copy = usage != nullptr && usage->seen_copy,
     };
 
     if (auto reflection = renodx::utils::trace::GetDebugName(device->get_api(), info.resource);
@@ -7716,6 +7719,7 @@ void RenderResourcesPane(reshade::api::device* device, DeviceData* data) {
       if (ImGui::TableSetColumnIndex(5)) {
         std::stringstream seen;
         if (row.seen_rtv) seen << "RTV ";
+        if (row.seen_copy) seen << "Copy ";
         if (row.seen_srv) seen << "SRV ";
         if (row.seen_uav) seen << "UAV";
         if (seen.str().empty()) {
@@ -9408,6 +9412,8 @@ void OnPresent(
         (void)slot;
         update_resource_usage(resource_view_details.resource, &SnapshotResourceUsage::seen_rtv);
       }
+      update_resource_usage(draw_details.copy_source, &SnapshotResourceUsage::seen_copy);
+      update_resource_usage(draw_details.copy_destination, &SnapshotResourceUsage::seen_copy);
     }
     device_data->snapshot_rows.clear();
     device_data->snapshot_row_layout_key = 0u;
