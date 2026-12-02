@@ -925,21 +925,14 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
 
-  auto abort_modification = [=]() {
-    data->upgraded_swapchains.erase(swapchain);
-    if (data->upgraded_swapchains.empty()) {
-      DestroySwapchainProxyItems(device, data);
-      renodx::utils::data::Delete(device, data);
-    }
-  };
-
   if (!ShouldModifySwapchain(hwnd, device->get_api())) {
     std::stringstream s;
     s << "mods::swapchain::OnInitSwapchain(Abort from ShouldModifySwapchain: ";
     s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
     s << ")";
     reshade::log::message(reshade::log::level::info, s.str().c_str());
-    abort_modification();
+    const std::unique_lock lock(data->mutex);
+    data->upgraded_swapchains.erase(swapchain);
     return;
   }
 
