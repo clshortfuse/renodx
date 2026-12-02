@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <format>
 #include <include/reshade.hpp>
 
 #include <Windows.h>
@@ -236,75 +237,19 @@ static std::vector<DependencyMetadata> CollectDependencyMetadata(const std::file
   return dependencies;
 }
 
-static CustomShader CompileShader(
+struct ParsedShaderFile {
+  uint32_t shader_hash;
+  bool is_hlsl;
+  bool is_glsl;
+  bool is_slang;
+  bool compile_glsl_to_spirv;
+  reshade::api::device_api glsl_device_api;
+  std::string shader_target;
+};
+
+static std::optional<ParsedShaderFile> ParseShaderFile(
     const std::filesystem::path& entry_path,
-    uint32_t shader_hash,
-    bool is_hlsl,
-    bool is_glsl,
-    const std::string& shader_target) {
-  CustomShader custom_shader = {
-      .is_hlsl = is_hlsl,
-      .is_glsl = is_glsl,
-      .file_path = entry_path,
-      .shader_hash = shader_hash,
-      .removed = false,
-  };
-
-  if (is_hlsl) {
-    {
-      std::stringstream s;
-      s << "loadCustomShaders(Compiling file: ";
-      s << entry_path.string();
-      s << ", hash: " << PRINT_CRC32(shader_hash);
-      s << ", target: " << shader_target;
-      s << ")";
-      reshade::log::message(reshade::log::level::debug, s.str().c_str());
-    }
-
-    try {
-      custom_shader.compilation = renodx::utils::shader::compiler::directx::CompileShaderFromFile(
-          entry_path.c_str(),
-          shader_target.c_str(),
-          shared_shader_defines);
-    } catch (std::exception& exception) {
-      custom_shader.compilation = exception;
-      std::stringstream s;
-      s << "loadCustomShaders(Compilation failed: ";
-      s << entry_path.string();
-      s << ", " << custom_shader.GetCompilationException().what();
-      s << ")";
-      reshade::log::message(reshade::log::level::warning, s.str().c_str());
-    }
-    return custom_shader;
-  }
-
-  try {
-    custom_shader.compilation = utils::path::ReadBinaryFile(entry_path);
-  } catch (std::exception& exception) {
-    custom_shader.compilation = exception;
-    std::stringstream s;
-    s << "loadCustomShaders(Failed to load file: ";
-    s << entry_path.string();
-    s << ", " << custom_shader.GetCompilationException().what();
-    s << ")";
-    reshade::log::message(reshade::log::level::warning, s.str().c_str());
-  }
-
-  return custom_shader;
-}
-
-static bool CompileCustomShaders() {
-  const auto local_device_api = static_cast<reshade::api::device_api>(shared_device_api.load());
-
-  auto resolve_shader_target_for_api = [&](const std::string& target) {
-    if (target.size() < 4 || !target.ends_with("_x")) return target;
-    if (target.find("_5_") == std::string::npos) return target;
-    std::string resolved = target;
-    resolved[resolved.size() - 1] =
-        (local_device_api == reshade::api::device_api::d3d12) ? '1' : '0';
-    return resolved;
-  };
-
+    reshade::api::device_api local_device_api) {
   auto parse_stage_target_and_hash = [&](const std::filesystem::path& entry_path, const char* suffix, std::string& out_target, std::string& out_hash) {
     const auto& filename = entry_path.filename().string();
     const auto suffix_pos = filename.rfind(suffix);
@@ -319,6 +264,159 @@ static bool CompileCustomShaders() {
     return true;
   };
 
+  const bool is_hlsl = entry_path.extension().compare(".hlsl") == 0;
+  const bool is_cso = entry_path.extension().compare(".cso") == 0;
+  const bool is_glsl = entry_path.extension().compare(".glsl") == 0;
+  const bool is_spv = entry_path.extension().compare(".spv") == 0;
+  const bool is_slang = entry_path.extension().compare(".slang") == 0;
+  if (!is_hlsl && !is_cso && !is_spv && !is_glsl && !is_slang) return std::nullopt;
+
+  auto basename = entry_path.stem().string();
+  std::string hash_string;
+  std::string shader_target;
+  bool compile_glsl_to_spirv = false;
+  auto glsl_device_api = reshade::api::device_api::opengl;
+  if (is_hlsl) {
+    auto length = basename.length();
+    if (length < strlen("0x12345678.xx_x_x")) return std::nullopt;
+    const auto hash_prefix_offset = length - strlen("0x12345678.xx_x_x");
+    if (!HasHexPrefix(basename, hash_prefix_offset)) return std::nullopt;
+    shader_target = basename.substr(length - strlen("xx_x_x"), strlen("xx_x_x"));
+    if (shader_target[2] != '_') return std::nullopt;
+    if (shader_target[4] != '_') return std::nullopt;
+    if (shader_target.ends_with("_x") && shader_target.find("_5_") != std::string::npos) {
+      shader_target.back() = local_device_api == reshade::api::device_api::d3d12 ? '1' : '0';
+    }
+    hash_string = basename.substr(length - strlen("12345678.xx_x_x"), 8);
+  } else if (is_slang) {
+    if (!parse_stage_target_and_hash(entry_path, ".slang", shader_target, hash_string)) return std::nullopt;
+  } else if (is_glsl) {
+    const auto filename = entry_path.filename().string();
+    const bool is_opengl_spirv = filename.ends_with(".gl.glsl");
+    const bool is_vulkan_spirv = filename.ends_with(".vk.glsl");
+    bool has_stage_suffix = false;
+    if (is_opengl_spirv) {
+      has_stage_suffix = parse_stage_target_and_hash(entry_path, ".gl.glsl", shader_target, hash_string);
+      compile_glsl_to_spirv = true;
+    } else if (is_vulkan_spirv) {
+      has_stage_suffix = parse_stage_target_and_hash(entry_path, ".vk.glsl", shader_target, hash_string);
+      compile_glsl_to_spirv = true;
+      glsl_device_api = reshade::api::device_api::vulkan;
+    } else {
+      has_stage_suffix = parse_stage_target_and_hash(entry_path, ".glsl", shader_target, hash_string);
+    }
+    if (glsl_device_api != local_device_api) return std::nullopt;
+    if (!has_stage_suffix) {
+      if (is_opengl_spirv || is_vulkan_spirv) {
+        std::stringstream s;
+        s << "CompileCustomShaders(Invalid tagged GLSL file format: ";
+        s << filename;
+        s << ")";
+        reshade::log::message(reshade::log::level::warning, s.str().c_str());
+        return std::nullopt;
+      }
+      if (basename.size() < 10 || !HasHexPrefix(basename, 0u)) {
+        std::stringstream s;
+        s << "CompileCustomShaders(Invalid file format: ";
+        s << basename;
+        s << ")";
+        reshade::log::message(reshade::log::level::warning, s.str().c_str());
+        return std::nullopt;
+      }
+      hash_string = basename.substr(2, 8);
+    } else if (shader_target != "frag" && shader_target != "vert" && shader_target != "comp") {
+      shader_target.clear();
+    }
+  } else if (is_cso || is_spv) {
+    // Binary files must start with 0x12345678. The rest of the basename is ignored.
+    if (basename.size() < 10 || !HasHexPrefix(basename, 0u)) {
+      std::stringstream s;
+      s << "CompileCustomShaders(Invalid file format: ";
+      s << basename;
+      s << ")";
+      reshade::log::message(reshade::log::level::warning, s.str().c_str());
+      return std::nullopt;
+    }
+    hash_string = basename.substr(2, 8);
+  }
+
+  uint32_t shader_hash = 0u;
+  const auto [hash_end, hash_error] = std::from_chars(
+      hash_string.data(),
+      hash_string.data() + hash_string.size(),
+      shader_hash,
+      16);
+  if (hash_error != std::errc{} || hash_end != hash_string.data() + hash_string.size()) {
+    std::stringstream s;
+    s << "CompileCustomShaders(Invalid shader hash: ";
+    s << hash_string;
+    s << ", at " << entry_path;
+    s << ")";
+    reshade::log::message(reshade::log::level::warning, s.str().c_str());
+    return std::nullopt;
+  }
+
+  return ParsedShaderFile{shader_hash, is_hlsl, is_glsl, is_slang, compile_glsl_to_spirv, glsl_device_api, std::move(shader_target)};
+}
+
+static CustomShader CompileShader(
+    const std::filesystem::path& entry_path,
+    const ParsedShaderFile& parsed,
+    reshade::api::device_api local_device_api) {
+  CustomShader custom_shader = {
+      .is_hlsl = parsed.is_hlsl,
+      .is_glsl = parsed.is_glsl,
+      .is_slang = parsed.is_slang,
+      .file_path = entry_path,
+      .shader_hash = parsed.shader_hash,
+      .removed = false,
+  };
+
+  try {
+    if (parsed.is_hlsl) {
+      custom_shader.compilation = renodx::utils::shader::compiler::directx::CompileShaderFromFile(
+          entry_path.c_str(),
+          parsed.shader_target.c_str(),
+          shared_shader_defines);
+    } else if (parsed.is_slang && local_device_api == reshade::api::device_api::vulkan) {
+      const auto results = renodx::utils::shader::compiler::vulkan::CompileShadersFromFiles(
+          {{
+              .file_path = entry_path,
+              .shader_target = parsed.shader_target,
+              .shader_hash = parsed.shader_hash,
+          }},
+          shared_shader_defines);
+      if (results.empty()) {
+        throw std::exception("Slang compiler produced no result.");
+      }
+      custom_shader.compilation = results.front().compilation;
+    } else if (parsed.is_glsl && parsed.compile_glsl_to_spirv) {
+      if (parsed.shader_target.empty()) {
+        throw std::exception("Invalid GLSL shader stage. Expected frag, vert, or comp before the backend tag.");
+      }
+      custom_shader.compilation = renodx::utils::shader::compiler::vulkan::CompileGlslFromFile(
+          entry_path.c_str(),
+          parsed.shader_target.c_str(),
+          parsed.glsl_device_api == reshade::api::device_api::vulkan
+              ? renodx::utils::shader::compiler::vulkan::GlslTargetEnvironment::VULKAN
+              : renodx::utils::shader::compiler::vulkan::GlslTargetEnvironment::OPENGL,
+          shared_shader_defines);
+    } else if (parsed.is_slang) {
+      throw std::exception("Slang source shaders require Vulkan API.");
+    } else {
+      custom_shader.compilation = utils::path::ReadBinaryFile(entry_path);
+    }
+  } catch (std::exception& exception) {
+    custom_shader.compilation = exception;
+    reshade::log::message(reshade::log::level::warning,
+                          std::format("loadCustomShaders(Compilation failed: {}, {})", entry_path.string(), exception.what()).c_str());
+  }
+
+  return custom_shader;
+}
+
+static bool CompileCustomShaders() {
+  const auto local_device_api = static_cast<reshade::api::device_api>(shared_device_api.load());
   const auto directory = GetEffectiveLiveDirectory();
   std::unordered_set<uint32_t> shader_hashes_processed = {};
   bool has_updates = false;
@@ -359,96 +457,9 @@ static bool CompileCustomShaders() {
     });
 
     for (const auto& entry_path : shader_file_paths) {
-      const bool is_hlsl = entry_path.extension().compare(".hlsl") == 0;
-      const bool is_cso = entry_path.extension().compare(".cso") == 0;
-      const bool is_glsl = entry_path.extension().compare(".glsl") == 0;
-      const bool is_spv = entry_path.extension().compare(".spv") == 0;
-      const bool is_slang = entry_path.extension().compare(".slang") == 0;
-      if (!is_hlsl && !is_cso && !is_spv && !is_glsl && !is_slang) continue;
-
-      auto basename = entry_path.stem().string();
-      std::string hash_string;
-      std::string shader_target;
-      bool compile_glsl_to_spirv = false;
-      auto glsl_device_api = reshade::api::device_api::opengl;
-      if (is_hlsl) {
-        auto length = basename.length();
-        if (length < strlen("0x12345678.xx_x_x")) continue;
-        const auto hash_prefix_offset = length - strlen("0x12345678.xx_x_x");
-        if (!HasHexPrefix(basename, hash_prefix_offset)) continue;
-        shader_target = basename.substr(length - strlen("xx_x_x"), strlen("xx_x_x"));
-        if (shader_target[2] != '_') continue;
-        if (shader_target[4] != '_') continue;
-        shader_target = resolve_shader_target_for_api(shader_target);
-        // uint32_t versionMajor = shader_target[3] - '0';
-        hash_string = basename.substr(length - strlen("12345678.xx_x_x"), 8);
-      } else if (is_slang) {
-        if (!parse_stage_target_and_hash(entry_path, ".slang", shader_target, hash_string)) continue;
-      } else if (is_glsl) {
-        const auto filename = entry_path.filename().string();
-        const bool is_opengl_spirv = filename.ends_with(".gl.glsl");
-        const bool is_vulkan_spirv = filename.ends_with(".vk.glsl");
-        bool has_stage_suffix = false;
-        if (is_opengl_spirv) {
-          has_stage_suffix = parse_stage_target_and_hash(entry_path, ".gl.glsl", shader_target, hash_string);
-          compile_glsl_to_spirv = true;
-        } else if (is_vulkan_spirv) {
-          has_stage_suffix = parse_stage_target_and_hash(entry_path, ".vk.glsl", shader_target, hash_string);
-          compile_glsl_to_spirv = true;
-          glsl_device_api = reshade::api::device_api::vulkan;
-        } else {
-          has_stage_suffix = parse_stage_target_and_hash(entry_path, ".glsl", shader_target, hash_string);
-        }
-        if (glsl_device_api != local_device_api) continue;
-        if (!has_stage_suffix) {
-          if (is_opengl_spirv || is_vulkan_spirv) {
-            std::stringstream s;
-            s << "CompileCustomShaders(Invalid tagged GLSL file format: ";
-            s << filename;
-            s << ")";
-            reshade::log::message(reshade::log::level::warning, s.str().c_str());
-            continue;
-          }
-          if (basename.size() < 10 || !HasHexPrefix(basename, 0u)) {
-            std::stringstream s;
-            s << "CompileCustomShaders(Invalid file format: ";
-            s << basename;
-            s << ")";
-            reshade::log::message(reshade::log::level::warning, s.str().c_str());
-            continue;
-          }
-          hash_string = basename.substr(2, 8);
-        } else if (shader_target != "frag" && shader_target != "vert" && shader_target != "comp") {
-          shader_target.clear();
-        }
-      } else if (is_cso || is_spv) {
-        // Binary files must start with 0x12345678. The rest of the basename is ignored.
-        if (basename.size() < 10 || !HasHexPrefix(basename, 0u)) {
-          std::stringstream s;
-          s << "CompileCustomShaders(Invalid file format: ";
-          s << basename;
-          s << ")";
-          reshade::log::message(reshade::log::level::warning, s.str().c_str());
-          continue;
-        }
-        hash_string = basename.substr(2, 8);
-      }
-
-      uint32_t shader_hash = 0u;
-      const auto [hash_end, hash_error] = std::from_chars(
-          hash_string.data(),
-          hash_string.data() + hash_string.size(),
-          shader_hash,
-          16);
-      if (hash_error != std::errc{} || hash_end != hash_string.data() + hash_string.size()) {
-        std::stringstream s;
-        s << "CompileCustomShaders(Invalid shader hash: ";
-        s << hash_string;
-        s << ", at " << entry_path;
-        s << ")";
-        reshade::log::message(reshade::log::level::warning, s.str().c_str());
-        continue;
-      }
+      const auto parsed = ParseShaderFile(entry_path, local_device_api);
+      if (!parsed.has_value()) continue;
+      const auto shader_hash = parsed->shader_hash;
 
       if (shader_hashes_processed.contains(shader_hash)) {
         std::stringstream s;
@@ -463,7 +474,7 @@ static bool CompileCustomShaders() {
 
       BuildMetadata next_build_metadata = {
           .file_path = entry_path,
-          .dependencies = CollectDependencyMetadata(entry_path, is_hlsl || is_slang || is_glsl),
+          .dependencies = CollectDependencyMetadata(entry_path, parsed->is_hlsl || parsed->is_slang || parsed->is_glsl),
           .defines_revision = shared_shader_defines_revision,
           .device_api = local_device_api,
       };
@@ -483,62 +494,7 @@ static bool CompileCustomShaders() {
         continue;
       }
 
-      CustomShader custom_shader = {
-          .is_hlsl = is_hlsl,
-          .is_glsl = is_glsl,
-          .is_slang = is_slang,
-          .file_path = entry_path,
-          .shader_hash = shader_hash,
-          .removed = false,
-      };
-
-      auto log_compilation_failed = [&]() {
-        std::stringstream s;
-        s << "loadCustomShaders(Compilation failed: ";
-        s << entry_path.string();
-        s << ", " << custom_shader.GetCompilationException().what();
-        s << ")";
-        reshade::log::message(reshade::log::level::warning, s.str().c_str());
-      };
-
-      try {
-        if (is_hlsl) {
-          custom_shader.compilation = renodx::utils::shader::compiler::directx::CompileShaderFromFile(
-              entry_path.c_str(),
-              shader_target.c_str(),
-              shared_shader_defines);
-        } else if (is_slang && local_device_api == reshade::api::device_api::vulkan) {
-          const auto results = renodx::utils::shader::compiler::vulkan::CompileShadersFromFiles(
-              {{
-                  .file_path = entry_path,
-                  .shader_target = shader_target,
-                  .shader_hash = shader_hash,
-              }},
-              shared_shader_defines);
-          if (results.empty()) {
-            throw std::exception("Slang compiler produced no result.");
-          }
-          custom_shader.compilation = results.front().compilation;
-        } else if (is_glsl && compile_glsl_to_spirv) {
-          if (shader_target.empty()) {
-            throw std::exception("Invalid GLSL shader stage. Expected frag, vert, or comp before the backend tag.");
-          }
-          custom_shader.compilation = renodx::utils::shader::compiler::vulkan::CompileGlslFromFile(
-              entry_path.c_str(),
-              shader_target.c_str(),
-              glsl_device_api == reshade::api::device_api::vulkan
-                  ? renodx::utils::shader::compiler::vulkan::GlslTargetEnvironment::VULKAN
-                  : renodx::utils::shader::compiler::vulkan::GlslTargetEnvironment::OPENGL,
-              shared_shader_defines);
-        } else if (is_slang) {
-          throw std::exception("Slang source shaders require Vulkan API.");
-        } else {
-          custom_shader.compilation = utils::path::ReadBinaryFile(entry_path);
-        }
-      } catch (std::exception& exception) {
-        custom_shader.compilation = exception;
-        log_compilation_failed();
-      }
+      auto custom_shader = CompileShader(entry_path, *parsed, local_device_api);
 
       build_metadata_cache[shader_hash] = std::move(next_build_metadata);
 
@@ -748,6 +704,18 @@ static std::unordered_map<uint32_t, CustomShader> GetCompiledShaders() {
 
 static bool HasChanged() {
   return internal::shared_shaders_changed;
+}
+
+[[nodiscard]] static std::optional<CustomShader> CompileShaderFile(
+    const std::filesystem::path& file_path,
+    uint32_t shader_hash,
+    reshade::api::device_api device_api) {
+  const auto entry_path = internal::NormalizePathForComparison(file_path);
+  auto parsed = internal::ParseShaderFile(entry_path, device_api);
+  if (!parsed.has_value()) return std::nullopt;
+  parsed->shader_hash = shader_hash;
+  const std::shared_lock lock(internal::mutex);
+  return internal::CompileShader(entry_path, *parsed, device_api);
 }
 
 static bool CompileSync() {
