@@ -1,5 +1,8 @@
 # DLSS workflow: rendering, frame handoff, and presentation
 
+The standalone **DLSS Fix** add-on is deprecated and unmaintained on `dev`.
+Do not use it as the starting point for new Streamline integrations.
+
 ## SDR/HDR ownership on a D3D12 presentation proxy
 
 Swapchain v2 decides whether the game outputs SDR or HDR. Requesting a D3D12
