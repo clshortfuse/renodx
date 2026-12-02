@@ -48,11 +48,11 @@ struct HeapDescriptorInfo {
   bool is_active;
 };
 
-struct __declspec(uuid("72c2182f-dbf5-42b6-a4d5-ee8de408402d")) DeviceData {
+struct __declspec(uuid("4ebe8ef0-d15d-46da-beda-c6d765d10f43")) DeviceData {
   std::shared_mutex mutex;
-  std::vector<renodx::utils::resource::ResourceUpgradeInfo> upgrade_infos;
-  std::vector<std::atomic<uint32_t>> upgrade_counts;
-  std::vector<std::atomic<bool>> upgrade_completed;
+  cross_addon::vector<renodx::utils::resource::ResourceUpgradeInfo> upgrade_infos;
+  cross_addon::vector<std::atomic<uint32_t>> upgrade_counts;
+  cross_addon::vector<std::atomic<bool>> upgrade_completed;
   reshade::api::resource_desc back_buffer_desc;
   std::atomic<bool> resource_upgrade_finished = false;
   std::unordered_map<uint64_t, std::unordered_map<uint32_t, HeapDescriptorInfo*>> heap_descriptor_infos;
@@ -70,7 +70,7 @@ struct __declspec(uuid("0a2b51ad-ef13-4010-81a4-37a4a0f857a6")) CommandListData 
   std::optional<reshade::api::render_pass_depth_stencil_desc> pending_render_pass_depth_stencil;
 };
 
-struct __declspec(uuid("1d1ad3fa-98f4-4496-9a3d-1da0104d62ab")) SharedData {
+struct __declspec(uuid("27535371-847e-4bed-aa07-ea019ea4f7b0")) SharedData {
   bool use_resource_cloning = false;
   bool use_auto_cloning = false;
   renodx::utils::resource::ResourceUpgradeInfo auto_upgrade_target = {
@@ -879,8 +879,8 @@ static bool SetUpgradeInfos(reshade::api::device* device, std::span<renodx::util
 
   const std::unique_lock lock(private_data->mutex);
   private_data->upgrade_infos.assign(infos.begin(), infos.end());
-  private_data->upgrade_counts = std::vector<std::atomic<uint32_t>>(private_data->upgrade_infos.size());
-  private_data->upgrade_completed = std::vector<std::atomic<bool>>(private_data->upgrade_infos.size());
+  private_data->upgrade_counts = cross_addon::vector<std::atomic<uint32_t>>(private_data->upgrade_infos.size());
+  private_data->upgrade_completed = cross_addon::vector<std::atomic<bool>>(private_data->upgrade_infos.size());
   private_data->resource_upgrade_finished.store(false, std::memory_order_release);
   return true;
 }
