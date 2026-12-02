@@ -8788,7 +8788,7 @@ void RenderResourceCloneHotSwapControls(reshade::api::device* device, const resh
 }
 
 // Returns false selection is to be removed
-void RenderResourceView(reshade::api::device* device, DeviceData* data, SettingSelection& selection) {
+void RenderResourceView(reshade::api::effect_runtime* runtime, reshade::api::device* device, DeviceData* data, SettingSelection& selection) {
   ImGui::PushID(std::format("##resource_view_view_tab_0x{:08x}", selection.resource_view_handle).c_str());
   auto style = ImGui::GetStyleColorVec4(ImGuiCol_Text);
   if (!selection.is_pinned) {
@@ -8825,7 +8825,12 @@ void RenderResourceView(reshade::api::device* device, DeviceData* data, SettingS
           RenderResourceViewHistory(device, data, resource);
           break;
         case 1:
-          RenderResourceViewPreview(device, data, resource);
+          if (runtime->get_device() == device) {
+            RenderResourceViewPreview(device, data, resource);
+          } else {
+            ImGui::TextDisabled("Preview unavailable on this device.");
+          }
+          break;
         default:
           break;
       }
@@ -9228,7 +9233,7 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
             if (selection.shader_hash != 0u) {
               RenderShaderView(device, data, selection);
             } else if (selection.resource_handle != 0u) {
-              RenderResourceView(device, data, selection);
+              RenderResourceView(runtime, device, data, selection);
             } else if (selection.constant_buffer_handle != 0u) {
               RenderConstantBufferView(device, data, selection);
             }
