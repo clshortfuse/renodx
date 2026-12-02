@@ -302,6 +302,7 @@ struct SnapshotResourceUsage {
   bool seen_srv = false;
   bool seen_uav = false;
   bool seen_rtv = false;
+  bool seen_dsv = false;
   bool seen_copy = false;
 };
 
@@ -420,7 +421,7 @@ struct DepthPipelineState {
   std::vector<reshade::api::dynamic_state> dynamic_states;
 };
 
-struct __declspec(uuid("9863e7ee-14d5-49bb-9e89-b27e155a28c5")) DeviceData {
+struct __declspec(uuid("c4919df2-cba2-45ef-8222-222be9d068fd")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -7545,6 +7546,7 @@ void RenderResourcesPane(reshade::api::device* device, DeviceData* data) {
     bool seen_srv = false;
     bool seen_uav = false;
     bool seen_rtv = false;
+    bool seen_dsv = false;
     bool seen_copy = false;
     bool can_enable = false;
     std::string blocked_reason;
@@ -7594,6 +7596,7 @@ void RenderResourcesPane(reshade::api::device* device, DeviceData* data) {
         .seen_srv = seen_srv,
         .seen_uav = seen_uav,
         .seen_rtv = seen_rtv,
+        .seen_dsv = usage != nullptr && usage->seen_dsv,
         .seen_copy = usage != nullptr && usage->seen_copy,
     };
 
@@ -7719,6 +7722,7 @@ void RenderResourcesPane(reshade::api::device* device, DeviceData* data) {
       if (ImGui::TableSetColumnIndex(5)) {
         std::stringstream seen;
         if (row.seen_rtv) seen << "RTV ";
+        if (row.seen_dsv) seen << "DSV ";
         if (row.seen_copy) seen << "Copy ";
         if (row.seen_srv) seen << "SRV ";
         if (row.seen_uav) seen << "UAV";
@@ -9411,6 +9415,9 @@ void OnPresent(
       for (const auto& [slot, resource_view_details] : draw_details.render_targets) {
         (void)slot;
         update_resource_usage(resource_view_details.resource, &SnapshotResourceUsage::seen_rtv);
+      }
+      if (draw_details.depth_stencil.has_value()) {
+        update_resource_usage(draw_details.depth_stencil->resource, &SnapshotResourceUsage::seen_dsv);
       }
       update_resource_usage(draw_details.copy_source, &SnapshotResourceUsage::seen_copy);
       update_resource_usage(draw_details.copy_destination, &SnapshotResourceUsage::seen_copy);
