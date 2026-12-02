@@ -1,0 +1,4 @@
+add_renodx_runtime_executable(resource_upload_signature_test signature.cpp)
+add_dependencies(renodx_test_suites resource_upload_signature_test)
+add_test(NAME resource_upload_signature COMMAND resource_upload_signature_test)
+set_tests_properties(resource_upload_signature PROPERTIES LABELS "resource;integration")
