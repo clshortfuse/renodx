@@ -26,6 +26,7 @@ namespace devkit_resource_preview {
 
 inline bool IsSupportedFormat(reshade::api::device_api api, reshade::api::format format) {
   if (api == reshade::api::device_api::d3d9) return format == reshade::api::format::b8g8r8a8_unorm;
+  if (api == reshade::api::device_api::opengl) return format == reshade::api::format::r8g8b8a8_unorm;
   switch (reshade::api::format_to_default_typed(format)) {
     case reshade::api::format::r8_unorm:
     case reshade::api::format::r8g8_unorm:
@@ -128,7 +129,8 @@ static void OnSourcePresent(
     const reshade::api::rect* source_rect, const reshade::api::rect* dest_rect,
     uint32_t dirty_rect_count, const reshade::api::rect* dirty_rects) {
   auto* device = swapchain->get_device();
-  if (device->get_api() != reshade::api::device_api::d3d11 && device->get_api() != reshade::api::device_api::d3d9) return;
+  if (device->get_api() != reshade::api::device_api::d3d11 && device->get_api() != reshade::api::device_api::d3d9
+      && device->get_api() != reshade::api::device_api::opengl) return;
   const std::unique_lock lock(mutex);
   for (auto& [key, preview] : previews) {
     if (key.first != device || preview.source_destroyed) continue;

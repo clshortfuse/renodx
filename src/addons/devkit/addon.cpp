@@ -8713,7 +8713,8 @@ void RenderResourceViewPreview(reshade::api::effect_runtime* runtime, reshade::a
 
   if (runtime->get_device() != device) {
     const auto* proxy = renodx::utils::device_proxy::shared.data;
-    if ((device->get_api() != reshade::api::device_api::d3d11 && !data->is_d3d9_ex)
+    if ((device->get_api() != reshade::api::device_api::d3d11
+         && device->get_api() != reshade::api::device_api::opengl && !data->is_d3d9_ex)
         || runtime->get_device()->get_api() != reshade::api::device_api::d3d12
         || proxy == nullptr || proxy->proxy_reshade_device.load(std::memory_order_acquire) != runtime->get_device()) {
       ImGui::TextDisabled("Preview unavailable on this device.");
