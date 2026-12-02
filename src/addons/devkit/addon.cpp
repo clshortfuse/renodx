@@ -263,6 +263,7 @@ struct DrawDetails {
 
   reshade::api::resource copy_source = {0u};
   reshade::api::resource copy_destination = {0u};
+  json copy_region = nullptr;
 
   [[nodiscard]] bool IsDraw() const {
     switch (draw_method) {
@@ -412,7 +413,7 @@ struct DepthPipelineState {
   std::vector<reshade::api::dynamic_state> dynamic_states;
 };
 
-struct __declspec(uuid("7a3484d7-20af-4cf4-a7b7-bbee7f0409c8")) DeviceData {
+struct __declspec(uuid("06558343-5e82-4d86-a45d-c273ec7f1acb")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -2451,6 +2452,7 @@ std::vector<DeviceData*> device_data_list;
   }
   if (draw_details.copy_source.handle != 0u) {
     draw_summary.copy_source_handle = FormatHandle(draw_details.copy_source.handle);
+    draw_summary.copy_region = draw_details.copy_region;
   }
   if (draw_details.copy_destination.handle != 0u) {
     draw_summary.copy_destination_handle = FormatHandle(draw_details.copy_destination.handle);
@@ -4090,10 +4092,10 @@ void ProcessPendingLiveShaderRequests(
             add_event("DSV", std::move(access), &*draw.depth_stencil, std::move(metadata));
           }
           if (draw.copy_source.handle == resource_handle) {
-            add_event("CopySource", "read", nullptr, {{"destinationHandle", FormatHandle(draw.copy_destination.handle)}});
+            add_event("CopySource", "read", nullptr, {{"destinationHandle", FormatHandle(draw.copy_destination.handle)}, {"copyRegion", draw.copy_region}});
           }
           if (draw.copy_destination.handle == resource_handle) {
-            add_event("CopyDestination", "write", nullptr, {{"sourceHandle", FormatHandle(draw.copy_source.handle)}});
+            add_event("CopyDestination", "write", nullptr, {{"sourceHandle", FormatHandle(draw.copy_source.handle)}, {"copyRegion", draw.copy_region}});
           }
         }
         return events;
@@ -4724,12 +4726,27 @@ bool OnCopyTextureRegion(
   auto* device = cmd_list->get_device();
 
   if (device == active_snapshot_device) {
+    const auto describe_region = [](uint32_t subresource, const reshade::api::subresource_box* box) -> json {
+      json region = {{"subresource", subresource}, {"aspect", nullptr}, {"wholeSubresource", box == nullptr}, {"box", nullptr}, {"extent", nullptr}};
+      if (box != nullptr) {
+        region["box"] = {{"left", box->left}, {"top", box->top}, {"front", box->front}, {"right", box->right}, {"bottom", box->bottom}, {"back", box->back}};
+        region["extent"] = {
+            {"width", std::max(box->right, box->left) - std::min(box->right, box->left)},
+            {"height", std::max(box->bottom, box->top) - std::min(box->bottom, box->top)},
+            {"depthOrLayers", std::max(box->back, box->front) - std::min(box->back, box->front)},
+        };
+      }
+      return region;
+    };
     DrawDetails draw_details = {
         .draw_method = DrawDetails::DrawMethods::COPY,
         .timestamp = std::chrono::system_clock::now(),
         .cmd_list_handle = reinterpret_cast<uint64_t>(cmd_list),
         .copy_source = source,
         .copy_destination = dest,
+        .copy_region = {{"source", describe_region(source_subresource, source_box)},
+                        {"destination", describe_region(dest_subresource, dest_box)},
+                        {"filter", static_cast<uint32_t>(filter)}},
     };
     if (auto* command_list_data = renodx::utils::data::Get<CommandListData>(cmd_list);
         command_list_data != nullptr) {

@@ -65,6 +65,8 @@ The exact MCP schema can evolve, but the current workflow is built around these 
 
 Use `devkit_get_snapshot_graph` for a Mermaid overview of the capture. To follow one resource, pass its resource handle to `devkit_get_resource_history`, then use a returned draw index with `devkit_get_draw`. A captured binding is not proof that a shader accessed a pixel. See the [snapshot tool reference](../src/addons/devkit/mcp/README.md) for graph filters and history pagination.
 
+Texture-region copy rows include `copyRegion`: source and destination subresource indexes, boxes, extents, and the reported filter. A null box denotes a whole subresource; its extent is implicit, not zero. `extent.depthOrLayers` follows the backend's box convention. `aspect` is null because the callback does not expose an aspect mask. Whole-resource copies omit `copyRegion` in draw summaries and report null in resource-history metadata.
+
 ### Texture replacement rules (experimental)
 
 - `devkit_set_texture_replace_enabled`

@@ -191,6 +191,7 @@ struct DrawSummary {
   std::optional<BlendStateSummary> blend_state = std::nullopt;
   std::optional<resource_view_summary::ResourceViewSummary> depth_stencil = std::nullopt;
   json depth_clear = nullptr;
+  json copy_region = nullptr;
   std::optional<DepthStateSummary> depth_state;
 };
 
@@ -247,6 +248,7 @@ inline void to_json(json& j, const DrawSummary& value) {
   if (!value.depth_clear.is_null()) {
     j["depthClear"] = value.depth_clear;
   }
+  if (!value.copy_region.is_null()) j["copyRegion"] = value.copy_region;
   if (value.depth_state.has_value()) {
     j["depthState"] = *value.depth_state;
   }
