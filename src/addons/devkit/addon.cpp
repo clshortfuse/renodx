@@ -8715,17 +8715,15 @@ void RenderResourceViewPreview(reshade::api::device* device, DeviceData* data, r
   reshade::api::resource_view srv = {0};
   auto pair = srvs.find(format);
   if (pair == srvs.end()) {
-    device->create_resource_view(
+    if (!device->create_resource_view(
         resource,
         reshade::api::resource_usage::shader_resource,
         reshade::api::resource_view_desc(format),
-        &srv);
-    if (srv.handle != 0) {
-      srvs[format] = srv;
-    } else {
-      assert(false);
+        &srv)) {
+      ImGui::TextDisabled("Preview unavailable for this texture.");
       return;
     }
+    srvs[format] = srv;
   } else {
     if (destroyed) {
       device->destroy_resource_view(srv);
