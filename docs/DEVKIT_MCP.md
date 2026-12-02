@@ -53,13 +53,17 @@ The exact MCP schema can evolve, but the current workflow is built around these 
 - `devkit_list_shaders`
 - `devkit_list_draws`
 - `devkit_get_draw`
+- `devkit_get_snapshot_graph`
 - `devkit_get_shader`
 
 ### Resource inspection
 
 - `devkit_analyze_resource`
+- `devkit_get_resource_history`
 - `devkit_dump_resource_with_hash`
 - `devkit_set_resource_clone`
+
+Use `devkit_get_snapshot_graph` for a Mermaid overview of the capture. To follow one resource, pass its resource handle to `devkit_get_resource_history`, then use a returned draw index with `devkit_get_draw`. A captured binding is not proof that a shader accessed a pixel. See the [snapshot tool reference](../src/addons/devkit/mcp/README.md) for graph filters and history pagination.
 
 ### Texture replacement rules (experimental)
 
