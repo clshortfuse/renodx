@@ -7,18 +7,22 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <format>
+#include <future>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <array>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "../../addons/devkit/mcp/tool_catalog.hpp"
@@ -406,24 +410,29 @@ class Bridge {
         selected_pipe(options.pipe_name),
         manual_pipe_selection(options.pipe_name.has_value()) {}
 
+  int Run();
+
   [[nodiscard]] HandleFrameResult HandleFrame(std::string_view frame) {
+    auto parsed = ParseFrame(frame);
+    if (parsed.request) return HandleRequest(*parsed.request);
+    return {.response = parsed.error_response ? std::optional(parsed.error_response->dump()) : std::nullopt};
+  }
+
+ private:
+  [[nodiscard]] static json_rpc::ParseRequestResult ParseFrame(std::string_view frame) {
     auto request = json::parse(frame, nullptr, false);
     if (request.is_discarded()) {
-      return HandleFrameResult{
-          .response = json(json_rpc::ErrorResponseMessage{
+      return {.error_response = json(json_rpc::ErrorResponseMessage{
                                .id = nullptr,
                                .error = json_rpc::ErrorObject{
                                    .code = json_rpc::PARSE_ERROR,
                                    .message = "Failed to parse JSON-RPC payload",
                                },
-                           })
-                          .dump(),
-      };
+                           })};
     }
-    return HandleRequestObject(request);
+    return json_rpc::ParseRequestObject(request, "JSON-RPC payload must be an object", "Expected a JSON-RPC request object");
   }
 
- private:
   [[nodiscard]] static std::optional<std::string> ValidateBackendInitializeResult(const json& result) {
     if (!result.is_object()) {
       return "The backend did not return a valid initialize result.";
@@ -591,17 +600,30 @@ class Bridge {
   [[nodiscard]] std::optional<json_rpc::Response> SendBackendRequest(const json& request, std::string_view stage) {
     if (!client.IsConnected()) return std::nullopt;
 
-    ipc::Message response = {};
     const auto payload = ipc::ToPayload(request.dump());
-    if (!client.Request(
-            ipc::MakeRequest(next_transport_id++, mcp::TRANSPORT_MESSAGE_NAME, payload),
-            response)) {
+    const auto transport_id = next_transport_id++;
+    {
+      std::scoped_lock lock(request_mutex);
+      if (cancelled) return std::nullopt;
+    }
+    if (!client.SendRequest(transport_id, mcp::TRANSPORT_MESSAGE_NAME, payload)) {
+      SetBackendDiagnostic(BuildClientDiagnostic(stage, connected_pipe));
+      DisconnectBackend();
+      return std::nullopt;
+    }
+    {
+      std::scoped_lock lock(request_mutex);
+      if (cancelled) return std::nullopt;
+      if (request.at("method").get_ref<const std::string&>() != mcp::METHOD_INITIALIZE) backend_request_id = request.at("id");
+    }
+    auto received = client.Receive();
+    if (!received || received->kind != ipc::MessageKind::RESPONSE || received->id != transport_id) {
       SetBackendDiagnostic(BuildClientDiagnostic(stage, connected_pipe));
       DisconnectBackend();
       return std::nullopt;
     }
 
-    auto parsed = json::parse(ipc::PayloadToString(response.payload), nullptr, false);
+    auto parsed = json::parse(ipc::PayloadToString(received->payload), nullptr, false);
     if (parsed.is_discarded()) {
       SetBackendDiagnostic(BackendDiagnostic{
           .stage = std::string(stage),
@@ -921,20 +943,8 @@ class Bridge {
     };
   }
 
-  [[nodiscard]] HandleFrameResult HandleRequestObject(const json& request) {
+  [[nodiscard]] HandleFrameResult HandleRequest(const json_rpc::Request& parsed) {
     HandleFrameResult result = {};
-    const auto parsed_request = json_rpc::ParseRequestObject(
-        request,
-        "JSON-RPC payload must be an object",
-        "Expected a JSON-RPC request object");
-    if (!parsed_request.request.has_value()) {
-      if (parsed_request.error_response.has_value()) {
-        result.response = parsed_request.error_response->dump();
-      }
-      return result;
-    }
-
-    const auto& parsed = parsed_request.request.value();
     const bool expect_response = parsed.ExpectsResponse();
     const auto& method = parsed.method;
     const auto& params = parsed.params;
@@ -1165,6 +1175,9 @@ class Bridge {
   }
 
   Options options;
+  std::mutex request_mutex;
+  json backend_request_id = nullptr;
+  bool cancelled = false;
   ipc::Client client;
   std::uint64_t next_transport_id = 1u;
   std::uint64_t next_backend_jsonrpc_id = 1u;
@@ -1176,57 +1189,94 @@ class Bridge {
   std::optional<BackendDiagnostic> last_backend_error;
 };
 
-}  // namespace
-
-int main(int argc, char** argv) {
-  auto parse_result = ParseOptions(argc, argv);
-  if (!parse_result.options.has_value()) {
-    return parse_result.exit_code;
-  }
-
-  Bridge bridge(parse_result.options.value());
-  std::string frame;
-  while (StdioTransport::ReadFrame(frame)) {
+int Bridge::Run() {
+  std::optional<json> active_id;
+  bool output_failed = false;
+  const auto write = [&](const HandleFrameResult& result) {
+    if (result.response && !StdioTransport::WriteFrame(*result.response)) output_failed = true;
+    for (const auto& notification : result.notifications) {
+      if (!StdioTransport::WriteFrame(notification)) output_failed = true;
+    }
+    if (output_failed) std::cerr << "Failed to write stdio frame.\n";
+  };
+  const auto handle = [&](const json_rpc::Request& request) -> HandleFrameResult {
     try {
-      auto result = bridge.HandleFrame(frame);
-      if (result.response.has_value() && !StdioTransport::WriteFrame(result.response.value())) {
-        std::cerr << "Failed to write stdio response frame.\n";
-        return 1;
-      }
-      for (const auto& notification : result.notifications) {
-        if (!StdioTransport::WriteFrame(notification)) {
-          std::cerr << "Failed to write stdio notification frame.\n";
-          return 1;
-        }
-      }
+      return HandleRequest(request);
     } catch (const std::exception& e) {
-      const auto error = json(json_rpc::ErrorResponseMessage{
-                                  .id = nullptr,
+      return {.response = json(json_rpc::ErrorResponseMessage{
+                                  .id = request.id.value_or(nullptr),
                                   .error = json_rpc::ErrorObject{
                                       .code = json_rpc::INTERNAL_ERROR,
                                       .message = e.what(),
                                   },
                               })
-                             .dump();
-      if (!StdioTransport::WriteFrame(error)) {
-        std::cerr << "Failed to write stdio exception frame.\n";
-        return 1;
+                             .dump()};
+    }
+  };
+  std::jthread worker;
+  std::string frame;
+  while (StdioTransport::ReadFrame(frame)) {
+    auto parsed = ParseFrame(frame);
+    std::unique_lock lock(request_mutex);
+    if (output_failed) break;
+    if (!parsed.request) {
+      if (parsed.error_response) write({.response = parsed.error_response->dump()});
+      continue;
+    }
+    const auto& request = *parsed.request;
+    if (!request.ExpectsResponse()) {
+      if (request.method == "notifications/cancelled" && active_id && request.params.is_object()
+          && request.params.contains("requestId") && request.params["requestId"] == *active_id && !cancelled) {
+        cancelled = true;
+        if (!backend_request_id.is_null()) {
+          const json notification = {{"jsonrpc", "2.0"}, {"method", request.method}, {"params", {{"requestId", backend_request_id}}}};
+          auto sent = std::async(std::launch::async, [&] {
+            return client.SendEvent(mcp::TRANSPORT_MESSAGE_NAME, ipc::ToPayload(notification.dump()));
+          });
+          // A backend that stopped reading must not hold the stdio reader indefinitely.
+          if (sent.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) client.Disconnect();
+          if (!sent.get()) {
+            std::cerr << "Could not forward backend cancellation.\n";
+          }
+        }
+        client.Disconnect();
       }
-    } catch (...) {
-      const auto error = json(json_rpc::ErrorResponseMessage{
-                                  .id = nullptr,
-                                  .error = json_rpc::ErrorObject{
-                                      .code = json_rpc::INTERNAL_ERROR,
-                                      .message = "Unhandled bridge exception",
-                                  },
-                              })
-                             .dump();
-      if (!StdioTransport::WriteFrame(error)) {
-        std::cerr << "Failed to write stdio exception frame.\n";
-        return 1;
-      }
+      continue;
+    }
+    if (request.method == mcp::METHOD_PING) {
+      write(handle(request));
+    } else if (active_id) {
+      write({.response = json(json_rpc::ErrorResponseMessage{
+                 .id = *request.id, .error = {.code = -32001, .message = "Backend is busy"}}).dump()});
+    } else if (request.method == mcp::METHOD_TOOLS_CALL || request.method == mcp::METHOD_TOOLS_LIST) {
+      active_id = request.id;
+      cancelled = false;
+      backend_request_id = nullptr;
+      worker = std::jthread([&, input = std::move(*parsed.request)] {
+        auto result = handle(input);
+        std::scoped_lock done(request_mutex);
+        if (!cancelled) write(result);
+        active_id.reset();
+      });
+    } else {
+      write(handle(request));
     }
   }
+  {
+    std::scoped_lock lock(request_mutex);
+    if (active_id) {
+      cancelled = true;
+      client.Disconnect();
+    }
+  }
+  if (worker.joinable()) worker.join();
+  return output_failed ? 1 : 0;
+}
 
-  return 0;
+}  // namespace
+
+int main(int argc, char** argv) {
+  const auto parsed = ParseOptions(argc, argv);
+  if (!parsed.options) return parsed.exit_code;
+  return Bridge(*parsed.options).Run();
 }
