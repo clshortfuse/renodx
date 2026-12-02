@@ -175,6 +175,7 @@ struct DrawSummary {
   std::optional<std::string> command_list_handle = std::nullopt;
   std::uint32_t command_list_draw_index = 0u;
   std::uint64_t command_list_recording_id = 0u;
+  std::uint64_t record_sequence = 0u;
   std::uint32_t submission_order = 0u;
   std::size_t srv_count = 0u;
   std::size_t uav_count = 0u;
@@ -208,6 +209,7 @@ inline void to_json(json& j, const DrawSummary& value) {
       {"commandListHandle", value.command_list_handle.has_value() ? json(*value.command_list_handle) : json(nullptr)},
       {"commandListDrawIndex", value.command_list_draw_index},
       {"commandListRecordingId", value.command_list_recording_id},
+      {"recordSequence", value.record_sequence},
       {"submissionOrder", value.submission_order},
       {"srvCount", value.srv_count},
       {"uavCount", value.uav_count},

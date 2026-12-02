@@ -168,6 +168,8 @@ Draw summaries include `commandListDrawIndex` (the tracked index within the reco
 
 `commandListRecordingId` identifies one tracked recording during this DevKit session. Rows recorded on the same list share an ID until the list is reset. Zero means no tracked recording was available. Resource-history metadata carries the same ID; it does not indicate submission or GPU execution order.
 
+`recordSequence` is the one-based order in which DevKit appended rows to this snapshot, before sorting by submission. Use it to reconstruct capture order across command lists, including unsubmitted recordings. It is not GPU execution order or a cross-snapshot identifier.
+
 Depth/stencil clears recorded during a snapshot appear as `ClearDepthStencil` rows in `devkit_list_draws` and `devkit_get_draw`. The `depthStencil` field identifies the view; `depthClear` gives the cleared aspects (an absent aspect is `null`) and any rectangles exposed by ReShade. Vulkan rows set `rangeKnown` to `false` because the event does not expose the exact cleared range.
 
 Draws with a tracked depth/stencil view also report `depthStencil` and `depthState`. Unavailable depth-test, write-enable, and comparison values are `null`.

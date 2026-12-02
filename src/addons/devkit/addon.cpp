@@ -249,6 +249,7 @@ struct DrawDetails {
   uint64_t command_queue_handle = 0u;
   uint32_t cmd_list_draw_index = 0u;
   uint64_t command_list_recording_id = 0u;
+  uint64_t record_sequence = 0u;
   uint32_t submission_order = 0u;
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> srv_binds;
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> uav_binds;
@@ -418,7 +419,7 @@ struct DepthPipelineState {
   std::vector<reshade::api::dynamic_state> dynamic_states;
 };
 
-struct __declspec(uuid("1947bba7-0e2a-46b2-a265-b4305cc4a6df")) DeviceData {
+struct __declspec(uuid("6ef15e76-7f3e-44b7-abd0-77db1a83901d")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -449,6 +450,17 @@ struct __declspec(uuid("1947bba7-0e2a-46b2-a265-b4305cc4a6df")) DeviceData {
   bool primary_swapchain_is_flip = false;
   bool is_d3d9_ex = false;
   bool has_synced_addon_shaders = false;
+
+  // Caller holds the device lock while appending a snapshot row.
+  void AppendSnapshotRow(DrawDetails&& row) {
+    const auto index = draw_details_list.size();
+    row.record_sequence = index + 1u;
+    if (SupportsSnapshotSubmissionOrder(device->get_api()) && row.cmd_list_handle != 0u) {
+      draw_detail_indexes_by_cmd_list[row.cmd_list_handle].push_back(index);
+    }
+    draw_details_list.push_back(std::move(row));
+    snapshot_rows_valid = false;
+  }
 
   ShaderDetails* GetShaderDetails(uint32_t shader_hash) {
     // assert(shader_hash != 0u);
@@ -2445,6 +2457,7 @@ std::vector<DeviceData*> device_data_list;
                                  : std::optional<std::string>(FormatHandle(draw_details.cmd_list_handle)),
       .command_list_draw_index = draw_details.cmd_list_draw_index,
       .command_list_recording_id = draw_details.command_list_recording_id,
+      .record_sequence = draw_details.record_sequence,
       .submission_order = draw_details.submission_order,
       .srv_count = draw_details.srv_binds.size(),
       .uav_count = draw_details.uav_binds.size(),
@@ -4041,6 +4054,7 @@ void ProcessPendingLiveShaderRequests(
             metadata["submissionOrder"] = draw.submission_order;
             metadata["commandListDrawIndex"] = draw.cmd_list_draw_index;
             metadata["commandListRecordingId"] = draw.command_list_recording_id;
+            metadata["recordSequence"] = draw.record_sequence;
             if (view != nullptr && !metadata.contains("resourceView")) {
               metadata["resourceView"] = BuildResourceViewSummary(*view);
             }
@@ -4707,12 +4721,7 @@ bool OnCopyResource(
     if (snapshot_trace_with_snapshot) {
       reshade::log::message(reshade::log::level::debug, std::format("Snapshot #{}", device_data->draw_details_list.size()).c_str());
     }
-    const auto draw_index = device_data->draw_details_list.size();
-    device_data->draw_details_list.push_back(std::move(draw_details));
-    if (SupportsSnapshotSubmissionOrder(device->get_api()) && device_data->draw_details_list.back().cmd_list_handle != 0u) {
-      device_data->draw_detail_indexes_by_cmd_list[device_data->draw_details_list.back().cmd_list_handle].push_back(draw_index);
-    }
-    device_data->snapshot_rows_valid = false;
+    device_data->AppendSnapshotRow(std::move(draw_details));
   } else {
     reshade::log::message(reshade::log::level::debug, "Foreign Copy.");
   }
@@ -4769,12 +4778,7 @@ bool OnCopyTextureRegion(
     if (snapshot_trace_with_snapshot) {
       reshade::log::message(reshade::log::level::debug, std::format("Snapshot #{}", device_data->draw_details_list.size()).c_str());
     }
-    const auto draw_index = device_data->draw_details_list.size();
-    device_data->draw_details_list.push_back(std::move(draw_details));
-    if (SupportsSnapshotSubmissionOrder(device->get_api()) && device_data->draw_details_list.back().cmd_list_handle != 0u) {
-      device_data->draw_detail_indexes_by_cmd_list[device_data->draw_details_list.back().cmd_list_handle].push_back(draw_index);
-    }
-    device_data->snapshot_rows_valid = false;
+    device_data->AppendSnapshotRow(std::move(draw_details));
   } else {
     reshade::log::message(reshade::log::level::debug, "Foreign Copy.");
   }
@@ -4815,12 +4819,7 @@ bool OnClearDepthStencilView(
     draw.cmd_list_draw_index = command_data->draw_counter++;
     draw.command_list_recording_id = command_data->recording_id;
   }
-  const auto draw_index = data->draw_details_list.size();
-  data->draw_details_list.push_back(std::move(draw));
-  if (SupportsSnapshotSubmissionOrder(device->get_api())) {
-    data->draw_detail_indexes_by_cmd_list[reinterpret_cast<uint64_t>(cmd_list)].push_back(draw_index);
-  }
-  data->snapshot_rows_valid = false;
+  data->AppendSnapshotRow(std::move(draw));
   return false;
 }
 
@@ -5443,13 +5442,7 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
     if (snapshot_trace_with_snapshot) {
       reshade::log::message(reshade::log::level::debug, std::format("Snapshot #{}", device_data->draw_details_list.size()).c_str());
     }
-    const auto draw_index = device_data->draw_details_list.size();
-    const auto cmd_list_handle = draw_details.cmd_list_handle;
-    device_data->draw_details_list.push_back(std::move(draw_details));
-    if (SupportsSnapshotSubmissionOrder(device->get_api()) && cmd_list_handle != 0u) {
-      device_data->draw_detail_indexes_by_cmd_list[cmd_list_handle].push_back(draw_index);
-    }
-    device_data->snapshot_rows_valid = false;
+    device_data->AppendSnapshotRow(std::move(draw_details));
     // command_list_data->draw_details.clear();
   } else if (snapshot_device != nullptr) {
     reshade::log::message(reshade::log::level::debug, "Foreign Draw.");
