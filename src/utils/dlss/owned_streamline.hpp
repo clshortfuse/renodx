@@ -7,7 +7,9 @@
 
 #include <Windows.h>
 
+#include <array>
 #include <cstdint>
+#include <span>
 
 #include <sl.h>
 #include <sl_dlss_g.h>
@@ -153,5 +155,89 @@ struct Api {
     set_pcl_marker = nullptr;
   }
 };
+
+struct FrameResource {
+  void* native = nullptr;
+  uint32_t state = UINT32_MAX;
+  sl::BufferType type = {};
+  sl::ResourceLifecycle lifecycle = sl::ResourceLifecycle::eValidUntilPresent;
+  uint32_t width = 0u;
+  uint32_t height = 0u;
+};
+
+inline sl::Result SetFrameTags(
+    const Api& api,
+    const sl::FrameToken& frame,
+    const sl::ViewportHandle& viewport,
+    std::span<const FrameResource> frame_resources,
+    sl::CommandBuffer* command_buffer = nullptr) {
+  if (api.set_tag_for_frame == nullptr) return sl::Result::eErrorInitNotCalled;
+  if (frame_resources.empty() || frame_resources.size() > 8u) {
+    return sl::Result::eErrorInvalidParameter;
+  }
+
+  std::array<sl::Resource, 8u> resources = {};
+  std::array<sl::ResourceTag, 8u> tags = {};
+  std::array<sl::Extent, 8u> extents = {};
+  for (size_t i = 0u; i < frame_resources.size(); ++i) {
+    const bool extent_only_back_buffer =
+        frame_resources[i].native == nullptr
+        && frame_resources[i].type == sl::kBufferTypeBackbuffer;
+    if ((!extent_only_back_buffer && frame_resources[i].native == nullptr)
+        || frame_resources[i].width == 0u
+        || frame_resources[i].height == 0u) {
+      return sl::Result::eErrorInvalidParameter;
+    }
+    if (!extent_only_back_buffer) {
+      resources[i] = sl::Resource(
+          sl::ResourceType::eTex2d,
+          frame_resources[i].native,
+          frame_resources[i].state);
+    }
+    extents[i] = {
+        .top = 0u,
+        .left = 0u,
+        .width = frame_resources[i].width,
+        .height = frame_resources[i].height,
+    };
+    tags[i] = sl::ResourceTag(
+        extent_only_back_buffer ? nullptr : &resources[i],
+        frame_resources[i].type,
+        frame_resources[i].lifecycle,
+        &extents[i]);
+  }
+  return api.set_tag_for_frame(
+      frame,
+      viewport,
+      tags.data(),
+      static_cast<uint32_t>(frame_resources.size()),
+      command_buffer);
+}
+
+inline sl::Result ClearFrameTags(
+    const Api& api,
+    const sl::FrameToken& frame,
+    const sl::ViewportHandle& viewport,
+    std::span<const sl::BufferType> buffer_types,
+    sl::CommandBuffer* command_buffer = nullptr) {
+  if (api.set_tag_for_frame == nullptr) return sl::Result::eErrorInitNotCalled;
+  if (buffer_types.empty() || buffer_types.size() > 8u) {
+    return sl::Result::eErrorInvalidParameter;
+  }
+
+  std::array<sl::ResourceTag, 8u> tags = {};
+  for (size_t i = 0u; i < buffer_types.size(); ++i) {
+    tags[i] = sl::ResourceTag(
+        nullptr,
+        buffer_types[i],
+        sl::ResourceLifecycle::eValidUntilPresent);
+  }
+  return api.set_tag_for_frame(
+      frame,
+      viewport,
+      tags.data(),
+      static_cast<uint32_t>(buffer_types.size()),
+      command_buffer);
+}
 
 }  // namespace renodx::utils::dlss::owned_streamline
