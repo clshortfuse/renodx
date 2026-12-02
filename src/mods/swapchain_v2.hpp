@@ -105,6 +105,24 @@ static void PrepareBridgeSwapchainSource(reshade::api::swapchain* swapchain,
   utils::swapchain::Handler::PrepareSourceClones(swapchain, queue, &bridge_clone_target);
 }
 
+// Declare the backend requirement before Use; it does not select SDR or HDR.
+inline void RequireOutputDevice(reshade::api::device_api source_api,
+                                reshade::api::device_api required_api,
+                                bool requires_presentation) {
+  if (source_api == required_api) return;
+  auto features = static_cast<uint32_t>(utils::device_proxy::DEVICE_PROXY_FEATURE_DEVICE);
+  if (requires_presentation) {
+    features |= utils::device_proxy::DEVICE_PROXY_FEATURE_OUTPUT;
+  }
+  if (utils::device_proxy::use_device_proxy) {
+    utils::device_proxy::device_proxy_features |= features;
+  } else {
+    utils::device_proxy::device_proxy_features = features;
+  }
+  utils::device_proxy::use_device_proxy = true;
+  utils::device_proxy::SetProxyDeviceTarget(required_api);
+}
+
 static void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
   PrepareBridgeSwapchainSource(swapchain, queue);
 }
