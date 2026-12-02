@@ -489,10 +489,12 @@ static bool ChangeColorSpace(reshade::api::swapchain* swapchain, reshade::api::c
   return true;
 }
 
-static void ResizeBuffer(
+template <typename SetColorSpace>
+static void ResizeBufferWithColorSpaceSetter(
     reshade::api::swapchain* swapchain,
-    reshade::api::format format = reshade::api::format::r16g16b16a16_float,
-    reshade::api::color_space color_space = reshade::api::color_space::unknown) {
+    reshade::api::format format,
+    reshade::api::color_space color_space,
+    SetColorSpace set_color_space) {
   if (!IsDXGI(swapchain)) return;
   auto* native_swapchain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
 
@@ -554,15 +556,20 @@ static void ResizeBuffer(
     reshade::log::message(reshade::log::level::info, s.str().c_str());
   }
 
-  // Reshade doesn't actually inspect colorspace
-  // auto colorspace = swapchain->get_color_space();
   if (color_space != reshade::api::color_space::unknown) {
-    if (ChangeColorSpace(swapchain, color_space)) {
+    if (set_color_space(swapchain, color_space)) {
       reshade::log::message(reshade::log::level::info, "resize_buffer(Color Space: OK)");
     } else {
       reshade::log::message(reshade::log::level::error, "resize_buffer(Color Space: Failed.)");
     }
   }
+}
+
+static void ResizeBuffer(
+    reshade::api::swapchain* swapchain,
+    reshade::api::format format = reshade::api::format::r16g16b16a16_float,
+    reshade::api::color_space color_space = reshade::api::color_space::unknown) {
+  ResizeBufferWithColorSpaceSetter(swapchain, format, color_space, ChangeColorSpace);
 }
 
 namespace internal {

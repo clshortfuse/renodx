@@ -1049,7 +1049,8 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
     if (use_resize_buffer_on_demand || use_resize_buffer_on_present) {
       reshade::register_event<reshade::addon_event::present>(OnPresentForResizeBuffer);
     } else if (!use_resize_buffer_on_set_full_screen) {
-      renodx::utils::swapchain::ResizeBuffer(swapchain, target_format, target_color_space);
+      utils::swapchain::ResizeBufferWithColorSpaceSetter(
+          swapchain, target_format, target_color_space, utils::swapchain::TrySetDXGIColorSpace);
     }
     return;
   }
