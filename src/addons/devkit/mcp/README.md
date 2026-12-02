@@ -109,6 +109,7 @@ sequenceDiagram
 - `renodx_list_connections` includes `bridgeInfo` so MCP clients can inspect the active bridge version/build.
 - `devkit_status` includes `serverInfo` so MCP clients can inspect the connected devkit backend version/build.
 - Snapshot-backed inspection tools stay empty until a frame snapshot is queued and captured with `devkit_queue_snapshot`.
+- `snapshotGeneration` is per device. It starts at zero and advances when capture starts and replaces the previous draw list, not when capture is queued, finishes, or the UI rebuilds rows.
 - `devkit_set_tools_path` should usually point at the repo `bin` directory for the DirectX and Vulkan shader tools, especially when a game ships conflicting binaries.
 - Default devkit content folders live under `renodx-dev/`:
   `live/`, `dump/`, and `boot/`.

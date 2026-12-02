@@ -407,11 +407,12 @@ struct DepthPipelineState {
   std::vector<reshade::api::dynamic_state> dynamic_states;
 };
 
-struct __declspec(uuid("a2af2ce9-a0db-4f13-84f5-a4e4bf43836e")) DeviceData {
+struct __declspec(uuid("30554834-b692-4995-9d67-98e83d61aa42")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
   std::vector<DrawDetails> draw_details_list;
+  uint32_t snapshot_generation = 0u;
   std::unordered_map<uint64_t, std::vector<size_t>> draw_detail_indexes_by_cmd_list;
   std::unordered_set<uint64_t> live_pipelines;
   std::unordered_map<uint64_t, std::unordered_map<reshade::api::format, reshade::api::resource_view>> preview_srvs;
@@ -3940,6 +3941,7 @@ void ProcessPendingLiveShaderRequests(
         auto* device = device_data->device;
         return renodx::addons::devkit::mcp::snapshot_summary::SnapshotSummary{
             .device_index = device_index,
+            .snapshot_generation = device_data->snapshot_generation,
             .snapshot_queued = snapshot_queued_device == device,
             .snapshot_active = snapshot_device == device,
             .captured_draws = device_data->draw_details_list.size(),
@@ -9253,6 +9255,7 @@ void OnPresent(
       auto* device_data = get_data();
       std::unique_lock lock(device_data->mutex);
       device_data->draw_details_list.clear();
+      ++device_data->snapshot_generation;
       device_data->draw_detail_indexes_by_cmd_list.clear();
       device_data->resource_usage_by_handle.clear();
       device_data->snapshot_rows.clear();
