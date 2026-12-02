@@ -187,8 +187,8 @@ static std::vector<utils::resource::ResourceUpgradeInfo> resource_upgrade_infos 
 [[deprecated("Use resource_upgrade_infos instead")]]
 static std::vector<utils::resource::ResourceUpgradeInfo>& swap_chain_upgrade_targets = resource_upgrade_infos;
 static reshade::api::format target_format = reshade::api::format::r16g16b16a16_float;
-static reshade::api::color_space target_color_space = reshade::api::color_space::extended_srgb_linear;
-static bool set_color_space = true;
+static std::atomic<reshade::api::color_space> target_color_space = reshade::api::color_space::extended_srgb_linear;
+static std::atomic_bool set_color_space = true;
 static bool use_shared_device = false;
 static bool& use_resource_cloning = utils::resource::upgrade::use_resource_cloning;
 static bool& use_resource_cloning_dx12_only = utils::resource::upgrade::use_resource_cloning_dx12_only;
@@ -477,6 +477,13 @@ static void SetUseHDR10(const bool& value = true) {
   }
   utils::device_proxy::SetTargetFormat(target_format);
   utils::device_proxy::SetTargetColorSpace(target_color_space);
+}
+
+/// Selects output signaling without changing storage format. The caller supplies matching encoded pixels.
+static void SetColorSpace(reshade::api::color_space value) {
+  target_color_space.store(value, std::memory_order_release);
+  set_color_space.store(true, std::memory_order_release);
+  utils::device_proxy::SetTargetColorSpace(value);
 }
 
 inline void SetUpgradeResourceViews(const bool& value = true) {
