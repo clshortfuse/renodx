@@ -165,6 +165,7 @@ using ShaderTextResult = std::variant<std::nullopt_t, std::exception, std::strin
 
 struct ShaderDetails {
   uint32_t shader_hash;
+  std::vector<std::string> pipeline_tags;
   std::vector<uint8_t> shader_data;
   ShaderTextResult disassembly = std::nullopt;
   ShaderTextResult decompilation = std::nullopt;
@@ -411,7 +412,7 @@ struct DepthPipelineState {
   std::vector<reshade::api::dynamic_state> dynamic_states;
 };
 
-struct __declspec(uuid("3a3b6a48-c60b-4821-9a7c-7fbd2745ec8b")) DeviceData {
+struct __declspec(uuid("7a3484d7-20af-4cf4-a7b7-bbee7f0409c8")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -2292,6 +2293,7 @@ std::vector<DeviceData*> device_data_list;
       .has_disk_shader = shader_details.disk_shader.has_value(),
       .bypass_draw = shader_details.bypass_draw,
       .entrypoint = shader_details.entrypoint,
+      .pipeline_tags = shader_details.pipeline_tags,
   };
 
   if (shader_details.program_version.has_value()) {
@@ -5149,6 +5151,18 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
 
     }
     for (const auto& pipeline_details : active_shaders.pipelines) {
+      if (device_data->live_pipelines.contains(pipeline_details.pipeline.handle)) {
+        if (const auto tag = renodx::utils::trace::GetDebugName(device->get_api(), pipeline_details.pipeline);
+            tag.has_value() && !tag->empty()
+            && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tag->data(), static_cast<int>(tag->size()), nullptr, 0) > 0) {
+          for (const auto hash : pipeline_details.shader_hashes) {
+            auto& tags = device_data->GetShaderDetails(hash)->pipeline_tags;
+            if (std::ranges::find(tags, *tag) == tags.end()) {
+              tags.push_back(*tag);
+            }
+          }
+        }
+      }
       draw_details.pipeline_binds.push_back(pipeline_details);
     }
 

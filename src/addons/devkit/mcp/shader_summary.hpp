@@ -45,6 +45,7 @@ struct TrackedShaderSummary {
   std::optional<std::size_t> resource_bind_count = std::nullopt;
   std::optional<std::vector<draw_summary::ResourceBindSummary>> resource_binds = std::nullopt;
   std::optional<DiskShaderSummary> disk_shader = std::nullopt;
+  std::vector<std::string> pipeline_tags;
 };
 
 // NOLINTNEXTLINE(readability-identifier-naming)
@@ -59,6 +60,7 @@ inline void to_json(json& j, const TrackedShaderSummary& value) {
       {"hasDiskShader", value.has_disk_shader},
       {"bypassDraw", value.bypass_draw},
       {"entrypoint", value.entrypoint},
+      {"pipelineTags", value.pipeline_tags},
   };
   if (value.program_version.has_value()) {
     j["programVersion"] = value.program_version.value();
