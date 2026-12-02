@@ -132,7 +132,11 @@ static void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::sw
 using ResourceUpgradeInfo = utils::resource::ResourceUpgradeInfo;
 using SwapChainUpgradeTarget = utils::resource::ResourceUpgradeInfo;
 
-struct __declspec(uuid("d8712fa7-66e5-45e2-9e07-80fe6354f507")) DeviceData {
+struct __declspec(uuid("ae120887-1452-4d54-b697-b27e84d0b616")) NativeComposition {
+  std::unordered_map<uint64_t, std::unique_ptr<utils::draw::SwapchainProxyPass>> passes_by_back_buffer;
+};
+
+struct __declspec(uuid("9b967dd3-cf41-47ae-aba3-e4163cec0afa")) DeviceData {
   std::shared_mutex mutex;
 
   std::unordered_map<reshade::api::swapchain*, reshade::api::swapchain_desc> upgraded_swapchains;
@@ -174,8 +178,6 @@ struct __declspec(uuid("d8712fa7-66e5-45e2-9e07-80fe6354f507")) DeviceData {
 
   HWND primary_swapchain_window = nullptr;
 
-  // <swap_chain_back_buffer_handle, SwapchainProxyPass*>
-  std::unordered_map<uint64_t, renodx::utils::draw::SwapchainProxyPass*> swapchain_proxy_passes;
   reshade::api::swapchain_desc swapchain_desc = {};
 };
 
@@ -593,15 +595,6 @@ static bool RenderBridgeOutput(reshade::api::command_list* commands,
                                         commands, source, target, completion);
 }
 
-static void DestroySwapchainProxyItems(reshade::api::device* device, DeviceData* data) {
-  for (auto& [handle, pass] : data->swapchain_proxy_passes) {
-    assert(pass != nullptr);
-    pass->Destroy(device);
-    delete pass;
-  }
-  data->swapchain_proxy_passes.clear();
-}
-
 static void OnDestroyDevice(reshade::api::device* device) {
   std::stringstream s;
   s << "mods::swapchain::OnDestroyDevice(";
@@ -612,7 +605,6 @@ static void OnDestroyDevice(reshade::api::device* device) {
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
 
-  DestroySwapchainProxyItems(device, data);
   renodx::utils::data::Delete(device, data);
 }
 
@@ -1032,6 +1024,11 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
     }
   }
 
+  const bool compose = use_resource_cloning && !data->swap_chain_proxy_pixel_shader.empty();
+  if (compose) {
+    utils::data::Create<NativeComposition>(swapchain);
+  }
+
   // Handle directly here instead of OnInitResourceInfo
   const auto back_buffer_count = swapchain->get_back_buffer_count();
   for (uint32_t index = 0; index < back_buffer_count; ++index) {
@@ -1046,7 +1043,7 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
           && info->desc.texture.format != data->swap_chain_upgrade_info.new_format) {
         info->upgrade_target = &data->swap_chain_upgrade_info;
       }
-      if (use_resource_cloning && !data->swap_chain_proxy_pixel_shader.empty()) {
+      if (compose) {
         info->clone_target = &data->swap_chain_clone_info;
         info->clone_enabled = utils::device_proxy::UseProxyRequested() || !UsingSwapchainCompatibilityMode();
         info->clone_can_deactivate = false;
@@ -1080,6 +1077,12 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
 }
 
 static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (auto* composition = utils::data::Get<NativeComposition>(swapchain)) {
+    for (auto& [handle, pass] : composition->passes_by_back_buffer) {
+      pass->Destroy(swapchain->get_device());
+    }
+    utils::data::Delete(swapchain, composition);
+  }
   outputs_by_native_swapchain.erase(swapchain->get_native());
   if (swapchain == bridge_source_swapchain) {
     bridge_source_swapchain = nullptr;
@@ -1122,8 +1125,6 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
         should_unhook_wndproc = !has_other_swapchain_on_window;
       }
     }
-
-    DestroySwapchainProxyItems(device, data);
   }
 
   if (should_unhook_wndproc) {
@@ -1371,11 +1372,12 @@ inline void OnPresent(
     return;
   }
 
+  auto* composition = utils::data::Get<NativeComposition>(swapchain);
+  if (composition == nullptr) return;
   const auto back_buffer_handle = swapchain->get_current_back_buffer().handle;
-  auto pass_pointer = data->swapchain_proxy_passes.find(back_buffer_handle);
-  renodx::utils::draw::SwapchainProxyPass* proxy_pass = nullptr;
-  if (pass_pointer == data->swapchain_proxy_passes.end()) {
-    proxy_pass = new renodx::utils::draw::SwapchainProxyPass{
+  auto& proxy_pass = composition->passes_by_back_buffer[back_buffer_handle];
+  if (!proxy_pass) {
+    proxy_pass = std::make_unique<utils::draw::SwapchainProxyPass>(utils::draw::SwapchainProxyPass{
         .vertex_shader = data->swap_chain_proxy_vertex_shader,
         .pixel_shader = data->swap_chain_proxy_pixel_shader,
         .expected_constant_buffer_index = data->expected_constant_buffer_index,
@@ -1384,17 +1386,12 @@ inline void OnPresent(
         .proxy_format = swap_chain_proxy_format,
         .shader_injection = shader_injection,
         .shader_injection_size = shader_injection_size,
-    };
-    data->swapchain_proxy_passes[back_buffer_handle] = proxy_pass;
-  } else {
-    proxy_pass = pass_pointer->second;
+    });
   }
-  assert(proxy_pass != nullptr);
 
   if (!proxy_pass->Render(swapchain, queue)) {
     proxy_pass->Destroy(device);
-    delete proxy_pass;
-    data->swapchain_proxy_passes.erase(back_buffer_handle);
+    composition->passes_by_back_buffer.erase(back_buffer_handle);
   }
 }
 
