@@ -582,6 +582,28 @@ inline void EncodePreviewPixel(
       channel_count = 1u;
       return true;
     }
+    case reshade::api::format::r16g16_float: {
+      std::uint16_t packed[2];
+      std::memcpy(packed, pixel, sizeof(packed));
+      rgba[0] = DecodeFloat16(packed[0]);
+      rgba[1] = DecodeFloat16(packed[1]);
+      rgba[2] = 0.f;
+      rgba[3] = 1.f;
+      channel_count = 2u;
+      return true;
+    }
+    case reshade::api::format::r32_float: {
+      std::memcpy(rgba, pixel, sizeof(float));
+      rgba[1] = 0.f;
+      rgba[2] = 0.f;
+      rgba[3] = 1.f;
+      channel_count = 1u;
+      return true;
+    }
+    case reshade::api::format::r32g32b32a32_float: {
+      std::memcpy(rgba, pixel, sizeof(float) * 4u);
+      return true;
+    }
     case reshade::api::format::r16g16b16a16_float: {
       const auto* packed = reinterpret_cast<const uint16_t*>(pixel);
       rgba[0] = DecodeFloat16(packed[0]);
