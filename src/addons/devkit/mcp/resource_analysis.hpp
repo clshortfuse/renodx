@@ -163,12 +163,13 @@ inline void to_json(json& j, const RatioStats& value) {
 }
 
 [[nodiscard]] inline AnalysisTarget ResolveAnalysisTarget(
+    const ProcessingContext& context,
     reshade::api::resource_view resource_view,
     reshade::api::device* device,
     bool prefer_clone) {
   const auto resource_view_info = FindTrackedResourceViewInfo(resource_view);
   if (!resource_view_info.has_value() || resource_view_info->destroyed) {
-    throw std::runtime_error(std::format("resourceViewHandle {} is not currently tracked.", resource_view.handle));
+    throw std::runtime_error(std::format("resourceViewHandle {} is not currently tracked.", FormatHandle(context, resource_view.handle)));
   }
   if (resource_view_info->device != device) {
     throw std::runtime_error("resourceViewHandle does not belong to the selected device.");
@@ -608,12 +609,9 @@ inline void EncodePreviewPixel(
     bool prefer_clone) {
   AnalysisTarget target = {};
   try {
-    target = ResolveAnalysisTarget(resource_view, device, prefer_clone);
+    target = ResolveAnalysisTarget(context, resource_view, device, prefer_clone);
   } catch (const std::exception& exception) {
-    auto error = std::string(exception.what());
-    if (error.starts_with("resourceViewHandle ")) {
-      error = std::format("resourceViewHandle {} is not currently tracked.", FormatHandle(context, resource_view.handle));
-    }
+    const std::string error(exception.what());
     return ToolResult{
         .text = error,
         .structured_content = json{{"error", error}},
