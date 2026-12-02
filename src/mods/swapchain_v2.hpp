@@ -931,7 +931,10 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
       && swapchain_desc_optional.has_value()
       && (swapchain_desc_optional->present_mode == static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
           || swapchain_desc_optional->present_mode == static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_DISCARD))) {
-    flip_swapchains_by_window[hwnd].insert(swapchain);
+    flip_swapchains_by_window.lazy_emplace_l(
+        hwnd,
+        [&](auto& entry) { entry.second.insert(swapchain); },
+        [&](const auto& ctor) { ctor(hwnd, std::unordered_set<reshade::api::swapchain*>{swapchain}); });
   }
 
   if (utils::device_proxy::IsProxyDevice(device)) {
@@ -1061,21 +1064,15 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   auto* device = swapchain->get_device();
   HWND hwnd = static_cast<HWND>(swapchain->get_hwnd());
 
+  if (!resize && hwnd != nullptr && utils::swapchain::IsDXGI(swapchain)) {
+    flip_swapchains_by_window.erase_if(hwnd, [&](auto& entry) {
+      entry.second.erase(swapchain);
+      return entry.second.empty();
+    });
+  }
+
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
-
-  const auto& desc = data->swapchain_desc;
-  if (hwnd != nullptr && !resize && utils::swapchain::IsDXGI(swapchain)
-      && (desc.present_mode == static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
-          || desc.present_mode == static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_DISCARD))) {
-    if (auto pair = flip_swapchains_by_window.find(hwnd);
-        pair != flip_swapchains_by_window.end()) {
-      pair->second.erase(swapchain);
-      if (pair->second.empty()) {
-        flip_swapchains_by_window.erase(pair);
-      }
-    }
-  }
 
   bool should_unhook_wndproc = false;
 
