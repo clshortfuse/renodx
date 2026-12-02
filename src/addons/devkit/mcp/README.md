@@ -164,6 +164,8 @@ Keep the split consistent:
 
 Draw summaries include `commandListDrawIndex` (the tracked index within the recording) and `submissionOrder` (zero when no submission was observed). These are capture metadata, not GPU completion timestamps.
 
+`commandListHandle` identifies the ReShade command list that recorded the row. `commandQueueHandle` identifies the queue where DevKit first observed its submission. Unavailable handles are `null`; neither handle identifies a native API object or a unique recording across resets.
+
 Depth/stencil clears recorded during a snapshot appear as `ClearDepthStencil` rows in `devkit_list_draws` and `devkit_get_draw`. The `depthStencil` field identifies the view; `depthClear` gives the cleared aspects (an absent aspect is `null`) and any rectangles exposed by ReShade. Vulkan rows set `rangeKnown` to `false` because the event does not expose the exact cleared range.
 
 Draws with a tracked depth/stencil view also report `depthStencil` and `depthState`. Unavailable depth-test, write-enable, and comparison values are `null`.

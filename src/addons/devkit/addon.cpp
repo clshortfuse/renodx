@@ -241,6 +241,7 @@ struct DrawDetails {
 
   std::chrono::time_point<std::chrono::system_clock> timestamp;
   uint64_t cmd_list_handle = 0u;
+  uint64_t command_queue_handle = 0u;
   uint32_t cmd_list_draw_index = 0u;
   uint32_t submission_order = 0u;
   std::map<std::pair<uint32_t, uint32_t>, ResourceViewDetails> srv_binds;
@@ -407,7 +408,7 @@ struct DepthPipelineState {
   std::vector<reshade::api::dynamic_state> dynamic_states;
 };
 
-struct __declspec(uuid("30554834-b692-4995-9d67-98e83d61aa42")) DeviceData {
+struct __declspec(uuid("0adb62d4-e0f0-4c37-b2f0-bdfbd2d1a286")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -2430,6 +2431,12 @@ std::vector<DeviceData*> device_data_list;
       .index = draw_index,
       .method = draw_details.DrawMethodString(),
       .timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(draw_details.timestamp.time_since_epoch()).count(),
+      .command_queue_handle = draw_details.command_queue_handle == 0u
+                                  ? std::nullopt
+                                  : std::optional<std::string>(FormatHandle(draw_details.command_queue_handle)),
+      .command_list_handle = draw_details.cmd_list_handle == 0u
+                                 ? std::nullopt
+                                 : std::optional<std::string>(FormatHandle(draw_details.cmd_list_handle)),
       .command_list_draw_index = draw_details.cmd_list_draw_index,
       .submission_order = draw_details.submission_order,
       .srv_count = draw_details.srv_binds.size(),
@@ -9145,6 +9152,7 @@ void OnExecuteCommandList(
     auto& draw = device_data->draw_details_list[draw_index];
     if (draw.submission_order == 0u) {
       draw.submission_order = order;
+      draw.command_queue_handle = reinterpret_cast<uint64_t>(queue);
     }
   }
   device_data->draw_detail_indexes_by_cmd_list.erase(index_pair);

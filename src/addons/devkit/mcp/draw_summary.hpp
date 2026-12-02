@@ -169,6 +169,8 @@ struct DrawSummary {
   std::size_t index = 0u;
   std::string method;
   std::int64_t timestamp_ms = 0;
+  std::optional<std::string> command_queue_handle = std::nullopt;
+  std::optional<std::string> command_list_handle = std::nullopt;
   std::uint32_t command_list_draw_index = 0u;
   std::uint32_t submission_order = 0u;
   std::size_t srv_count = 0u;
@@ -198,6 +200,8 @@ inline void to_json(json& j, const DrawSummary& value) {
       {"index", value.index},
       {"method", value.method},
       {"timestampMs", value.timestamp_ms},
+      {"commandQueueHandle", value.command_queue_handle.has_value() ? json(*value.command_queue_handle) : json(nullptr)},
+      {"commandListHandle", value.command_list_handle.has_value() ? json(*value.command_list_handle) : json(nullptr)},
       {"commandListDrawIndex", value.command_list_draw_index},
       {"submissionOrder", value.submission_order},
       {"srvCount", value.srv_count},
