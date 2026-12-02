@@ -188,6 +188,13 @@ static std::vector<utils::resource::ResourceUpgradeInfo> resource_upgrade_infos 
 static std::vector<utils::resource::ResourceUpgradeInfo>& swap_chain_upgrade_targets = resource_upgrade_infos;
 static reshade::api::format target_format = reshade::api::format::r16g16b16a16_float;
 static std::atomic<reshade::api::color_space> target_color_space = reshade::api::color_space::extended_srgb_linear;
+static std::atomic_bool live_color_requested = false;
+struct NativeOutput {
+  reshade::api::device* device;
+  reshade::api::color_space last_requested_color_space;
+  reshade::api::effect_runtime* runtime = nullptr;
+};
+static utils::data::ParallelFlatHashMap<uint64_t, NativeOutput, std::shared_mutex> outputs_by_native_swapchain;
 static std::atomic_bool set_color_space = true;
 static bool use_shared_device = false;
 static bool& use_resource_cloning = utils::resource::upgrade::use_resource_cloning;
@@ -483,6 +490,7 @@ static void SetUseHDR10(const bool& value = true) {
 static void SetColorSpace(reshade::api::color_space value) {
   target_color_space.store(value, std::memory_order_release);
   set_color_space.store(true, std::memory_order_release);
+  live_color_requested.store(true, std::memory_order_release);
   utils::device_proxy::SetTargetColorSpace(value);
 }
 
@@ -1051,20 +1059,25 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
     } else if (!use_resize_buffer_on_set_full_screen) {
       utils::swapchain::ResizeBufferWithColorSpaceSetter(
           swapchain, target_format, target_color_space, utils::swapchain::TrySetDXGIColorSpace);
+      if (utils::swapchain::IsDXGI(swapchain)) {
+        outputs_by_native_swapchain.insert_or_assign(swapchain->get_native(), NativeOutput{.device = swapchain->get_device(), .last_requested_color_space = swapchain->get_color_space()});
+      }
     }
     return;
   }
 
-  if (set_color_space) {
-    if (utils::swapchain::IsDXGI(swapchain)) {
+  if (utils::swapchain::IsDXGI(swapchain)) {
+    if (set_color_space) {
       utils::swapchain::TrySetDXGIColorSpace(swapchain, target_color_space);
-    } else {
-      utils::swapchain::ChangeColorSpace(swapchain, target_color_space);
     }
+    outputs_by_native_swapchain.insert_or_assign(swapchain->get_native(), NativeOutput{.device = swapchain->get_device(), .last_requested_color_space = swapchain->get_color_space()});
+  } else if (set_color_space) {
+    utils::swapchain::ChangeColorSpace(swapchain, target_color_space);
   }
 }
 
 static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  outputs_by_native_swapchain.erase(swapchain->get_native());
   if (swapchain == bridge_source_swapchain) {
     bridge_source_swapchain = nullptr;
   }
@@ -1381,6 +1394,36 @@ inline void OnPresent(
   }
 }
 
+static void OnPresentOutputColor(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
+                                 const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
+  if (!live_color_requested.load(std::memory_order_acquire) || !set_color_space) return;
+  const auto native = swapchain->get_native();
+  const auto desired = target_color_space.load(std::memory_order_acquire);
+  NativeOutput output{};
+  if (!outputs_by_native_swapchain.if_contains(native, [&](const auto& entry) { output = entry.second; })
+      || output.last_requested_color_space == desired) return;
+  outputs_by_native_swapchain.modify_if(native, [&](auto& entry) { entry.second.last_requested_color_space = desired; });
+  if (!utils::swapchain::TrySetDXGIColorSpace(swapchain, desired)) {
+    utils::log::e("swapchain v2: failed to apply requested DXGI color space ", static_cast<uint32_t>(desired));
+    return;
+  }
+  if (output.runtime != nullptr) {
+    output.runtime->set_color_space(desired);
+  }
+}
+
+static void OnInitOutputRuntime(reshade::api::effect_runtime* runtime) {
+  outputs_by_native_swapchain.modify_if(runtime->get_native(), [&](auto& entry) {
+    if (entry.second.device == runtime->get_device()) entry.second.runtime = runtime;
+  });
+}
+
+static void OnDestroyOutputRuntime(reshade::api::effect_runtime* runtime) {
+  outputs_by_native_swapchain.modify_if(runtime->get_native(), [&](auto& entry) {
+    if (entry.second.runtime == runtime) entry.second.runtime = nullptr;
+  });
+}
+
 template <typename T = float*>
 static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
   if (fdw_reason == DLL_PROCESS_ATTACH) {
@@ -1432,6 +1475,9 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
       reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::register_event<reshade::addon_event::present>(OnPresentOutputColor);
+      reshade::register_event<reshade::addon_event::init_effect_runtime>(OnInitOutputRuntime);
+      reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyOutputRuntime);
 
       // reshade::register_event<reshade::addon_event::create_pipeline>(on_create_pipeline);
 
@@ -1468,6 +1514,9 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
       reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::unregister_event<reshade::addon_event::present>(OnPresentOutputColor);
+      reshade::unregister_event<reshade::addon_event::init_effect_runtime>(OnInitOutputRuntime);
+      reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyOutputRuntime);
 
       // reshade::register_event<reshade::addon_event::create_pipeline>(on_create_pipeline);
 
