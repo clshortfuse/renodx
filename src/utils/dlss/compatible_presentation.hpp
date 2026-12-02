@@ -94,3 +94,25 @@ inline constexpr device_proxy::D3D12BackendProvider DEVICE_PROXY_PROVIDER = {
 };
 
 }  // namespace renodx::utils::dlss::compatible_presentation::internal
+
+namespace renodx::utils::dlss::compatible_presentation {
+
+inline void Use(DWORD reason) {
+  static bool attached = false;
+  if (reason == DLL_PROCESS_ATTACH && !attached) {
+    if (device_proxy::shared.data == nullptr) {
+      log::e("Streamline: initialize the device proxy before attaching the presentation provider.");
+      return;
+    }
+    if (!device_proxy::RegisterD3D12BackendProvider(&internal::DEVICE_PROXY_PROVIDER)) return;
+    device_proxy::RegisterAfterDestroyCallback(internal::OnDeviceProxyDestroyed);
+    attached = true;
+  } else if (reason == DLL_PROCESS_DETACH && attached) {
+    device_proxy::UnregisterAfterDestroyCallback(internal::OnDeviceProxyDestroyed);
+    device_proxy::UnregisterD3D12BackendProvider(&internal::DEVICE_PROXY_PROVIDER);
+    internal::OnDeviceProxyDestroyed();
+    attached = false;
+  }
+}
+
+}  // namespace renodx::utils::dlss::compatible_presentation
