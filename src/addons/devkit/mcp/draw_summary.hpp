@@ -76,12 +76,14 @@ struct PipelineBindSummary {
   std::string pipeline_handle;
   std::string stage;
   std::vector<std::string> shader_hashes;
+  std::optional<std::string> name;
 };
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 inline void to_json(json& j, const PipelineBindSummary& value) {
   j = {
       {"pipelineHandle", value.pipeline_handle},
+      {"name", value.name.has_value() ? json(*value.name) : json(nullptr)},
       {"stage", value.stage},
       {"shaderHashes", value.shader_hashes},
   };

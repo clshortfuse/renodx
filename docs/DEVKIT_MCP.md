@@ -200,6 +200,8 @@ bin\cmd_Decompiler.exe --decompile tmp\road96\original\0x1561F9BA.cso
 
 `devkit_list_shaders` and `devkit_get_shader` include `pipelineTags`: distinct pipeline debug names observed for that shader during captures on the selected device. Names that are not valid UTF-8 are omitted. An empty array means no usable name was observed; tags are not shader identifiers.
 
+For a specific draw, `devkit_get_draw` reports the debug `name` on each `pipelines` entry as it was observed during capture, or null if no usable name was available. Later renames do not change earlier draws.
+
 The safe loop is:
 
 1. dump original shader to `tmp`

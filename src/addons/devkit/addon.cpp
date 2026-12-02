@@ -231,6 +231,7 @@ struct PipelineBindDetails {
   reshade::api::pipeline pipeline;
   reshade::api::pipeline_stage pipeline_stage;
   std::vector<uint32_t> shader_hashes;
+  std::optional<std::string> name;
 };
 
 struct DrawDetails {
@@ -413,7 +414,7 @@ struct DepthPipelineState {
   std::vector<reshade::api::dynamic_state> dynamic_states;
 };
 
-struct __declspec(uuid("06558343-5e82-4d86-a45d-c273ec7f1acb")) DeviceData {
+struct __declspec(uuid("d4ca7fb6-efe4-49a4-80d1-f12636bd70cd")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -2583,6 +2584,7 @@ std::vector<DeviceData*> device_data_list;
         .pipeline_handle = FormatHandle(pipeline_bind.pipeline.handle),
         .stage = StreamToString(pipeline_bind.pipeline_stage),
         .shader_hashes = std::move(shader_hashes),
+        .name = pipeline_bind.name,
     });
   }
 
@@ -5168,10 +5170,12 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
 
     }
     for (const auto& pipeline_details : active_shaders.pipelines) {
+      auto& captured = draw_details.pipeline_binds.emplace_back(pipeline_details);
       if (device_data->live_pipelines.contains(pipeline_details.pipeline.handle)) {
         if (const auto tag = renodx::utils::trace::GetDebugName(device->get_api(), pipeline_details.pipeline);
             tag.has_value() && !tag->empty()
             && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tag->data(), static_cast<int>(tag->size()), nullptr, 0) > 0) {
+          captured.name = *tag;
           for (const auto hash : pipeline_details.shader_hashes) {
             auto& tags = device_data->GetShaderDetails(hash)->pipeline_tags;
             if (std::ranges::find(tags, *tag) == tags.end()) {
@@ -5180,7 +5184,6 @@ bool OnDraw(reshade::api::command_list* cmd_list, DrawDetails::DrawMethods draw_
           }
         }
       }
-      draw_details.pipeline_binds.push_back(pipeline_details);
     }
 
     const auto bound_pipeline = renodx::utils::state::GetBoundShaderPipeline(
