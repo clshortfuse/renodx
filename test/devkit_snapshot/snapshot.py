@@ -42,8 +42,8 @@ with (root / 'app.log').open('w') as app_log:
                     return message['result']
         send('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'snapshot-probe', 'version': '1'}}, 1)
         send('notifications/initialized', {})
-        def tool(name, request_id):
-            result = send('tools/call', {'name': name, 'arguments': {}}, request_id)
+        def tool(name, request_id, **arguments):
+            result = send('tools/call', {'name': name, 'arguments': arguments}, request_id)
             assert not result.get('isError'), result
             return result['structuredContent']
         def generation(request_id, expected, queued, active):
@@ -81,6 +81,12 @@ with (root / 'app.log').open('w') as app_log:
         recordings = [row['commandListRecordingId'] for row in copies]
         assert all(recordings) and len(set(recordings)) == 4, recordings
         assert recordings[1] == recordings[2] and recordings[3] == recordings[4] != recordings[5], recordings
+        for request_id, row in enumerate(copies, start=8):
+            history = tool('devkit_get_resource_history', request_id, resourceHandle=row['copyDestinationHandle'])
+            writes = [event for event in history['events'] if event['binding'] == 'CopyDestination']
+            assert len(writes) == 1 and writes[0]['drawIndex'] == row['index'], history
+            for key in ('submissionOrder', 'commandListDrawIndex', 'commandListRecordingId', 'recordSequence'):
+                assert writes[0]['metadata'][key] == row[key], (key, writes[0], row)
         print('Verified two distinct submitting queues, null queues for unsubmitted rows, and three recording lists.')
         bridge.stdin.close()
         assert bridge.wait(timeout=10) == 0
