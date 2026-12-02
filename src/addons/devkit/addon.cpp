@@ -48,6 +48,7 @@
 #include "../../utils/descriptor.hpp"
 #include "../../utils/device.hpp"
 #include "../../utils/device_proxy.hpp"
+#include "./resource_preview.hpp"
 #include "../../utils/device_upgrade.hpp"
 #include "../../utils/dlss/streamline.hpp"
 #include "../../utils/format.hpp"
@@ -8672,7 +8673,7 @@ void RenderResourceViewHistory(reshade::api::device* device, DeviceData* data, r
   }
 }
 
-void RenderResourceViewPreview(reshade::api::device* device, DeviceData* data, reshade::api::resource resource) {
+void RenderResourceViewPreview(reshade::api::effect_runtime* runtime, reshade::api::device* device, DeviceData* data, reshade::api::resource resource) {
   reshade::api::resource clone = {0u};
   reshade::api::resource_desc desc = {};
   bool destroyed = false;
@@ -8685,7 +8686,7 @@ void RenderResourceViewPreview(reshade::api::device* device, DeviceData* data, r
   if (desc.type == reshade::api::resource_type::buffer) return;
 
   if (clone.handle != 0u) {
-    RenderResourceViewPreview(device, data, clone);
+    RenderResourceViewPreview(runtime, device, data, clone);
     return;
   }
 
@@ -8709,6 +8710,39 @@ void RenderResourceViewPreview(reshade::api::device* device, DeviceData* data, r
   bool is_valid = (desc.type == reshade::api::resource_type::texture_2d
                    || desc.type == reshade::api::resource_type::surface);
   if (!is_valid) return;
+
+  if (runtime->get_device() != device) {
+    const auto* proxy = renodx::utils::device_proxy::shared.data;
+    if (device->get_api() != reshade::api::device_api::d3d11
+        || runtime->get_device()->get_api() != reshade::api::device_api::d3d12
+        || proxy == nullptr || proxy->proxy_reshade_device.load(std::memory_order_acquire) != runtime->get_device()) {
+      ImGui::TextDisabled("Preview unavailable on this device.");
+      return;
+    }
+    if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.samples != 1
+        || desc.texture.depth_or_layers != 1 || !devkit_resource_preview::IsSupportedFormat(desc.texture.format)) {
+      ImGui::TextDisabled("Preview unavailable for this texture.");
+      return;
+    }
+    const std::unique_lock lock(devkit_resource_preview::mutex);
+    auto& preview = devkit_resource_preview::previews[{device, resource.handle}];
+    if (preview.source_destroyed) return;
+    if (preview.destination_queue == nullptr) {
+      preview.destination_queue = runtime->get_command_queue();
+    }
+    if (preview.destination_queue != runtime->get_command_queue()) {
+      ImGui::TextDisabled("Preview in use on another queue.");
+      return;
+    }
+    preview.requested = true;
+    if (preview.ready && preview.transport.proxy_device == runtime->get_device()) {
+      const float width = std::min(ImGui::GetContentRegionAvail().x, static_cast<float>(desc.texture.width));
+      ImGui::Image(preview.view.handle, ImVec2(width, width * desc.texture.height / desc.texture.width));
+    } else {
+      ImGui::TextDisabled("Waiting for source preview.");
+    }
+    return;
+  }
 
   auto srvs = data->preview_srvs[resource.handle];
 
@@ -8823,11 +8857,7 @@ void RenderResourceView(reshade::api::effect_runtime* runtime, reshade::api::dev
           RenderResourceViewHistory(device, data, resource);
           break;
         case 1:
-          if (runtime->get_device() == device) {
-            RenderResourceViewPreview(device, data, resource);
-          } else {
-            ImGui::TextDisabled("Preview unavailable on this device.");
-          }
+          RenderResourceViewPreview(runtime, device, data, resource);
           break;
         default:
           break;
@@ -9513,6 +9543,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::resource::upgrade::use_resource_cloning = true;
       renodx::utils::device_proxy::Use(fdw_reason);
       renodx::utils::resource::replace::Use(fdw_reason);
+      renodx::utils::device_proxy::RegisterBeforeDestroyCallback(devkit_resource_preview::OnBeforeProxyDestroy);
+      reshade::register_event<reshade::addon_event::present>(devkit_resource_preview::OnSourcePresent);
+      reshade::register_event<reshade::addon_event::reshade_present>(devkit_resource_preview::OnRuntimePresent);
+      reshade::register_event<reshade::addon_event::destroy_effect_runtime>(devkit_resource_preview::OnDestroyRuntime);
+      reshade::register_event<reshade::addon_event::destroy_resource>(devkit_resource_preview::OnDestroySourceResource);
+      reshade::register_event<reshade::addon_event::destroy_device>(devkit_resource_preview::OnDestroySourceDevice);
       renodx::utils::resource::replace::SetEnabled(true);
       renodx::utils::resource::replace::SetProvider(LoadBootTextureReplacement);
       renodx::utils::resource::Use(fdw_reason);
@@ -9565,6 +9601,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         }
       }
       reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishDeviceProxyPresent);
+      renodx::utils::device_proxy::UnregisterBeforeDestroyCallback(devkit_resource_preview::OnBeforeProxyDestroy);
+      reshade::unregister_event<reshade::addon_event::present>(devkit_resource_preview::OnSourcePresent);
+      reshade::unregister_event<reshade::addon_event::reshade_present>(devkit_resource_preview::OnRuntimePresent);
+      reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(devkit_resource_preview::OnDestroyRuntime);
+      reshade::unregister_event<reshade::addon_event::destroy_resource>(devkit_resource_preview::OnDestroySourceResource);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(devkit_resource_preview::OnDestroySourceDevice);
       renodx::utils::device_proxy::UnregisterSwapchainHandler(&device_proxy_handler);
       devkit_mcp_server_session::Stop(*devkit_mcp_session);
 
