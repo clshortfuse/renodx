@@ -90,10 +90,11 @@ with (root / 'app.log').open('w') as app_log:
             for key in ('commandListHandle', 'commandQueueHandle', 'submissionOrder', 'commandListDrawIndex', 'commandListRecordingId', 'recordSequence'):
                 assert writes[0]['metadata'][key] == row[key], (key, writes[0], row)
         print('Verified two distinct submitting queues, null queues for unsubmitted rows, and three recording lists.')
-        bridge.stdin.close()
-        assert bridge.wait(timeout=10) == 0
+        # Keep the MCP connection open while Windows terminates the host.
         (root / 'done.txt').touch()
         assert app.wait(timeout=10) == 0
+        bridge.stdin.close()
+        assert bridge.wait(timeout=10) == 0
         log = (root / 'ReShade.log').read_text(encoding='utf-8', errors='replace')
         assert 'renodx-devkit.addon64' in log and 'devkit::mcp(Listening' in log, log[-4000:]
         print('D3D12 copy order, GPU readback and ReShade DevKit load passed')

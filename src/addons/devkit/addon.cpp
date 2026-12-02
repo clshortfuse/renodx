@@ -121,7 +121,8 @@ inline constexpr std::wstring_view DEVKIT_MCP_PIPE_PREFIX = L"renodx-devkit-mcp"
 std::atomic<reshade::api::device*> snapshot_device = nullptr;
 std::atomic<reshade::api::device*> snapshot_queued_device = nullptr;
 std::atomic<uint32_t> snapshot_submission_counter = 0u;
-auto devkit_mcp_session = devkit_mcp_server_session::Create(DEVKIT_MCP_PIPE_PREFIX);
+auto devkit_mcp_session = std::unique_ptr<devkit_mcp_server_session::Session>(
+    new devkit_mcp_server_session::Session(devkit_mcp_server_session::Create(DEVKIT_MCP_PIPE_PREFIX)));
 std::atomic<uint32_t> devkit_primary_device_api = 0u;
 
 std::atomic_bool snapshot_trace_with_snapshot = false;
@@ -3932,8 +3933,8 @@ void ProcessPendingLiveShaderRequests(
         return device_data_list.size(); },
       .get_selected_device_index = []() { return device_data_index.load(std::memory_order_relaxed); },
       .set_selected_device_index = [](uint32_t device_index) { device_data_index.store(device_index, std::memory_order_relaxed); },
-      .get_pipe_name = []() { return NarrowAscii(devkit_mcp_session.server.GetPipeName()); },
-      .is_connected = []() { return devkit_mcp_session.server.IsConnected(); },
+      .get_pipe_name = []() { return NarrowAscii(devkit_mcp_session->server.GetPipeName()); },
+      .is_connected = []() { return devkit_mcp_session->server.IsConnected(); },
       .has_active_snapshot = []() { return snapshot_device != nullptr; },
       .has_queued_snapshot = []() { return snapshot_queued_device != nullptr; },
       .is_snapshot_active = [](uint32_t device_index) {
@@ -4261,9 +4262,9 @@ void RegisterDevkitMcpTools(renodx::utils::mcp::Server& server) {
 
 void EnsureDevkitMcpServerStarted() {
   devkit_mcp_server_session::EnsureStarted(
-      devkit_mcp_session,
+      *devkit_mcp_session,
       RegisterDevkitMcpTools,
-      []() { return NarrowAscii(devkit_mcp_session.server.GetPipeName()); });
+      []() { return NarrowAscii(devkit_mcp_session->server.GetPipeName()); });
 }
 
 void OnInitDevice(reshade::api::device* device) {
@@ -8357,14 +8358,14 @@ void RenderInfoPane(reshade::api::device* device, DeviceData* data) {
   }
 
   if (BeginSettingsSection("MCP")) {
-    const auto pipe_name = NarrowAscii(devkit_mcp_session.server.GetPipeName());
+    const auto pipe_name = NarrowAscii(devkit_mcp_session->server.GetPipeName());
     const reshade::api::device* active_snapshot_device = snapshot_device;
     const reshade::api::device* queued_snapshot_device = snapshot_queued_device;
 
-    ImGui::Text("Server: %s", devkit_mcp_session.server.IsRunning() ? "Running" : "Stopped");
-    ImGui::Text("Client: %s", devkit_mcp_session.server.IsConnected() ? "Connected" : "Waiting");
+    ImGui::Text("Server: %s", devkit_mcp_session->server.IsRunning() ? "Running" : "Stopped");
+    ImGui::Text("Client: %s", devkit_mcp_session->server.IsConnected() ? "Connected" : "Waiting");
     ImGui::Text("Pipe: %s", pipe_name.empty() ? "<unset>" : pipe_name.c_str());
-    ImGui::Text("Registered Tools: %zu", devkit_mcp_session.server.GetToolCount());
+    ImGui::Text("Registered Tools: %zu", devkit_mcp_session->server.GetToolCount());
 
     if (device != nullptr) {
       ImGui::Text("Selected Device: %p", device);
@@ -9438,6 +9439,11 @@ extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX DevKit";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX DevKit Module";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
+  if (fdw_reason == DLL_PROCESS_DETACH && lpv_reserved != nullptr) {
+    // Windows has terminated IPC workers. Do not wait for them in the session destructor.
+    devkit_mcp_session.release();
+    return TRUE;
+  }
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
@@ -9505,7 +9511,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishDeviceProxyPresent);
       renodx::utils::device_proxy::UnregisterSwapchainHandler(&device_proxy_handler);
-      devkit_mcp_server_session::Stop(devkit_mcp_session);
+      devkit_mcp_server_session::Stop(*devkit_mcp_session);
 
       renodx::utils::trace::Use(fdw_reason);
       renodx::utils::constants::Use(fdw_reason);
