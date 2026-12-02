@@ -176,6 +176,7 @@ struct DrawSummary {
   std::uint32_t command_list_draw_index = 0u;
   std::uint64_t command_list_recording_id = 0u;
   std::uint64_t record_sequence = 0u;
+  json vendor_event = nullptr;
   std::uint32_t submission_order = 0u;
   std::size_t srv_count = 0u;
   std::size_t uav_count = 0u;
@@ -218,6 +219,9 @@ inline void to_json(json& j, const DrawSummary& value) {
       {"pipelineCount", value.pipeline_count},
       {"shaderHashes", value.shader_hashes},
   };
+  if (!value.vendor_event.is_null()) {
+    j["vendorEvent"] = value.vendor_event;
+  }
   if (value.copy_source_handle.has_value()) {
     j["copySourceHandle"] = value.copy_source_handle.value();
   }

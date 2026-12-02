@@ -49,6 +49,7 @@
 #include "../../utils/device.hpp"
 #include "../../utils/device_proxy.hpp"
 #include "../../utils/device_upgrade.hpp"
+#include "../../utils/dlss/streamline.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/icons.hpp"
 #include "../../utils/mcp/server.hpp"
@@ -138,6 +139,7 @@ std::atomic_bool shaders_pane_show_pixel_shaders = true;
 std::atomic_bool shaders_pane_show_compute_shaders = true;
 
 uint32_t skip_draw_count = 0;
+bool capture_streamline_tags = false;
 
 [[nodiscard]] bool SupportsSnapshotSubmissionOrder(reshade::api::device_api api) {
   return api == reshade::api::device_api::d3d12
@@ -243,6 +245,7 @@ struct DrawDetails {
     DISPATCH,
     COPY,
     CLEAR_DEPTH_STENCIL,
+    STREAMLINE_TAG,
   } draw_method;
 
   std::chrono::time_point<std::chrono::system_clock> timestamp;
@@ -268,6 +271,7 @@ struct DrawDetails {
   reshade::api::resource copy_source = {0u};
   reshade::api::resource copy_destination = {0u};
   json copy_region = nullptr;
+  json vendor_event = nullptr;
 
   [[nodiscard]] bool IsDraw() const {
     switch (draw_method) {
@@ -293,6 +297,7 @@ struct DrawDetails {
       case DrawMethods::DISPATCH:     return "Dispatch";
       case DrawMethods::COPY:         return "Copy";
       case DrawMethods::CLEAR_DEPTH_STENCIL: return "ClearDepthStencil";
+      case DrawMethods::STREAMLINE_TAG: return "Streamline Resource Tags";
       default:                        return "Unknown";
     }
   }
@@ -422,7 +427,7 @@ struct DepthPipelineState {
   std::vector<reshade::api::dynamic_state> dynamic_states;
 };
 
-struct __declspec(uuid("c4919df2-cba2-45ef-8222-222be9d068fd")) DeviceData {
+struct __declspec(uuid("9c15cc99-c674-42c9-ab30-b2ef17def010")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -2461,6 +2466,7 @@ std::vector<DeviceData*> device_data_list;
       .command_list_draw_index = draw_details.cmd_list_draw_index,
       .command_list_recording_id = draw_details.command_list_recording_id,
       .record_sequence = draw_details.record_sequence,
+      .vendor_event = draw_details.vendor_event,
       .submission_order = draw_details.submission_order,
       .srv_count = draw_details.srv_binds.size(),
       .uav_count = draw_details.uav_binds.size(),
@@ -4789,6 +4795,36 @@ bool OnCopyTextureRegion(
   }
 
   return false;
+}
+
+void OnStreamlineTags(const renodx::utils::dlss::streamline::ResourceTagSubmission& submission) {
+  auto* device = snapshot_device.load();
+  if (device == nullptr || submission.v1) return;
+  auto* list = renodx::utils::dlss::streamline::v2::GetReShadeCommandList(
+      static_cast<sl::CommandBuffer*>(submission.command_buffer));
+  if (list == nullptr || list->get_device() != device) return;
+  auto* data = renodx::utils::data::Get<DeviceData>(device);
+  const std::unique_lock lock(data->mutex);
+  if (snapshot_device.load() != device) return;
+  auto* recording = renodx::utils::data::Get<CommandListData>(list);
+  if (recording == nullptr) return;
+  json tags = json::array();
+  for (const auto& tag : std::span(submission.tags, submission.count)) {
+    tags.push_back({{"type", tag.type}, {"resource", FormatPointer(tag.native)},
+                    {"extent", {tag.extent.left, tag.extent.top, tag.extent.width, tag.extent.height}},
+                    {"lifecycle", static_cast<uint32_t>(tag.lifecycle)}});
+  }
+  data->AppendSnapshotRow({
+      .draw_method = DrawDetails::DrawMethods::STREAMLINE_TAG,
+      .timestamp = std::chrono::system_clock::now(),
+      .cmd_list_handle = reinterpret_cast<std::uintptr_t>(list),
+      .cmd_list_draw_index = recording->draw_counter++,
+      .command_list_recording_id = recording->recording_id,
+      .vendor_event = {{"viewport", static_cast<uint32_t>(submission.viewport)},
+                       {"frame", submission.frame_index == UINT32_MAX ? json(nullptr) : json(submission.frame_index)},
+                       {"placement", "commandList"},
+                       {"phase", "submitted"}, {"tags", std::move(tags)}},
+  });
 }
 
 bool OnClearDepthStencilView(
@@ -9478,6 +9514,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::resource::replace::SetProvider(LoadBootTextureReplacement);
       renodx::utils::resource::Use(fdw_reason);
 
+      reshade::get_config_value(nullptr, "renodx-dev", "HookNVNGXAndStreamline", capture_streamline_tags);
+      if (capture_streamline_tags) {
+        namespace sl_hooks = renodx::utils::dlss::streamline;
+        if (!sl_hooks::Use(fdw_reason, {.load_missing_modules = false, .wrap_outer_swapchains = false,
+                                       .use_dlssg_feature_hooks = false, .query_resource_tag_info = false})) {
+          reshade::log::message(reshade::log::level::warning, "DevKit: Streamline tag hooks not ready at attach.");
+        }
+        sl_hooks::RegisterOnResourceTagObservationCallback(OnStreamlineTags);
+      }
       reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_command_list>(OnInitCommandList);
@@ -9509,6 +9554,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       break;
     case DLL_PROCESS_DETACH:
+      if (capture_streamline_tags) {
+        namespace sl_hooks = renodx::utils::dlss::streamline;
+        sl_hooks::UnregisterOnResourceTagObservationCallback(OnStreamlineTags);
+        if (!sl_hooks::Use(fdw_reason)) {
+          reshade::log::message(reshade::log::level::error, "DevKit: Streamline tag hook detach failed.");
+        }
+      }
       reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishDeviceProxyPresent);
       renodx::utils::device_proxy::UnregisterSwapchainHandler(&device_proxy_handler);
       devkit_mcp_server_session::Stop(*devkit_mcp_session);
