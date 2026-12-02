@@ -23,3 +23,20 @@ To verify a mode switch, check the output chain's actual format, successful
 `SetColorSpace1` result and rendered output separately. Host GPU readback proves
 the host image, not what the display received. A successful `Present` does not
 prove that Streamline generated a frame.
+
+## Streamline hook-owner lifetime
+
+Add-ons participating in the shared Streamline hook owner stay loaded for the
+life of the process. Register participants before rendering starts. An explicit
+owner handoff requires all participating callers to stop issuing rendering and
+Streamline calls and wait for in-flight callbacks to return before changing the
+registry. Detach withdraws that add-on's callbacks before the successor refreshes
+its hooks. Resume rendering only after handoff completes. Pinning a DLL keeps
+its code mapped; it does not make callback registration or detachment safe
+during rendering.
+
+A failed detach does not necessarily mean the old add-on is still elected. If
+hook removal failed, keep rendering stopped and retry detach after resolving
+the failure. If the successor was elected but could not refresh its hooks,
+recover from the successor; retrying detach on the old add-on does not refresh
+those hooks.
