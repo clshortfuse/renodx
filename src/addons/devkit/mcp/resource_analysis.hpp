@@ -349,7 +349,7 @@ inline void to_json(json& j, const RatioStats& value) {
     const reshade::api::subresource_data& mapped_data,
     uint32_t width,
     uint32_t height) {
-  const auto row_pitch = reshade::api::format_row_pitch(format, width);
+  const auto row_pitch = renodx::utils::resource::GetTextureStorageRowSize(format, width);
   const auto slice_pitch = reshade::api::format_slice_pitch(format, row_pitch, height);
   if (row_pitch == 0u || slice_pitch == 0u || mapped_data.data == nullptr) {
     return 0u;

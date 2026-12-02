@@ -902,6 +902,18 @@ inline bool IsFullSubresourceUpdate(
          && static_cast<uint32_t>(box->back - box->front) == depth;
 }
 
+inline uint32_t GetTextureStorageRowSize(reshade::api::format format, uint32_t width) {
+  switch (format) {
+    case reshade::api::format::r1_unorm:
+      return (width + 7u) / 8u;
+    case reshade::api::format::r8g8_b8g8_unorm:
+    case reshade::api::format::g8r8_g8b8_unorm:
+      return ((width + 1u) / 2u) * 4u;
+    default:
+      return reshade::api::format_row_pitch(format, width);
+  }
+}
+
 inline std::optional<ResourceUploadSignature> BuildUploadSignature(
     const reshade::api::resource_desc& desc,
     const reshade::api::subresource_data& data,
@@ -922,18 +934,7 @@ inline std::optional<ResourceUploadSignature> BuildUploadSignature(
   const auto depth_or_layers = desc.type == reshade::api::resource_type::texture_3d
                                    ? std::max<uint32_t>(desc.texture.depth_or_layers >> level, 1u)
                                    : 1u;
-  auto row_size = reshade::api::format_row_pitch(desc.texture.format, width);
-  switch (desc.texture.format) {
-    case reshade::api::format::r1_unorm:
-      row_size = (width + 7u) / 8u;
-      break;
-    case reshade::api::format::r8g8_b8g8_unorm:
-    case reshade::api::format::g8r8_g8b8_unorm:
-      row_size = ((width + 1u) / 2u) * 4u;
-      break;
-    default:
-      break;
-  }
+  const auto row_size = GetTextureStorageRowSize(desc.texture.format, width);
   const auto row_pitch = (data.row_pitch != 0u ? data.row_pitch : row_size);
   const auto slice_pitch = data.slice_pitch != 0u
                                ? data.slice_pitch
