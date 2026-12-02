@@ -421,59 +421,53 @@ static std::optional<float> GetSDRWhiteNits(reshade::api::swapchain* swapchain) 
   return std::nullopt;
 }
 
-static bool ChangeColorSpace(reshade::api::swapchain* swapchain, reshade::api::color_space color_space) {
-  if (IsDXGI(swapchain)) {
-    DXGI_COLOR_SPACE_TYPE dx_color_space = DXGI_COLOR_SPACE_CUSTOM;
-    switch (color_space) {
-      case reshade::api::color_space::srgb_nonlinear:       dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709; break;
-      case reshade::api::color_space::extended_srgb_linear: dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709; break;
-      case reshade::api::color_space::hdr10_st2084:         dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020; break;
-      case reshade::api::color_space::hdr10_hlg:            dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020; break;
-      default:                                              return false;
-    }
-
-    auto* native_swapchain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
-
-    IDXGISwapChain4* swapchain4;
-
-    if (!SUCCEEDED(native_swapchain->QueryInterface(IID_PPV_ARGS(&swapchain4)))) {
-      reshade::log::message(reshade::log::level::error, "changeColorSpace(Failed to get native swap chain)");
-      if (swapchain4 != nullptr) {
-        swapchain4->Release();
-        swapchain4 = nullptr;
-      }
-      return false;
-    }
-
-    const HRESULT hr = swapchain4->SetColorSpace1(dx_color_space);
-
-    if (FAILED(hr)) {
-      if (swapchain4 != nullptr) {
-        swapchain4->Release();
-        swapchain4 = nullptr;
-      }
-      std::stringstream s;
-      s << "renodx::utils::swapchain::ChangeColorSpace(Failed to set DirectX color space, hr = 0x" << std::hex << hr << std::dec << ")";
-      reshade::log::message(reshade::log::level::warning, s.str().c_str());
-      return false;
-    }
-
-    {
-      // Notify SpecialK of color space change
-      // {018B57E4-1493-4953-ADF2-DE6D99CC05E5}
-      static constexpr GUID SKID_SWAP_CHAIN_COLOR_SPACE =
-          {0x18b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5}};
-
-      swapchain4->SetPrivateData(
-          SKID_SWAP_CHAIN_COLOR_SPACE,
-          sizeof(DXGI_COLOR_SPACE_TYPE),
-          &dx_color_space);
-    }
-    swapchain4->Release();
-    swapchain4 = nullptr;
-  } else {
-    // Vulkan ???
+static bool TrySetDXGIColorSpace(reshade::api::swapchain* swapchain, reshade::api::color_space color_space) {
+  DXGI_COLOR_SPACE_TYPE dx_color_space = DXGI_COLOR_SPACE_CUSTOM;
+  switch (color_space) {
+    case reshade::api::color_space::srgb_nonlinear:       dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709; break;
+    case reshade::api::color_space::extended_srgb_linear: dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709; break;
+    case reshade::api::color_space::hdr10_st2084:         dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020; break;
+    case reshade::api::color_space::hdr10_hlg:            dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020; break;
+    default:                                              return false;
   }
+
+  auto* native_swapchain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
+
+  IDXGISwapChain4* swapchain4;
+
+  if (!SUCCEEDED(native_swapchain->QueryInterface(IID_PPV_ARGS(&swapchain4)))) {
+    reshade::log::message(reshade::log::level::error, "changeColorSpace(Failed to get native swap chain)");
+    return false;
+  }
+
+  const HRESULT hr = swapchain4->SetColorSpace1(dx_color_space);
+
+  if (FAILED(hr)) {
+    swapchain4->Release();
+    std::stringstream s;
+    s << "renodx::utils::swapchain::ChangeColorSpace(Failed to set DirectX color space, hr = 0x" << std::hex << hr << std::dec << ")";
+    reshade::log::message(reshade::log::level::warning, s.str().c_str());
+    return false;
+  }
+
+  // Notify SpecialK of color space change
+  // {018B57E4-1493-4953-ADF2-DE6D99CC05E5}
+  static constexpr GUID SKID_SWAP_CHAIN_COLOR_SPACE =
+      {0x18b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5}};
+
+  const HRESULT marker_result = swapchain4->SetPrivateData(
+      SKID_SWAP_CHAIN_COLOR_SPACE,
+      sizeof(DXGI_COLOR_SPACE_TYPE),
+      &dx_color_space);
+  swapchain4->Release();
+  if (FAILED(marker_result)) {
+    utils::log::e("swapchain: failed to publish DXGI color space, hr=", marker_result);
+  }
+  return true;
+}
+
+static bool ChangeColorSpace(reshade::api::swapchain* swapchain, reshade::api::color_space color_space) {
+  if (IsDXGI(swapchain) && !TrySetDXGIColorSpace(swapchain, color_space)) return false;
 
   auto* device = swapchain->get_device();
 

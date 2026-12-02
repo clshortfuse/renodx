@@ -1055,7 +1055,11 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   }
 
   if (set_color_space) {
-    renodx::utils::swapchain::ChangeColorSpace(swapchain, target_color_space);
+    if (utils::swapchain::IsDXGI(swapchain)) {
+      utils::swapchain::TrySetDXGIColorSpace(swapchain, target_color_space);
+    } else {
+      utils::swapchain::ChangeColorSpace(swapchain, target_color_space);
+    }
   }
 }
 
