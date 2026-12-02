@@ -75,6 +75,7 @@ The exact MCP schema can evolve, but the current workflow is built around these 
 - `devkit_dump_shader`
 - `devkit_set_tools_path`
 - `devkit_set_live_shader_path`
+- `devkit_reload_live_shader`
 - `devkit_load_live_shaders`
 - `devkit_unload_live_shaders`
 
@@ -192,6 +193,8 @@ The safe loop is:
 5. point `devkit_set_live_shader_path` at that folder
 6. call `devkit_load_live_shaders`
 7. verify with `devkit_get_shader` that the source is `File`
+
+To reload only one tracked shader, call `devkit_reload_live_shader` with `shaderHash`, optional `deviceIndex`, and an optional absolute `path` using the live shader naming convention. Omit `path` to reuse the associated disk file. The request runs on the next present without scanning the directory or changing continuous live reload. Compilation failure leaves the active replacement intact.
 
 Keep the live shader folder clean:
 

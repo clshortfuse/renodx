@@ -89,6 +89,14 @@ inline void RegisterTools(renodx::utils::mcp::Server& server, const Registration
                                                 const renodx::utils::mcp::json& arguments) {
     return live_shaders::HandleLoadLiveShadersTool(arguments, build_live_shaders_tool_context());
   });
+  register_tool("devkit_reload_live_shader", [build_context = context.build_live_shaders_tool_context](
+                                                const renodx::utils::mcp::json& arguments) {
+    const auto tools = build_context();
+    return tools.reload_live_shader(
+        tools.resolve_device_index(arguments),
+        shader_hash::GetRequired(arguments, "shaderHash"),
+        renodx::utils::mcp::arguments::GetOptional<std::string>(arguments, "path"));
+  });
   register_tool("devkit_unload_live_shaders", [build_live_shaders_tool_context = context.build_live_shaders_tool_context](
                                                   const renodx::utils::mcp::json& arguments) {
     return live_shaders::HandleUnloadLiveShadersTool(arguments, build_live_shaders_tool_context());

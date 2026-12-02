@@ -187,6 +187,21 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         },
     },
     {
+        "devkit_reload_live_shader",
+        {
+            .title = "Reload One Live Shader",
+            .description = "Compile and activate exactly one tracked shader without scanning the live directory. Optional absolute path selects a new file; otherwise reload its existing disk file. Compilation failure preserves the active replacement.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"shaderHash", MakeFlexibleHandleProperty()},
+                    {"path", {.types = {"string"}}},
+                },
+                .required = {"shaderHash"},
+            },
+        },
+    },
+    {
         "devkit_unload_live_shaders",
         {
             .title = "Unload Live Shaders",

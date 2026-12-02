@@ -28,6 +28,7 @@ struct ToolContext {
   std::function<ToolResult(const std::optional<std::string>& live_path)> set_live_shader_path;
   std::function<ToolResult(std::uint32_t device_index)> load_live_shaders;
   std::function<ToolResult(std::uint32_t device_index)> unload_live_shaders;
+  std::function<ToolResult(std::uint32_t, std::uint32_t, const std::optional<std::string>&)> reload_live_shader;
 };
 
 inline ToolResult HandleDumpShaderTool(const json& arguments, const ToolContext& context) {

@@ -194,7 +194,10 @@ struct PendingLiveShaderRequest {
   enum class Operation : std::uint8_t {
     LOAD = 0,
     UNLOAD = 1,
+    RELOAD_ONE,
   } operation = Operation::LOAD;
+  uint32_t shader_hash = 0u;
+  std::optional<std::string> file_path;
   std::mutex mutex;
   std::condition_variable cv;
   bool started = false;
@@ -408,7 +411,7 @@ struct DepthPipelineState {
   std::vector<reshade::api::dynamic_state> dynamic_states;
 };
 
-struct __declspec(uuid("0adb62d4-e0f0-4c37-b2f0-bdfbd2d1a286")) DeviceData {
+struct __declspec(uuid("3a3b6a48-c60b-4821-9a7c-7fbd2745ec8b")) DeviceData {
   reshade::api::device* device;
   std::unordered_map<uint32_t, ShaderDetails> shader_details;
   // std::vector<CommandListData> command_list_data;
@@ -2919,6 +2922,9 @@ struct LoadedDiskShaderResult {
 };
 
 std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device, DeviceData* data, bool activate);
+std::vector<LoadedDiskShaderResult> ApplyCompiledDiskShaders(
+    reshade::api::device* device, DeviceData* data, bool activate,
+    const std::unordered_map<uint32_t, renodx::utils::shader::compiler::watcher::CustomShader>& custom_shaders);
 
 [[nodiscard]] ToolResult BuildLoadLiveShadersResult(
     uint32_t device_index,
@@ -3080,7 +3086,10 @@ std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device
   };
 }
 
-[[nodiscard]] ToolResult LoadLiveShadersForMcp(uint32_t device_index) {
+[[nodiscard]] ToolResult LoadLiveShadersForMcp(
+  uint32_t device_index,
+  std::optional<uint32_t> shader_hash = std::nullopt,
+  const std::optional<std::string>& file_path = std::nullopt) {
   {
     std::shared_lock list_lock(device_data_list_mutex);
     if (device_index >= device_data_list.size()) {
@@ -3095,6 +3104,11 @@ std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device
 
   auto request = std::make_shared<PendingLiveShaderRequest>();
   request->operation = PendingLiveShaderRequest::Operation::LOAD;
+  if (shader_hash.has_value()) {
+    request->operation = PendingLiveShaderRequest::Operation::RELOAD_ONE;
+    request->shader_hash = *shader_hash;
+    request->file_path = file_path;
+  }
   if (!EnqueuePendingLiveShaderRequest(device_index, request)) {
     const auto error = std::format("Device #{} is not available.", device_index);
     return ToolResult{
@@ -3808,6 +3822,40 @@ void ProcessPendingLiveShaderRequests(
           result = BuildLoadLiveShadersResult(device_index, load_results);
           break;
         }
+        case PendingLiveShaderRequest::Operation::RELOAD_ONE: {
+          std::unique_lock device_lock(device_data->mutex);
+          const auto iterator = device_data->shader_details.find(request->shader_hash);
+          if (iterator == device_data->shader_details.end()) {
+            throw std::runtime_error("The requested shader is not tracked on this device.");
+          }
+          std::filesystem::path file_path;
+          if (request->file_path.has_value()) {
+            file_path = *request->file_path;
+            if (!file_path.is_absolute()) {
+              throw std::runtime_error("The shader path must be absolute.");
+            }
+          } else if (iterator->second.disk_shader.has_value()) {
+            file_path = iterator->second.disk_shader->file_path;
+          } else {
+            throw std::runtime_error("No disk file is associated with this shader; supply path.");
+          }
+          if (!std::filesystem::is_regular_file(file_path)) {
+            throw std::runtime_error(std::format("Shader file '{}' does not exist.", file_path.string()));
+          }
+          auto compiled = renodx::utils::shader::compiler::watcher::CompileShaderFile(
+            file_path, request->shader_hash, device_data->device->get_api());
+          if (!compiled.has_value()) {
+            throw std::runtime_error("Unsupported shader filename or target.");
+          }
+          if (!compiled->IsCompilationOK()) {
+            throw std::runtime_error(compiled->GetCompilationException().what());
+          }
+          const auto results = ApplyCompiledDiskShaders(
+              device_data->device, device_data, true, {{request->shader_hash, std::move(*compiled)}});
+          result = BuildLoadLiveShadersResult(device_index, results);
+          result.text = std::format("Reloaded shader 0x{:08X} from '{}'.", request->shader_hash, file_path.string());
+          break;
+        }
         case PendingLiveShaderRequest::Operation::UNLOAD: {
           size_t reset_count = 0u;
           {
@@ -4153,8 +4201,13 @@ void RegisterDevkitMcpTools(renodx::utils::mcp::Server& server) {
                                                     .resolve_device_index = BuildResolveDeviceIndexCallback(),
                                                     .dump_shader = DumpTrackedShaderForMcp,
                                                     .set_live_shader_path = SetLiveShaderPathForMcp,
-                                                    .load_live_shaders = LoadLiveShadersForMcp,
+                                                    .load_live_shaders = [](uint32_t device_index) {
+                                                      return LoadLiveShadersForMcp(device_index);
+                                                    },
                                                     .unload_live_shaders = UnloadLiveShadersForMcp,
+                                                    .reload_live_shader = [](uint32_t device_index, uint32_t shader_hash, const std::optional<std::string>& path) {
+                                                      return LoadLiveShadersForMcp(device_index, shader_hash, path);
+                                                    },
                                                 }; },
       .build_analyze_resource_tool_context = []() { return devkit_resource_analysis::ToolContext{
                                                         .resolve_device_index = BuildResolveDeviceIndexCallback(),
@@ -5456,17 +5509,23 @@ void ActivateShader(reshade::api::device* device, uint32_t shader_hash, std::spa
 }
 
 std::vector<LoadedDiskShaderResult> LoadDiskShaders(reshade::api::device* device, DeviceData* data, bool activate) {
-  std::vector<LoadedDiskShaderResult> results = {};
   std::unordered_map<uint32_t, renodx::utils::shader::compiler::watcher::CustomShader> custom_shaders;
   renodx::utils::shader::compiler::watcher::SetDeviceApi(device->get_api());
   if (setting_live_reload) {
-    if (!renodx::utils::shader::compiler::watcher::HasChanged()) return results;
+    if (!renodx::utils::shader::compiler::watcher::HasChanged()) return {};
     custom_shaders = renodx::utils::shader::compiler::watcher::FlushCompiledShaders();
   } else {
     renodx::utils::shader::compiler::watcher::CompileSync();
     custom_shaders = renodx::utils::shader::compiler::watcher::GetCompiledShaders();
     (void)renodx::utils::shader::compiler::watcher::FlushCompiledShaders();
   }
+  return ApplyCompiledDiskShaders(device, data, activate, custom_shaders);
+}
+
+std::vector<LoadedDiskShaderResult> ApplyCompiledDiskShaders(
+    reshade::api::device* device, DeviceData* data, bool activate,
+    const std::unordered_map<uint32_t, renodx::utils::shader::compiler::watcher::CustomShader>& custom_shaders) {
+  std::vector<LoadedDiskShaderResult> results;
   results.reserve(custom_shaders.size());
   for (const auto& [shader_hash, custom_shader] : custom_shaders) {
     reshade::log::message(reshade::log::level::debug, "new shaders");
