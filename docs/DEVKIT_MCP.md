@@ -238,6 +238,9 @@ This is the authoritative way to answer whether the upgraded path is actually pr
 - `.exr`
   HDR-preserving `RGBA16F` dump
 
+- `.bin`
+  Raw texture bytes, without mapped row or slice padding. The adjacent `.json` records the format, dimensions, compact pitches, byte count and CRC32. On D3D11 a volume dump contains only the selected depth slices of the view's first mip. Block-compressed data stays compressed; when no pixel decoder is available, `analysis.statisticsAvailable` is false and channel statistics are omitted.
+
 Do not use the PNG alone to decide whether HDR survived. Use:
 
 - the numeric analysis

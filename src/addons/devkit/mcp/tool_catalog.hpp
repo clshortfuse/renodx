@@ -295,7 +295,7 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         "devkit_analyze_resource",
         {
             .title = "Analyze Resource",
-            .description = "Copy a tracked resource view, or its instantiated clone when requested, into a temporary readback texture, summarize its current contents, and optionally save a PNG preview or RGBA16F EXR dump.",
+            .description = "Read a tracked resource view or its clone. Save a PNG preview, RGBA16F EXR, or tightly packed binary dump. D3D11 volume views require binary output.",
             .input_schema = {
                 .properties = {
                     {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
