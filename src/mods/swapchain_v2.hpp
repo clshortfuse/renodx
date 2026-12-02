@@ -51,6 +51,8 @@
 
 namespace renodx::mods::swapchain::v2 {
 
+// Only one addon per process may call v2::Use. DeviceData belongs to that addon.
+
 static bool uses_bridge_output = false;
 static utils::swapchain::Handler swapchain_handler;
 // The output callback and reset are serialized with device_proxy recordings.
