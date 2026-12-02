@@ -2430,6 +2430,8 @@ std::vector<DeviceData*> device_data_list;
       .index = draw_index,
       .method = draw_details.DrawMethodString(),
       .timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(draw_details.timestamp.time_since_epoch()).count(),
+      .command_list_draw_index = draw_details.cmd_list_draw_index,
+      .submission_order = draw_details.submission_order,
       .srv_count = draw_details.srv_binds.size(),
       .uav_count = draw_details.uav_binds.size(),
       .constant_count = draw_details.constants.size(),
