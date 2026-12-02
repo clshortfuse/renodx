@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 
 namespace renodx::utils::dlss::temporal {
 
@@ -18,6 +19,35 @@ struct CameraState {
   std::array<float, 3u> position = {};
   bool valid = false;
   bool position_valid = false;
+};
+
+// Matrices use row-major storage. Game adapters remain responsible for proving
+// their coordinate and multiplication conventions before setting a valid flag.
+struct FrameState {
+  uint64_t frame_index = 0u;
+  uint32_t render_width = 0u;
+  uint32_t render_height = 0u;
+  CameraState camera = {};
+  std::array<float, 16u> camera_view_to_clip = {};
+  std::array<float, 16u> clip_to_camera_view = {};
+  std::array<float, 16u> clip_to_prev_clip = {};
+  std::array<float, 16u> prev_clip_to_clip = {};
+  std::array<float, 2u> jitter_offset = {};
+  std::array<float, 2u> motion_vector_scale = {1.f, 1.f};
+  std::array<float, 2u> camera_pinhole_offset = {};
+  float camera_fov = 0.f;
+  float camera_aspect_ratio = 0.f;
+  float camera_near = 0.f;
+  float camera_far = 0.f;
+  bool camera_matrices_valid = false;
+  bool projection_valid = false;
+  bool depth_inverted = false;
+  bool camera_motion_included = false;
+  bool motion_vectors_3d = false;
+  bool motion_vectors_dilated = false;
+  bool motion_vectors_jittered = false;
+  bool reset = false;
+  bool orthographic_projection = false;
 };
 
 [[nodiscard]] inline float Dot(
