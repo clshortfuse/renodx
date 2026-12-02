@@ -202,7 +202,6 @@ Detach runs: descriptor filters, hooks, scene tracking, output, early repairs, G
 | ReShade's cached render passes and framebuffers | Destroying the mod's views does not free them. |
 | One device | The hooks assume every device shares the same native function addresses. |
 | Descriptor handler election | If another add-on takes over the shared descriptor handler later, it may not keep this mod's filters. |
-| Crash investigation | The `rdr2vkprobe` add-on records object lifetimes, creation failures, and memory trends without changing the mod. |
 | Post-HUD stage | When the game draws the HUD into its post-HUD buffer instead of the backbuffer, the first UI draw on the backbuffer is not the scene/UI boundary. Never seen in play so far. |
 | Map transition | Before the tone map, `0x1994C234` composites the scene into an 8-bit 4K texture that the gameplay tone map blends in, probably while the map opens or closes. Highlights may clip there; not checked by eye. |
 

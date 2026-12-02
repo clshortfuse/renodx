@@ -21,8 +21,6 @@ The game's exposure, bloom, color lookup tables, and grading masks remain in use
 
 Close RDR2 before building target **`rdr2vk`**. Release output is `build/Release/renodx-rdr2vk.addon64`. No game-specific CMake changes are needed.
 
-To investigate a crash, load the separate **`rdr2vkprobe`** add-on beside the mod or with ReShade alone; see its [README](../../addons/rdr2vkprobe/README.md). The mod itself contains no recording code.
-
 For how the mod works inside, read [Architecture](ARCHITECTURE.md).
 
 ## Status
@@ -46,4 +44,4 @@ To compare affected and unaffected systems, record the exact addon, game, ReShad
 ## Changes in this update
 
 - Fix the per-frame memory leak described under Status. The final output pass now draws to the backbuffer recorded when the swapchain was set up.
-- Move the crash recorder out of the mod into the `rdr2vkprobe` add-on. The mod no longer has a recorder switch.
+- Remove the optional crash recorder and its build switch from the mod.
