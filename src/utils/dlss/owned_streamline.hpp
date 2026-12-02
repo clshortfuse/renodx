@@ -1,0 +1,157 @@
+/*
+ * Copyright (C) 2026 Carlos Lopez
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#include <Windows.h>
+
+#include <cstdint>
+
+#include <sl.h>
+#include <sl_dlss_g.h>
+#include <sl_pcl.h>
+#include <sl_reflex.h>
+
+namespace renodx::utils::dlss::owned_streamline {
+
+static_assert(SL_VERSION_MAJOR == 2 && SL_VERSION_MINOR == 14 && SL_VERSION_PATCH == 16);
+
+enum class PresentationPath : uint8_t {
+  COMPATIBLE = 0u,
+  RESHADE_ON_STREAMLINE_OUTPUT = 1u,
+};
+
+struct Api {
+  HMODULE module = nullptr;
+  PFun_slInit* init = nullptr;
+  PFun_slShutdown* shutdown = nullptr;
+  PFun_slSetD3DDevice* set_d3d_device = nullptr;
+  PFun_slUpgradeInterface* upgrade_interface = nullptr;
+  PFun_slGetNativeInterface* get_native_interface = nullptr;
+  PFun_slIsFeatureSupported* is_feature_supported = nullptr;
+  PFun_slGetFeatureFunction* get_feature_function = nullptr;
+  PFun_slFreeResources* free_resources = nullptr;
+  PFun_slGetNewFrameToken* get_new_frame_token = nullptr;
+  PFun_slSetConstants* set_constants = nullptr;
+  PFun_slSetTagForFrame* set_tag_for_frame = nullptr;
+  PFun_slDLSSGSetOptions* set_dlssg_options = nullptr;
+  PFun_slDLSSGGetState* get_dlssg_state = nullptr;
+  PFun_slReflexSetOptions* set_reflex_options = nullptr;
+  PFun_slReflexSleep* reflex_sleep = nullptr;
+  PFun_slPCLSetMarker* set_pcl_marker = nullptr;
+
+  template <typename T>
+  T* Resolve(const char* name) const {
+    return module != nullptr
+               ? reinterpret_cast<T*>(GetProcAddress(module, name))
+               : nullptr;
+  }
+
+  bool ResolveCore(HMODULE new_module) {
+    module = new_module;
+    init = Resolve<PFun_slInit>("slInit");
+    shutdown = Resolve<PFun_slShutdown>("slShutdown");
+    set_d3d_device = Resolve<PFun_slSetD3DDevice>("slSetD3DDevice");
+    upgrade_interface = Resolve<PFun_slUpgradeInterface>("slUpgradeInterface");
+    get_native_interface = Resolve<PFun_slGetNativeInterface>("slGetNativeInterface");
+    is_feature_supported = Resolve<PFun_slIsFeatureSupported>("slIsFeatureSupported");
+    get_feature_function = Resolve<PFun_slGetFeatureFunction>("slGetFeatureFunction");
+    free_resources = Resolve<PFun_slFreeResources>("slFreeResources");
+    get_new_frame_token = Resolve<PFun_slGetNewFrameToken>("slGetNewFrameToken");
+    set_constants = Resolve<PFun_slSetConstants>("slSetConstants");
+    set_tag_for_frame = Resolve<PFun_slSetTagForFrame>("slSetTagForFrame");
+    return HasCore() && HasFrameSubmission();
+  }
+
+  bool HasCore() const {
+    return init != nullptr
+        && shutdown != nullptr
+        && set_d3d_device != nullptr
+        && upgrade_interface != nullptr
+        && get_native_interface != nullptr
+        && is_feature_supported != nullptr
+        && get_feature_function != nullptr
+        && free_resources != nullptr;
+  }
+
+  bool HasFrameSubmission() const {
+    return get_new_frame_token != nullptr
+        && set_constants != nullptr
+        && set_tag_for_frame != nullptr;
+  }
+
+  bool ResolveDLSSG() {
+    if (get_feature_function == nullptr) return false;
+
+    void* set_options = nullptr;
+    void* get_state = nullptr;
+    if (get_feature_function(sl::kFeatureDLSS_G, "slDLSSGSetOptions", set_options)
+            != sl::Result::eOk
+        || get_feature_function(sl::kFeatureDLSS_G, "slDLSSGGetState", get_state)
+            != sl::Result::eOk) {
+      set_dlssg_options = nullptr;
+      get_dlssg_state = nullptr;
+      return false;
+    }
+    set_dlssg_options = reinterpret_cast<PFun_slDLSSGSetOptions*>(set_options);
+    get_dlssg_state = reinterpret_cast<PFun_slDLSSGGetState*>(get_state);
+    return true;
+  }
+
+  bool ResolveLatency(bool require_reflex_sleep) {
+    if (get_feature_function == nullptr) return false;
+
+    void* set_reflex_options_function = nullptr;
+    void* reflex_sleep_function = nullptr;
+    void* set_pcl_marker_function = nullptr;
+    if (get_feature_function(
+            sl::kFeatureReflex,
+            "slReflexSetOptions",
+            set_reflex_options_function)
+            != sl::Result::eOk
+        || (require_reflex_sleep
+            && get_feature_function(
+                   sl::kFeatureReflex,
+                   "slReflexSleep",
+                   reflex_sleep_function)
+                != sl::Result::eOk)
+        || get_feature_function(
+               sl::kFeaturePCL,
+               "slPCLSetMarker",
+               set_pcl_marker_function)
+            != sl::Result::eOk) {
+      set_reflex_options = nullptr;
+      reflex_sleep = nullptr;
+      set_pcl_marker = nullptr;
+      return false;
+    }
+    set_reflex_options = reinterpret_cast<PFun_slReflexSetOptions*>(
+        set_reflex_options_function);
+    reflex_sleep = require_reflex_sleep
+                       ? reinterpret_cast<PFun_slReflexSleep*>(reflex_sleep_function)
+                       : nullptr;
+    set_pcl_marker = reinterpret_cast<PFun_slPCLSetMarker*>(set_pcl_marker_function);
+    return true;
+  }
+
+  sl::Result GetNativeInterface(void* proxy_interface, void** native_interface) const {
+    if (native_interface == nullptr) return sl::Result::eErrorInvalidParameter;
+    *native_interface = nullptr;
+    if (proxy_interface == nullptr) return sl::Result::eErrorInvalidParameter;
+    if (get_native_interface == nullptr) return sl::Result::eErrorInitNotCalled;
+
+    return get_native_interface(proxy_interface, native_interface);
+  }
+
+  void ResetFeatureFunctions() {
+    set_dlssg_options = nullptr;
+    get_dlssg_state = nullptr;
+    set_reflex_options = nullptr;
+    reflex_sleep = nullptr;
+    set_pcl_marker = nullptr;
+  }
+};
+
+}  // namespace renodx::utils::dlss::owned_streamline
