@@ -61,6 +61,7 @@ static evaluation::BeforeCallback dispatch_evaluation_before = nullptr;
 static evaluation::AfterCallback dispatch_evaluation_after = nullptr;
 static constants::Callback dispatch_constants = nullptr;
 static decltype(&slInit) Real_slInit = nullptr;
+static decltype(&slSetD3DDevice) Real_slSetD3DDevice = nullptr;
 static decltype(&slGetFeatureFunction) Real_slGetFeatureFunction = nullptr;
 static bool rewrite_resource_tags_to_clones = false;
 static resource_tag_replacement::ResourceLookupCallback lookup_tagged_resource = nullptr;
@@ -1267,8 +1268,23 @@ static sl::Result Hooked_slSetTagForFrame(const sl::FrameToken& frame, const sl:
                             });
 }
 
+SL_API sl::Result Hooked_slSetD3DDevice(void* device) {
+  const auto result = Real_slSetD3DDevice(device);
+  if (result == sl::Result::eOk && device != nullptr && command_list_shared.data != nullptr) {
+    ID3D12Device* d3d12 = nullptr;
+    if (SUCCEEDED(static_cast<IUnknown*>(device)->QueryInterface(IID_PPV_ARGS(&d3d12)))) {
+      command_list_shared.data->render_api.store(sl::RenderAPI::eD3D12, std::memory_order_release);
+      d3d12->Release();
+    } else {
+      command_list_shared.data->render_api.store(sl::RenderAPI::eCount, std::memory_order_release);
+    }
+  }
+  return result;
+}
+
 static const std::vector<renodx::utils::detour::Export> INIT_INTERPOSER_HOOKS = {
     {"slInit", reinterpret_cast<void**>(&Real_slInit), &Hooked_slInit},
+    {"slSetD3DDevice", reinterpret_cast<void**>(&Real_slSetD3DDevice), &Hooked_slSetD3DDevice},
 };
 
 static const std::vector<renodx::utils::detour::Export> RESOURCE_TAG_INTERPOSER_HOOKS = {
