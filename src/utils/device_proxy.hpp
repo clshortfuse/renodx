@@ -2468,7 +2468,12 @@ static void OnPresent(
     }
     const auto retirement_value = gpu_fence::QueueSignal(recording->queue, recording->fence.get());
     if (retirement_value == gpu_fence::NO_SIGNAL) {
-      // Submitted work has no retirement point; stop instead of reusing this recording.
+      // The previous point does not cover this submission. Establish a new one before teardown.
+      recording->retirement_value = gpu_fence::QueueSignal(recording->queue, recording->fence.get());
+      if (recording->retirement_value == gpu_fence::NO_SIGNAL) {
+        log::e("utils::device_proxy: submitted present recording has no GPU retirement point after retry");
+        std::terminate();
+      }
       DisableProxyCreation();
       return false;
     }
