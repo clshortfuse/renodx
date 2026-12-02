@@ -87,7 +87,7 @@ with (root / 'app.log').open('w') as app_log:
             history = tool('devkit_get_resource_history', request_id, resourceHandle=row['copyDestinationHandle'])
             writes = [event for event in history['events'] if event['binding'] == 'CopyDestination']
             assert len(writes) == 1 and writes[0]['drawIndex'] == row['index'], history
-            for key in ('submissionOrder', 'commandListDrawIndex', 'commandListRecordingId', 'recordSequence'):
+            for key in ('commandListHandle', 'commandQueueHandle', 'submissionOrder', 'commandListDrawIndex', 'commandListRecordingId', 'recordSequence'):
                 assert writes[0]['metadata'][key] == row[key], (key, writes[0], row)
         print('Verified two distinct submitting queues, null queues for unsubmitted rows, and three recording lists.')
         bridge.stdin.close()

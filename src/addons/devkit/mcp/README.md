@@ -217,3 +217,5 @@ Response additions:
 `devkit_get_snapshot_graph` returns Mermaid source for recorded draws, shaders and resource bindings. Set `includeUnusedBindings` to keep bindings not referenced by a reflected shader, or `includeReadOnlyResources` to include shader reads of resources with no recorded output binding. Edges describe captured bindings and clear/copy commands, not proof of execution or per-pixel access.
 
 `devkit_get_resource_history` lists the captured bindings, clears and copies for a resource handle in snapshot order. It supports `offset` and `limit` and returns draw indexes for `devkit_get_draw`. Access labels reflect the recorded operation or binding, not proven per-pixel access.
+
+Each event's metadata includes the same `commandListHandle` and `commandQueueHandle` as its draw. An unavailable handle is `null`; in particular, an unsubmitted recording has no submitting queue.

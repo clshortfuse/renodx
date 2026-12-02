@@ -4053,6 +4053,8 @@ void ProcessPendingLiveShaderRequests(
                                      std::optional<uint32_t> space = std::nullopt,
                                      bool used = false) {
             const auto& row = get_summary();
+            metadata["commandListHandle"] = row.command_list_handle ? json(*row.command_list_handle) : json(nullptr);
+            metadata["commandQueueHandle"] = row.command_queue_handle ? json(*row.command_queue_handle) : json(nullptr);
             metadata["submissionOrder"] = draw.submission_order;
             metadata["commandListDrawIndex"] = draw.cmd_list_draw_index;
             metadata["commandListRecordingId"] = draw.command_list_recording_id;
