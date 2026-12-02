@@ -9,12 +9,15 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <span>
 
 #include <sl.h>
 #include <sl_dlss_g.h>
 #include <sl_pcl.h>
 #include <sl_reflex.h>
+
+#include "./temporal.hpp"
 
 namespace renodx::utils::dlss::owned_streamline {
 
@@ -155,6 +158,45 @@ struct Api {
     set_pcl_marker = nullptr;
   }
 };
+
+inline sl::Result SetFrameConstants(const Api& api, const sl::FrameToken& token,
+                                    const sl::ViewportHandle& viewport, const temporal::FrameState& frame) {
+  if (api.set_constants == nullptr) return sl::Result::eErrorInitNotCalled;
+  if (!frame.camera_matrices_valid || !frame.projection_valid || !frame.camera.valid || !frame.camera.position_valid) {
+    return sl::Result::eErrorInvalidParameter;
+  }
+
+  sl::Constants constants = {};
+  const auto copy_matrix = [](const std::array<float, 16>& source, sl::float4x4* destination) {
+    static_assert(sizeof(sl::float4x4) == 16 * sizeof(float));
+    std::memcpy(destination, source.data(), sizeof(*destination));
+  };
+  copy_matrix(frame.camera_view_to_clip, &constants.cameraViewToClip);
+  copy_matrix(frame.clip_to_camera_view, &constants.clipToCameraView);
+  copy_matrix(frame.clip_to_prev_clip, &constants.clipToPrevClip);
+  copy_matrix(frame.prev_clip_to_clip, &constants.prevClipToClip);
+  const auto vector = [](const std::array<float, 3>& source) { return sl::float3(source[0], source[1], source[2]); };
+  constants.cameraFwd = vector(frame.camera.forward);
+  constants.cameraUp = vector(frame.camera.up);
+  constants.cameraRight = vector(frame.camera.right);
+  constants.cameraPos = vector(frame.camera.position);
+  constants.jitterOffset = {frame.jitter_offset[0], frame.jitter_offset[1]};
+  constants.mvecScale = {frame.motion_vector_scale[0], frame.motion_vector_scale[1]};
+  constants.cameraPinholeOffset = {frame.camera_pinhole_offset[0], frame.camera_pinhole_offset[1]};
+  constants.cameraNear = frame.camera_near;
+  constants.cameraFar = frame.camera_far;
+  constants.cameraFOV = frame.camera_fov;
+  constants.cameraAspectRatio = frame.camera_aspect_ratio;
+  const auto boolean = [](bool value) { return value ? sl::Boolean::eTrue : sl::Boolean::eFalse; };
+  constants.depthInverted = boolean(frame.depth_inverted);
+  constants.cameraMotionIncluded = boolean(frame.camera_motion_included);
+  constants.motionVectors3D = boolean(frame.motion_vectors_3d);
+  constants.orthographicProjection = boolean(frame.orthographic_projection);
+  constants.motionVectorsDilated = boolean(frame.motion_vectors_dilated);
+  constants.motionVectorsJittered = boolean(frame.motion_vectors_jittered);
+  constants.reset = boolean(frame.reset);
+  return api.set_constants(constants, token, viewport);
+}
 
 struct FrameResource {
   void* native = nullptr;
