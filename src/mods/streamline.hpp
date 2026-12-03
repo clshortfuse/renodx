@@ -257,8 +257,13 @@ struct UIComposition {
 
   template <typename Context>
   void Replay(Context* command) {
+    Replay(command, {});
+  }
+
+  template <typename Context>
+  void Replay(Context* command, reshade::api::resource ui_target) {
     if (!active || command->cmd_list != command_list || command->IsDispatch()) return;
-    if (!utils::swapchain::HasBackBufferRenderTarget(command_list)) return;
+    if (ui_target.handle == 0u && !utils::swapchain::HasBackBufferRenderTarget(command_list)) return;
     using Microsoft::WRL::ComPtr;
     ComPtr<ID3D11RenderTargetView> original_rtv;
     ComPtr<ID3D11DepthStencilView> original_dsv;
@@ -272,17 +277,24 @@ struct UIComposition {
     std::array<ID3D11RenderTargetView*, 8> targets = {};
     context->OMGetRenderTargets(static_cast<UINT>(targets.size()), targets.data(), &original_dsv);
     original_rtv.Attach(targets[0]);
+    if (original_rtv != nullptr) {
+      current_target = device->get_resource_from_view({reinterpret_cast<uintptr_t>(original_rtv.Get())});
+    }
+    bool matches_ui_target = ui_target.handle == 0u || current_target == ui_target;
     for (size_t index = 1u; index < targets.size(); ++index) {
       if (targets[index] != nullptr) {
         safe = false;
+        if (!matches_ui_target) {
+          matches_ui_target = device->get_resource_from_view({reinterpret_cast<uintptr_t>(targets[index])}) == ui_target;
+        }
         targets[index]->Release();
       }
     }
+    if (!matches_ui_target) return;
     if (!safe || original_rtv == nullptr) {
       complete = false;
       return;
     }
-    current_target = device->get_resource_from_view({reinterpret_cast<uintptr_t>(original_rtv.Get())});
     context->OMGetBlendState(&original_blend, blend_factor.data(), &sample_mask);
     if (original_blend != nullptr) {
       original_blend->GetDesc(&blend);
