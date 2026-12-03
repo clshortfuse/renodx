@@ -253,7 +253,9 @@ static bool use_resize_buffer = false;
 static bool use_resize_buffer_on_set_full_screen = false;
 static bool use_resize_buffer_on_demand = false;
 static bool use_resize_buffer_on_present = false;
+[[deprecated("No-op: host/proxy dependencies use GPU fence waits")]]
 static bool& device_proxy_wait_idle_source = utils::device_proxy::device_proxy_wait_idle_source;
+[[deprecated("No-op: host/proxy dependencies use GPU fence waits")]]
 static bool& device_proxy_wait_idle_destination = utils::device_proxy::device_proxy_wait_idle_destination;
 static bool upgrade_resource_views = true;
 static bool prevent_full_screen = true;
