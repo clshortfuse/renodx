@@ -741,4 +741,10 @@ inline bool HasActiveFrame() {
   return internal::runtime.frame_token != nullptr;
 }
 
+// A failed later request does not replace the last options accepted by the SDK.
+inline bool HasActiveConfiguration() {
+  const std::shared_lock lock(internal::runtime.mutex);
+  return internal::runtime.has_configured_options && internal::runtime.configured_options.mode != Mode::OFF;
+}
+
 }  // namespace renodx::utils::dlss::frame_generation
