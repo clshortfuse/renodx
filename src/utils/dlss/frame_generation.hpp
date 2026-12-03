@@ -62,6 +62,7 @@ struct HostConfig {
 struct Status {
   bool dynamic_mfg_supported = false;
   uint32_t frames_to_generate_max = 0u;
+  bool state_query_failed = false;
 };
 
 struct Options {
@@ -116,6 +117,7 @@ struct Runtime {
   std::atomic_bool presentation_chain_ready = false;
   bool dynamic_mfg_supported = false;
   uint32_t frames_to_generate_max = 0u;
+  bool state_query_failed = false;
   sl::FrameToken* frame_token = nullptr;
   owned_streamline::FrameGenerationTags frame_generation_tags;
   uint32_t requested_frame_index = 0u;
@@ -400,6 +402,7 @@ inline bool ApplyOptionsLocked(const Options &requested, bool query_state, Input
   if (query_state) {
     sl::DLSSGState state = {};
     const auto result = runtime.api.get_dlssg_state(sl::ViewportHandle(0u), state, nullptr);
+    runtime.state_query_failed = result != sl::Result::eOk;
 
     if (result != sl::Result::eOk) {
       reshade::log::message(reshade::log::level::error,
@@ -489,6 +492,7 @@ inline void Shutdown() {
   runtime.has_configured_options = false;
   runtime.frames_to_generate_max = 0u;
   runtime.dynamic_mfg_supported = false;
+  runtime.state_query_failed = false;
   runtime.presentation_chain_ready = false;
   runtime.initialized = false;
   const auto result = runtime.api.shutdown();
@@ -507,11 +511,12 @@ inline void Shutdown() {
 }
 }  // namespace internal
 
-// Read cached SDK capabilities without querying or consuming presentation state.
+// Read cached SDK status without querying or consuming presentation state.
 inline Status CopyStatus() {
   const std::shared_lock lock(internal::runtime.mutex);
   return {.dynamic_mfg_supported = internal::runtime.dynamic_mfg_supported,
-          .frames_to_generate_max = internal::runtime.frames_to_generate_max};
+          .frames_to_generate_max = internal::runtime.frames_to_generate_max,
+          .state_query_failed = internal::runtime.state_query_failed};
 }
 
 inline bool ConfigureHost(const HostConfig& config) {
