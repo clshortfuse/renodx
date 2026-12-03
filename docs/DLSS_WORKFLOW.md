@@ -63,6 +63,14 @@ that handed off the matching frame. Use its owned fence and value, not a
 later status query or the producer's newest capture ID. A valid fence with
 value zero requires no wait; a missing fence does not establish retirement.
 
+For HUD-less conversion, track SDK completion against the **converted texture**
+that was tagged, not its copy source. Reuse a free or retired texture first.
+If every texture in the pool is busy, enqueue a GPU wait on the writing queue
+for the oldest texture with matching completion evidence. If none has that
+evidence, skip interpolation for this application frame rather than overwrite
+a texture the SDK may still read. A queued wait orders future GPU writes; it
+does not by itself make immediate CPU-side destruction safe.
+
 `DLSSGState::numFramesActuallyPresented` counts all frames presented since
 the preceding `slDLSSGGetState` call, not just generated frames. For example,
 two real frames with no interpolation can produce a count of two. Use a count
