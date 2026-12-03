@@ -100,6 +100,12 @@ above one as evidence of generation only when the measurement interval covers
 exactly one real frame on the selected output. Discard the initial sample and
 re-establish that interval after a gap or failed query.
 
+For settings, read `utils::dlss::frame_generation::CopyStatus()` rather than
+calling `slDLSSGGetState`: a UI query would restart that measurement interval.
+`frames_to_generate_max` counts generated frames only; add the real frame when
+displaying a multiplier. Zero and `dynamic_mfg_supported == false` are also
+the initial and shutdown values, not proof that a capability query succeeded.
+
 ## Streamline hook-owner lifetime
 
 For a Streamline 2.x mod that suppresses submitted tags by type, set the
