@@ -2639,7 +2639,7 @@ static void OnPresent(
     if (handler.notify_before_render != nullptr) {
       handler.notify_before_render(handler.context, queue, swapchain, back_buffer);
     }
-    if (handler.notify_before_present != nullptr) {
+    if (outer_back_buffer == nullptr && handler.notify_before_present != nullptr) {
       handler.notify_before_present(handler.context, queue, swapchain, back_buffer);
     }
     DispatchCallbacks<ProxyPresentCallback, &SharedData::before_present_callbacks>(queue, swapchain, back_buffer);
@@ -2698,7 +2698,12 @@ static void OnPresent(
     }
     // Outer middleware may invoke this path outside ReShade's present callback.
     // Submit the backbuffer and PRESENT transition before the outer layer consumes it.
-    return submit_present_recording(recording);
+    if (!submit_present_recording(recording)) return false;
+    if (outer_back_buffer != nullptr && handler.notify_before_present != nullptr) {
+      handler.notify_before_present(handler.context, queue, swapchain, back_buffer);
+      queue->flush_immediate_command_list();
+    }
+    return true;
   };
   if (swapchain == nullptr) return;
   auto* const device = swapchain->get_device();
