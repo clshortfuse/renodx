@@ -95,25 +95,32 @@ inline constexpr device_proxy::D3D12BackendProvider DEVICE_PROXY_PROVIDER = {
     .set_chain_ready = frame_generation::SetPresentationChainReady,
 };
 
+inline bool attached = false;
+
 }  // namespace renodx::utils::dlss::compatible_presentation::internal
 
 namespace renodx::utils::dlss::compatible_presentation {
 
+inline bool TryAttach() {
+  if (internal::attached) return true;
+  if (device_proxy::shared.data == nullptr) {
+    log::e("Streamline: initialize the device proxy before attaching the presentation provider.");
+    return false;
+  }
+  if (!device_proxy::RegisterD3D12BackendProvider(&internal::DEVICE_PROXY_PROVIDER)) return false;
+  device_proxy::RegisterAfterDestroyCallback(internal::OnDeviceProxyDestroyed);
+  internal::attached = true;
+  return true;
+}
+
 inline void Use(DWORD reason) {
-  static bool attached = false;
-  if (reason == DLL_PROCESS_ATTACH && !attached) {
-    if (device_proxy::shared.data == nullptr) {
-      log::e("Streamline: initialize the device proxy before attaching the presentation provider.");
-      return;
-    }
-    if (!device_proxy::RegisterD3D12BackendProvider(&internal::DEVICE_PROXY_PROVIDER)) return;
-    device_proxy::RegisterAfterDestroyCallback(internal::OnDeviceProxyDestroyed);
-    attached = true;
-  } else if (reason == DLL_PROCESS_DETACH && attached) {
+  if (reason == DLL_PROCESS_ATTACH) {
+    TryAttach();
+  } else if (reason == DLL_PROCESS_DETACH && internal::attached) {
     device_proxy::UnregisterAfterDestroyCallback(internal::OnDeviceProxyDestroyed);
     device_proxy::UnregisterD3D12BackendProvider(&internal::DEVICE_PROXY_PROVIDER);
     internal::OnDeviceProxyDestroyed();
-    attached = false;
+    internal::attached = false;
   }
 }
 
