@@ -49,6 +49,13 @@ skip that call. `SubmitFrame` can acquire the application's frame token without
 issuing Reflex sleep or a simulation-start marker. Use the actual frame ID;
 captured frames need not be consecutive.
 
+On the D3D12 output proxy, prepare frame inputs in the selected handler's
+`before_render` callback. Use its `before_present` callback to submit them:
+it runs after the outer backbuffer's composition commands have been submitted
+and before native Present. If composition is rejected, no such notification
+is issued. The general proxy before-present callback runs before composition;
+it is not interchangeable with the selected handler's submission callback.
+
 After the submitted application's Present completes, call `FinishFrame`.
 An output-worker or generated Present is not that completion. Finishing releases
 the active token, but does not withdraw its resource tags. The host withdraws
