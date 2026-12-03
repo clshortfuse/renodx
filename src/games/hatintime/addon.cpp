@@ -542,14 +542,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       }
 
       break;
-    case DLL_PROCESS_DETACH:
-      reshade::unregister_addon(h_module);
-      break;
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
+  if (fdw_reason == DLL_PROCESS_DETACH) reshade::unregister_addon(h_module);
   return TRUE;
 }
