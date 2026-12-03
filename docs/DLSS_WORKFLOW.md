@@ -90,6 +90,13 @@ that handed off the matching frame. Use its owned fence and value, not a
 later status query or the producer's newest capture ID. A valid fence with
 value zero requires no wait; a missing fence does not establish retirement.
 
+When D3D11 writes a shared texture and Streamline reads its D3D12 view
+directly, both handles refer to the same allocation. Before signaling that
+D3D11 may write again, make the D3D12 queue wait for the SDK completion of
+the frame that tagged that allocation. Waiting only for output composition
+does not order the SDK reader. Before releasing the pair on reset, wait for
+the queued work, including that SDK dependency, to finish.
+
 For HUD-less conversion, track SDK completion against the **converted texture**
 that was tagged, not its copy source. Reuse a free or retired texture first.
 If every texture in the pool is busy, enqueue a GPU wait on the writing queue
