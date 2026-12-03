@@ -78,6 +78,12 @@ than inventing sizes before the first capture. Fixed and Automatic still
 require valid frame dimensions, formats, and a backbuffer count.
 A successful submission alone does not establish generation.
 
+Pass the current saved Reflex preference even when frame generation is Off or
+temporarily suspended. Active frame generation promotes Reflex Off to On without
+changing the saved preference; On + Boost stays On + Boost. A previous frame's
+output dimensions may still be useful during suspension, but its Reflex setting
+may be stale.
+
 When another queue will overwrite or release the tagged inputs, call
 `FinishFrame(options, &completion)` and deliver that result to the producer
 that handed off the matching frame. Use its owned fence and value, not a
