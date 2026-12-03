@@ -57,6 +57,13 @@ output chain is invalidated. Chain invalidation does not emit `PresentEnd`.
 For a temporary input gap, request Off with resource retention; this is not
 SDK shutdown. A successful submission alone does not establish generation.
 
+`DLSSGState::numFramesActuallyPresented` counts all frames presented since
+the preceding `slDLSSGGetState` call, not just generated frames. For example,
+two real frames with no interpolation can produce a count of two. Use a count
+above one as evidence of generation only when the measurement interval covers
+exactly one real frame on the selected output. Discard the initial sample and
+re-establish that interval after a gap or failed query.
+
 ## Streamline hook-owner lifetime
 
 Add-ons participating in the shared Streamline hook owner stay loaded for the
