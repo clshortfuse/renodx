@@ -5,7 +5,13 @@
 
 #pragma once
 
+#include <cstdint>
+#include <optional>
+#include <string_view>
+
 #include "./swapchain_v2.hpp"
+#include "../utils/dlss/frame_generation.hpp"
+#include "../utils/dlss/temporal.hpp"
 #include "../utils/log.hpp"
 
 namespace renodx::mods::streamline {
@@ -28,5 +34,21 @@ inline void ConfigureFeatures(const Features& features) {
   }
   swapchain::v2::RequireOutputDevice(features.source_api, reshade::api::device_api::d3d12, features.frame_generation);
 }
+
+// The producer owns the tagged resources until the matching SDK input retirement.
+struct FrameInput {
+  reshade::api::device* device = nullptr;
+  utils::dlss::temporal::FrameState temporal;
+  utils::dlss::frame_generation::Options options;
+  reshade::api::resource depth = {};
+  reshade::api::resource motion_vectors = {};
+  reshade::api::resource ui_alpha = {};
+  reshade::api::resource_usage state = reshade::api::resource_usage::general;
+  bool ready = false;
+  std::string_view waiting_reason = "Waiting for scene inputs";
+  bool failed = false;
+  // Required for a ready frame; zero is a valid handoff identity.
+  std::optional<uint64_t> capture_frame_index;
+};
 
 }  // namespace renodx::mods::streamline
