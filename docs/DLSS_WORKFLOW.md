@@ -102,6 +102,13 @@ re-establish that interval after a gap or failed query.
 
 ## Streamline hook-owner lifetime
 
+For a Streamline 2.x mod that suppresses submitted tags by type, set the
+module's `v2::drop_submitted_tag_type` predicate before `streamline::Use`
+attaches and clear it before detach. Both `slSetTag` and `slSetTagForFrame`
+apply it to top-level tags, including null-resource clears. Return false for
+unrelated types. Do not use this predicate to replace resources or to suppress
+clears for a type whose live tags the mod forwards.
+
 Add-ons participating in the shared Streamline hook owner stay loaded for the
 life of the process. Register participants before rendering starts. An explicit
 owner handoff requires all participating callers to stop issuing rendering and
