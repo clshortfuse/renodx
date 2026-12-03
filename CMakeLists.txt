@@ -841,7 +841,7 @@ foreach(FILE ${ADDON_FILES})
   endif()
   add_dependencies(${ADDON} detours)
   target_link_libraries(${ADDON} PRIVATE detours minhook)
-  if(ADDON STREQUAL "batmanak" AND RENODX_TARGET_ARCHITECTURE STREQUAL "x64")
+  if((ADDON STREQUAL "batmanak" OR ADDON STREQUAL "tunic") AND RENODX_TARGET_ARCHITECTURE STREQUAL "x64")
     target_link_libraries(${ADDON} PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/external/DLSS/lib/Windows_x86_64/x64/nvsdk_ngx_s$<$<CONFIG:Debug>:_dbg>.lib")
   endif()
