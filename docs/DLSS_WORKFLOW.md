@@ -41,6 +41,16 @@ chain and applying its color space. An in-place buffer resize keeps the same
 chain; releasing it clears readiness before native release, even when the
 device survives. Readiness is not a generated-frame count.
 
+### Capturing D3D11 temporal inputs
+
+Use a separate `D3D11Texture` for each input. Capture on the immediate context
+at the draw where the source is still bound, before the engine reuses it. A
+later draw with an unbound slot or unsupported texture leaves the previous
+copy intact. Before consuming it, check `View()` for a non-null handle and
+match `FrameIndex()` to the application frame: zero is a valid frame ID, not
+an absence sentinel. The copy preserves source pixels; it does not establish
+that another queue or the SDK has finished reading them.
+
 ### Submitting an application frame
 
 Call `TryBeginSimulation(frame_index)` only from a known application
