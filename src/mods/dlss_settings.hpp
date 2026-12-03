@@ -7,8 +7,9 @@
 
 #include <algorithm>
 
-#include "../utils/dlss/frame_generation.hpp"
 #include "../utils/settings.hpp"
+#include "../utils/dlss/frame_generation.hpp"
+#include "./streamline.hpp"
 
 namespace renodx::mods::dlss {
 
@@ -94,6 +95,31 @@ inline utils::settings::Settings CreateFrameGenerationSettings(
         .is_enabled = [enabled]() { return *enabled == 1.f; },
     });
   }
+  settings.push_back(new utils::settings::Setting{
+      .key = "DlssFrameGenerationStatus",
+      .value_type = utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "Frame Generation Status",
+      .section = "NVIDIA DLSS",
+      .on_draw = []() {
+        const auto status = streamline::CopyFrameGenerationStatus();
+        switch (status.state) {
+          case streamline::FrameGenerationState::OFF:
+            ImGui::TextUnformatted("Frame Generation: Off");
+            break;
+          case streamline::FrameGenerationState::PAUSED:
+            ImGui::TextWrapped("Frame Generation: Paused - %s", status.reason.c_str());
+            break;
+          case streamline::FrameGenerationState::FAILED:
+            ImGui::TextWrapped("Frame Generation: Failed - %s", status.reason.c_str());
+            break;
+          case streamline::FrameGenerationState::READY:
+            ImGui::TextUnformatted("Frame Generation: Ready");
+            break;
+        }
+        return false;
+      },
+  });
   return settings;
 }
 
