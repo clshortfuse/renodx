@@ -510,8 +510,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::swapchain::use_resource_cloning = true;
       renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
       renodx::mods::swapchain::SetUseHDR10();
-      renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __swap_chain_proxy_vertex_shader;
-      renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __swap_chain_proxy_pixel_shader;
+      renodx::mods::swapchain::expected_constant_buffer_index = 13;
+      renodx::mods::swapchain::swap_chain_proxy_shaders = {
+          {reshade::api::device_api::d3d11,
+           {.vertex_shader = __swap_chain_proxy_vertex_shader_dx11,
+            .pixel_shader = __swap_chain_proxy_pixel_shader_dx11}},
+          {reshade::api::device_api::d3d12,
+           {.vertex_shader = __swap_chain_proxy_vertex_shader_dx12,
+            .pixel_shader = __swap_chain_proxy_pixel_shader_dx12}},
+      };
 
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::register_event<reshade::addon_event::push_descriptors>(OnPushDescriptors);
