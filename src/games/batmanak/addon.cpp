@@ -462,16 +462,10 @@ inline void OnPushDescriptors(
     reshade::api::pipeline_layout layout,
     uint32_t layout_param,
     const reshade::api::descriptor_table_update& update) {
-  if (update.count == 0u) return;
-
-  for (uint32_t i = 0; i < update.count; i++) {
-    if (update.type != reshade::api::descriptor_type::texture_unordered_access_view) continue;
-    // Optimized: Use hardcoded Reshade DX11 psuedo-layout values
-    if (layout_param != 3) continue;          // Only UAVs
-    if ((update.binding + i) != 0) continue;  // Only for slot 0
-    g_current_uav0 = static_cast<const reshade::api::resource_view*>(update.descriptors)[i].handle;
-    return;
-  }
+  if ((stages & reshade::api::shader_stage::compute) == 0 || layout_param != 3u
+      || update.type != reshade::api::descriptor_type::texture_unordered_access_view
+      || update.count == 0u || update.binding != 0u) return;
+  g_current_uav0 = static_cast<const reshade::api::resource_view*>(update.descriptors)[0].handle;
 }
 
 }  // namespace
