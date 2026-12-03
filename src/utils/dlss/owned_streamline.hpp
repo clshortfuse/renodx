@@ -282,4 +282,33 @@ inline sl::Result ClearFrameTags(
       command_buffer);
 }
 
+/// Submit only depth, motion vectors, HUD-less color, UI alpha, or backbuffer tags on viewport zero.
+/// Withdraw before allocating another SDK token: Streamline owns and reuses the token slots.
+class FrameGenerationTags {
+ public:
+  sl::Result Submit(const Api& api, const sl::FrameToken& frame, std::span<const FrameResource> resources) {
+    const auto result = SetFrameTags(api, frame, sl::ViewportHandle(0u), resources);
+    if (result == sl::Result::eOk) {
+      tagged_frame_token = &frame;
+    }
+    return result;
+  }
+
+  sl::Result Withdraw(const Api& api) {
+    if (tagged_frame_token == nullptr) return sl::Result::eOk;
+    constexpr std::array types = {
+        sl::kBufferTypeDepth, sl::kBufferTypeMotionVectors, sl::kBufferTypeHUDLessColor,
+        sl::kBufferTypeUIAlpha, sl::kBufferTypeBackbuffer,
+    };
+    const auto result = ClearFrameTags(api, *tagged_frame_token, sl::ViewportHandle(0u), types);
+    if (result == sl::Result::eOk) {
+      tagged_frame_token = nullptr;
+    }
+    return result;
+  }
+
+ private:
+  const sl::FrameToken* tagged_frame_token = nullptr;
+};
+
 }  // namespace renodx::utils::dlss::owned_streamline
