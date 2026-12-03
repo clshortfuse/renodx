@@ -27,6 +27,7 @@
 
 #include "../utils/command_action.hpp"
 #include "../utils/render.hpp"
+#include "../utils/state.hpp"
 #include "./swapchain_v2.hpp"
 #include "../utils/device_proxy.hpp"
 #include "../utils/dlss/compatible_presentation.hpp"
@@ -52,6 +53,9 @@ inline void ConfigureFeatures(const Features& features) {
       && features.source_api != reshade::api::device_api::d3d12) {
     utils::log::e("Streamline: unsupported source API for D3D12 feature configuration: ", features.source_api);
     return;
+  }
+  if (features.frame_generation && features.source_api == reshade::api::device_api::d3d11) {
+    utils::state::use_snapshot = true;
   }
   swapchain::v2::RequireOutputDevice(features.source_api, reshade::api::device_api::d3d12, features.frame_generation);
 }

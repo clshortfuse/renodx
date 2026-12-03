@@ -13,6 +13,24 @@
 
 namespace renodx::mods::dlss {
 
+namespace reconstruction {
+
+inline utils::settings::Settings CreateDlaaSettings(float* enabled, float* render_preset) {
+  return {
+      new utils::settings::Setting{
+          .key = "DlaaEnabled", .binding = enabled, .value_type = utils::settings::SettingValueType::BOOLEAN,
+          .default_value = 0.f, .label = "NVIDIA DLAA", .section = "NVIDIA DLSS", .labels = {"Off", "On"},
+      },
+      new utils::settings::Setting{
+          .key = "DlaaRenderPreset", .binding = render_preset, .value_type = utils::settings::SettingValueType::INTEGER,
+          .default_value = 2.f, .label = "DLAA Model", .section = "NVIDIA DLSS",
+          .labels = {"Auto", "J", "K (Recommended)", "L", "M"}, .is_enabled = [enabled]() { return *enabled == 1.f; },
+      },
+  };
+}
+
+}  // namespace reconstruction
+
 // Mode binding: Fixed=0, Automatic=1. Multiplier includes the rendered frame;
 // target FPS=0 selects display refresh. Reflex uses the public ReflexMode enum.
 inline utils::settings::Settings CreateFrameGenerationSettings(

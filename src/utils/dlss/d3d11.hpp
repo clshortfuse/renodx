@@ -249,6 +249,45 @@ class Preprocessor {
     return true;
   }
 
+  [[nodiscard]] bool TryPrepareExposure(
+      ID3D11Texture2D* exposure_divisor, std::span<const uint8_t> shader) {
+    if (device == nullptr || exposure_divisor == nullptr) return false;
+    if (exposure_uav == nullptr) {
+      const D3D11_TEXTURE2D_DESC desc = {
+          .Width = 1u, .Height = 1u, .MipLevels = 1u, .ArraySize = 1u,
+          .Format = DXGI_FORMAT_R16_FLOAT, .SampleDesc = {1u, 0u},
+          .Usage = D3D11_USAGE_DEFAULT,
+          .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+      };
+      if (FAILED(device->CreateComputeShader(shader.data(), shader.size(), nullptr, &exposure_shader))
+          || FAILED(device->CreateTexture2D(&desc, nullptr, &exposure))
+          || FAILED(device->CreateUnorderedAccessView(exposure.Get(), nullptr, &exposure_uav))) return false;
+    }
+    if (this->exposure_divisor.Get() == exposure_divisor
+        && exposure_divisor_srv != nullptr) {
+      return true;
+    }
+
+    exposure_divisor_srv.Reset();
+    this->exposure_divisor = exposure_divisor;
+    const D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {
+        .Format = DXGI_FORMAT_R16_FLOAT,
+        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+        .Texture2D = {
+            .MostDetailedMip = 0u,
+            .MipLevels = 1u,
+        },
+    };
+    if (FAILED(device->CreateShaderResourceView(
+            exposure_divisor,
+            &view_desc,
+            &exposure_divisor_srv))) {
+      this->exposure_divisor.Reset();
+      return false;
+    }
+    return true;
+  }
+
   /// The caller owns compute-state restoration. Uses CS b0, t0 and u0 on the prepared device.
   [[nodiscard]] bool TryRunMotion(
       ID3D11DeviceContext* context,
@@ -297,12 +336,33 @@ class Preprocessor {
     return true;
   }
 
+  [[nodiscard]] bool TryRunExposure(ID3D11DeviceContext* context) {
+    if (context == nullptr || exposure_shader == nullptr || exposure_divisor_srv == nullptr || exposure_uav == nullptr) return false;
+    ID3D11ShaderResourceView* null_srv = nullptr;
+    ID3D11UnorderedAccessView* null_uav = nullptr;
+    ID3D11ShaderResourceView* divisor = exposure_divisor_srv.Get();
+    ID3D11UnorderedAccessView* output_exposure = exposure_uav.Get();
+    context->CSSetShader(exposure_shader.Get(), nullptr, 0u);
+    context->CSSetShaderResources(0u, 1u, &divisor);
+    context->CSSetUnorderedAccessViews(0u, 1u, &output_exposure, nullptr);
+    context->Dispatch(1u, 1u, 1u);
+    context->CSSetShaderResources(0u, 1u, &null_srv);
+    context->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+    context->CSSetShader(nullptr, nullptr, 0u);
+    return true;
+  }
+
   void Reset() noexcept {
     device.Reset();
     motion_shader.Reset();
+    exposure_shader.Reset();
     motion_constants.Reset();
     motion.Reset();
     motion_uav.Reset();
+    exposure.Reset();
+    exposure_uav.Reset();
+    exposure_divisor.Reset();
+    exposure_divisor_srv.Reset();
     width = 0u;
     height = 0u;
   }
@@ -311,12 +371,21 @@ class Preprocessor {
     return motion.Get();
   }
 
+  [[nodiscard]] ID3D11Texture2D* GetExposure() const noexcept {
+    return exposure.Get();
+  }
+
  private:
   Microsoft::WRL::ComPtr<ID3D11Device> device;
   Microsoft::WRL::ComPtr<ID3D11ComputeShader> motion_shader;
+  Microsoft::WRL::ComPtr<ID3D11ComputeShader> exposure_shader;
   Microsoft::WRL::ComPtr<ID3D11Buffer> motion_constants;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> motion;
   Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motion_uav;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> exposure;
+  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> exposure_uav;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> exposure_divisor;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> exposure_divisor_srv;
   uint32_t width = 0u;
   uint32_t height = 0u;
 };
