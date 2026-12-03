@@ -63,7 +63,18 @@ class D3D11Reconstruction {
                                              ID3D11Resource* pixel_motion, ID3D11Resource* exposure,
                                              float jitter_x, float jitter_y, bool reset,
                                              NVSDK_NGX_DLSS_Hint_Render_Preset preset) {
-    if (feature == nullptr || width != desc.Width || height != desc.Height || format != desc.Format || model != preset) {
+    return TryEvaluate(context, scene, desc, depth, pixel_motion, exposure, jitter_x, jitter_y,
+                       reset, preset, NVSDK_NGX_DLSS_Feature_Flags_IsHDR, 1.f, 1.f);
+  }
+
+  [[nodiscard]] NVSDK_NGX_Result TryEvaluate(ID3D11DeviceContext* context, ID3D11Texture2D* scene,
+                                             const D3D11_TEXTURE2D_DESC& desc, ID3D11Resource* depth,
+                                             ID3D11Resource* motion, ID3D11Resource* exposure,
+                                             float jitter_x, float jitter_y, bool reset,
+                                             NVSDK_NGX_DLSS_Hint_Render_Preset preset, int create_flags,
+                                             float motion_scale_x, float motion_scale_y) {
+    if (feature == nullptr || width != desc.Width || height != desc.Height || format != desc.Format
+        || model != preset || feature_flags != create_flags) {
       if (feature != nullptr) {
         const auto result = NVSDK_NGX_D3D11_ReleaseFeature(feature);
         if (NVSDK_NGX_FAILED(result)) return result;
@@ -90,7 +101,7 @@ class D3D11Reconstruction {
               .InTargetHeight = desc.Height,
               .InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_DLAA,
           },
-          .InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR,
+          .InFeatureCreateFlags = create_flags,
       };
       parameters->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, static_cast<unsigned int>(preset));
       const auto result = NGX_D3D11_CREATE_DLSS_EXT(context, &feature, parameters, &create);
@@ -99,18 +110,19 @@ class D3D11Reconstruction {
       height = desc.Height;
       format = desc.Format;
       model = preset;
+      feature_flags = create_flags;
       reset = true;
     }
     NVSDK_NGX_D3D11_DLSS_Eval_Params eval = {
         .Feature = {.pInColor = scene, .pInOutput = output.Get()},
         .pInDepth = depth,
-        .pInMotionVectors = pixel_motion,
+        .pInMotionVectors = motion,
         .InJitterOffsetX = jitter_x,
         .InJitterOffsetY = jitter_y,
         .InRenderSubrectDimensions = {width, height},
         .InReset = reset,
-        .InMVScaleX = 1.f,
-        .InMVScaleY = 1.f,
+        .InMVScaleX = motion_scale_x,
+        .InMVScaleY = motion_scale_y,
         .pInExposureTexture = exposure,
         .InPreExposure = 1.f,
         .InExposureScale = 1.f,
@@ -130,6 +142,7 @@ class D3D11Reconstruction {
   NVSDK_NGX_Handle* feature = nullptr;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> output;
   UINT width = 0, height = 0;
+  int feature_flags = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   NVSDK_NGX_DLSS_Hint_Render_Preset model = NVSDK_NGX_DLSS_Hint_Render_Preset_Default;
 };
