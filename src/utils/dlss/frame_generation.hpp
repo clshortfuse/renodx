@@ -7,6 +7,7 @@
 
 #include <Windows.h>
 #include <d3d12.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -88,6 +89,12 @@ struct FrameSubmission {
   uint32_t frame_index = 0u;
   temporal::FrameState temporal = {};
   std::span<const FrameResource> resources;
+};
+
+struct InputCompletion {
+  uint32_t frame_index = 0u;
+  Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+  uint64_t value = 0u;
 };
 
 namespace internal {
@@ -245,7 +252,7 @@ inline bool BindDevice(reshade::api::device* device) {
   return true;
 }
 
-inline bool ApplyOptionsLocked(const Options &requested, bool query_state) {
+inline bool ApplyOptionsLocked(const Options &requested, bool query_state, InputCompletion* completion = nullptr) {
   if (requested.width == 0u || requested.height == 0u || requested.mvec_depth_width == 0u ||
       requested.mvec_depth_height == 0u || requested.back_buffer_count == 0u ||
       (requested.mode != Mode::OFF &&
@@ -397,6 +404,11 @@ inline bool ApplyOptionsLocked(const Options &requested, bool query_state) {
       return false;
     }
     {
+      if (completion != nullptr) {
+        *completion = {.frame_index = runtime.requested_frame_index,
+                       .fence = static_cast<ID3D12Fence*>(state.inputsProcessingCompletionFence),
+                       .value = state.lastPresentInputsProcessingCompletionFenceValue};
+      }
       runtime.frames_to_generate_max = state.numFramesToGenerateMax;
 
       runtime.dynamic_mfg_supported = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
@@ -615,7 +627,10 @@ inline bool SubmitFrame(const Options& options,
   return true;
 }
 
-inline void FinishFrame(const Options& options) {
+/// Returns the matching SDK input-retirement dependency through completion.
+/// An empty fence is not proof that the inputs can be reused on another queue.
+inline void FinishFrame(const Options& options, InputCompletion* completion) {
+  if (completion != nullptr) *completion = {};
   auto& runtime = internal::runtime;
   std::scoped_lock lock(runtime.mutex);
   const bool had_present_start =
@@ -633,11 +648,15 @@ inline void FinishFrame(const Options& options) {
   }
   internal::ReleaseActiveFrameLocked();
   runtime.frame_tags_active = false;
-  if (had_present_start && !internal::ApplyOptionsLocked(options, true)) {
+  if (had_present_start && !internal::ApplyOptionsLocked(options, true, completion)) {
     reshade::log::message(
         reshade::log::level::error,
         "Streamline: could not update completed frame state.");
   }
+}
+
+inline void FinishFrame(const Options& options) {
+  FinishFrame(options, nullptr);
 }
 
 /// Call only at the start of application simulation, before rendering this
