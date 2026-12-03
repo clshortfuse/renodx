@@ -502,8 +502,10 @@ inline bool ConfigureHost(const HostConfig& config) {
 }
 
 inline void SetPresentationChainReady(bool ready) {
+  std::scoped_lock lock(internal::runtime.mutex);
   internal::runtime.presentation_chain_ready.store(ready,
                                                    std::memory_order_release);
+  if (!ready) internal::EndFrameLocked();
 }
 
 inline bool ApplyOptions(const Options& options, bool query_state = false) {
