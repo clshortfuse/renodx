@@ -247,9 +247,8 @@ static void OnSubmitProvidedFrame(reshade::api::command_queue* queue, reshade::a
       options.depth_format = depth.texture.format;
       options.motion_format = motion.texture.format;
       options.hudless_format = color.texture.format;
-      if (input.ui_alpha.handle) {
-        options.ui_format = device->get_resource_desc(input.ui_alpha).texture.format;
-      }
+      // UIAlpha is not the UIColorAndAlpha resource described by uiBufferFormat.
+      options.ui_format = reshade::api::format::unknown;
       using namespace utils::dlss::frame_generation;
       const std::array resources = {
           FrameResource{.resource = input.depth, .usage = input.state, .type = ResourceType::DEPTH},
