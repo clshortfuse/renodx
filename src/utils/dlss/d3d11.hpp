@@ -5,15 +5,164 @@
 
 #pragma once
 
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <span>
 #include <utility>
 
 namespace renodx::utils::dlss::d3d11 {
+
+class ComputeState {
+ public:
+  explicit ComputeState(ID3D11DeviceContext* context) : context(context) {
+    if (context == nullptr) return;
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    if (device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1) {
+      uav_count = D3D11_1_UAV_SLOT_COUNT;
+    }
+    context->CSGetShader(&shader, class_instances.data(), &class_count);
+    D3D11_FEATURE_DATA_D3D11_OPTIONS options = {};
+    if (SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof(options)))
+        && options.ConstantBufferOffsetting && SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context1)))) {
+      context1->CSGetConstantBuffers1(0u, constant_buffers.size(), constant_buffers.data(),
+                                      first_constants.data(), constant_counts.data());
+    } else {
+      context->CSGetConstantBuffers(0u, constant_buffers.size(), constant_buffers.data());
+    }
+    context->CSGetShaderResources(
+        0u,
+        static_cast<uint32_t>(shader_resources.size()),
+        shader_resources.data());
+    context->CSGetSamplers(
+        0u,
+        static_cast<uint32_t>(samplers.size()),
+        samplers.data());
+    context->CSGetUnorderedAccessViews(
+        0u,
+        uav_count,
+        unordered_access_views.data());
+  }
+
+  ComputeState(const ComputeState&) = delete;
+  ComputeState& operator=(const ComputeState&) = delete;
+
+  ~ComputeState() {
+    Restore();
+    if (shader != nullptr) shader->Release();
+    const auto release = [](const auto& values) {
+      for (auto* value : values) {
+        if (value != nullptr) {
+          value->Release();
+        }
+      }
+    };
+    release(class_instances);
+    release(constant_buffers);
+    release(shader_resources);
+    release(samplers);
+    release(unordered_access_views);
+  }
+
+  [[nodiscard]] ID3D11ShaderResourceView* GetShaderResource(
+      uint32_t slot) const noexcept {
+    return slot < shader_resources.size() ? shader_resources[slot] : nullptr;
+  }
+
+  void Clear() {
+    if (context == nullptr) return;
+    static constexpr std::array<
+        ID3D11Buffer*,
+        D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT>
+        NULL_BUFFERS = {};
+    static constexpr std::array<
+        ID3D11ShaderResourceView*,
+        D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>
+        NULL_SRVS = {};
+    static constexpr std::array<
+        ID3D11SamplerState*,
+        D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT>
+        NULL_SAMPLERS = {};
+    static constexpr std::array<
+        ID3D11UnorderedAccessView*,
+        D3D11_1_UAV_SLOT_COUNT>
+        NULL_UAVS = {};
+    context->CSSetShader(nullptr, nullptr, 0u);
+    context->CSSetConstantBuffers(
+        0u,
+        static_cast<uint32_t>(NULL_BUFFERS.size()),
+        NULL_BUFFERS.data());
+    context->CSSetShaderResources(
+        0u,
+        static_cast<uint32_t>(NULL_SRVS.size()),
+        NULL_SRVS.data());
+    context->CSSetSamplers(
+        0u,
+        static_cast<uint32_t>(NULL_SAMPLERS.size()),
+        NULL_SAMPLERS.data());
+    context->CSSetUnorderedAccessViews(
+        0u,
+        uav_count,
+        NULL_UAVS.data(),
+        nullptr);
+  }
+
+  void Restore() {
+    if (context == nullptr || restored) return;
+    Clear();
+    if (context1 != nullptr) {
+      context1->CSSetConstantBuffers1(0u, constant_buffers.size(), constant_buffers.data(),
+                                      first_constants.data(), constant_counts.data());
+    } else {
+      context->CSSetConstantBuffers(0u, constant_buffers.size(), constant_buffers.data());
+    }
+    context->CSSetShaderResources(
+        0u,
+        static_cast<uint32_t>(shader_resources.size()),
+        shader_resources.data());
+    context->CSSetSamplers(
+        0u,
+        static_cast<uint32_t>(samplers.size()),
+        samplers.data());
+    context->CSSetUnorderedAccessViews(
+        0u,
+        uav_count,
+        unordered_access_views.data(),
+        nullptr);
+    context->CSSetShader(shader, class_instances.data(), class_count);
+    restored = true;
+  }
+
+ private:
+  ID3D11DeviceContext* context = nullptr;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context1;
+  UINT uav_count = D3D11_PS_CS_UAV_REGISTER_COUNT;
+  std::array<ID3D11ClassInstance*, D3D11_SHADER_MAX_INTERFACES> class_instances = {};
+  UINT class_count = class_instances.size();
+  std::array<UINT, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> first_constants = {}, constant_counts = {};
+  ID3D11ComputeShader* shader = nullptr;
+  std::array<
+      ID3D11Buffer*,
+      D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT>
+      constant_buffers = {};
+  std::array<
+      ID3D11ShaderResourceView*,
+      D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>
+      shader_resources = {};
+  std::array<
+      ID3D11SamplerState*,
+      D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT>
+      samplers = {};
+  std::array<
+      ID3D11UnorderedAccessView*,
+      D3D11_1_UAV_SLOT_COUNT>
+      unordered_access_views = {};
+  bool restored = false;
+};
 
 /// Match the resource format, not its view format. Zero dimensions are unconstrained.
 /// On success, retain the original single-subresource texture; this does not copy its pixels.
