@@ -113,6 +113,18 @@ struct HudlessTransfer {
   uint64_t consumer_value = utils::gpu_fence::NO_SIGNAL;
   std::optional<uint32_t> tagged_frame;
   bool failed = false;
+
+  bool TryWaitForD3D11Write() {
+    if (failed || tagged_frame) return false;
+    if (consumer_value == utils::gpu_fence::NO_SIGNAL) return true;
+    if (!utils::gpu_fence::QueueWait(context11.Get(), consumer_fence.get(), consumer_value)) {
+      utils::log::e("Streamline: could not order D3D11 frame input reuse on the producer context");
+      failed = true;
+      return false;
+    }
+    consumer_value = utils::gpu_fence::NO_SIGNAL;
+    return true;
+  }
 };
 static HudlessTransfer hudless_transfer;
 
@@ -172,12 +184,7 @@ static void OnResolveHudlessSource(reshade::api::command_queue* queue, reshade::
         return;
       }
     }
-    if (transfer.consumer_value != utils::gpu_fence::NO_SIGNAL
-        && !utils::gpu_fence::QueueWait(transfer.context11.Get(), transfer.consumer_fence.get(), transfer.consumer_value)) {
-      utils::log::e("Streamline: could not wait for HUD-less texture reuse");
-      transfer.failed = true;
-      return;
-    }
+    if (!transfer.TryWaitForD3D11Write()) return;
     transfer.context11->CopyResource(reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(transfer.pair.host_shared_resource.handle)),
                                      reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(source.resource.handle)));
     const auto copied = utils::gpu_fence::QueueSignal(transfer.context11.Get(), transfer.host_fence.get());
@@ -365,6 +372,13 @@ static void OnResetProvidedFrame() {
   }
 }
 }  // namespace internal
+
+/// Before overwriting inputs submitted together with the shared HUD-less texture,
+/// order writes on the same immediate context after the SDK reader. Not a CPU retirement wait.
+[[nodiscard]] inline bool TryWaitForD3D11FrameInputWrite() {
+  std::unique_lock lock(internal::provided_frame.mutex);
+  return internal::hudless_transfer.TryWaitForD3D11Write();
+}
 
 inline void RegisterHudlessSourceCallback(HudlessSourceCallback callback) {
   assert(callback != nullptr && internal::hudless_source_callback == nullptr);
