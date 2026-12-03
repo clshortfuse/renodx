@@ -63,6 +63,7 @@ struct Status {
   bool dynamic_mfg_supported = false;
   uint32_t frames_to_generate_max = 0u;
   bool state_query_failed = false;
+  bool state_ok = true;
 };
 
 struct Options {
@@ -114,6 +115,7 @@ struct Runtime {
   bool initialized = false;
   reshade::api::device* bound_reshade_device = nullptr;
   bool features_ready = false;
+  bool state_ok = true;
   std::atomic_bool presentation_chain_ready = false;
   bool dynamic_mfg_supported = false;
   uint32_t frames_to_generate_max = 0u;
@@ -420,7 +422,8 @@ inline bool ApplyOptionsLocked(const Options &requested, bool query_state, Input
       runtime.frames_to_generate_max = state.numFramesToGenerateMax;
 
       runtime.dynamic_mfg_supported = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
-      if (options.mode != Mode::OFF && state.status != sl::DLSSGStatus::eOk) {
+      runtime.state_ok = state.status == sl::DLSSGStatus::eOk;
+      if (options.mode != Mode::OFF && !runtime.state_ok) {
         reshade::log::message(reshade::log::level::error,
                               std::format("{}: DLSS-G runtime status failure: {:#x}.",
                                           runtime.config.log_label,
@@ -493,6 +496,7 @@ inline void Shutdown() {
   runtime.frames_to_generate_max = 0u;
   runtime.dynamic_mfg_supported = false;
   runtime.state_query_failed = false;
+  runtime.state_ok = true;
   runtime.presentation_chain_ready = false;
   runtime.initialized = false;
   const auto result = runtime.api.shutdown();
@@ -516,7 +520,8 @@ inline Status CopyStatus() {
   const std::shared_lock lock(internal::runtime.mutex);
   return {.dynamic_mfg_supported = internal::runtime.dynamic_mfg_supported,
           .frames_to_generate_max = internal::runtime.frames_to_generate_max,
-          .state_query_failed = internal::runtime.state_query_failed};
+          .state_query_failed = internal::runtime.state_query_failed,
+          .state_ok = internal::runtime.state_ok};
 }
 
 inline bool ConfigureHost(const HostConfig& config) {
