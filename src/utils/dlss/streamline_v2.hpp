@@ -7,11 +7,13 @@
 
 #include <sl_core_types.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <cstdlib>
 #include <exception>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <ranges>
@@ -214,7 +216,11 @@ static ResourceTagsObserverCallback observe_resource_tags = nullptr;
 static ConstantsObserverCallback observe_constants = nullptr;
 static decltype(&slSetConstants) Real_slSetConstants = nullptr;
 
+using DropSubmittedTagTypeCallback = bool (*)(sl::BufferType);
+static DropSubmittedTagTypeCallback drop_submitted_tag_type = nullptr;
+
 struct CallbackSlots {
+  DropSubmittedTagTypeCallback* drop_type = &drop_submitted_tag_type;
   DLSSGSetOptionsOverrideCallback* options = &override_dlssg_set_options;
   DLSSGSetOptionsResultCallback* options_result = &observe_dlssg_set_options_result;
   ResourceTagOverrideCallback* tag = &override_tag;
@@ -223,7 +229,7 @@ struct CallbackSlots {
   ResourceTagsObserverCallback* tags = &observe_resource_tags;
   ConstantsObserverCallback* constants = &observe_constants;
 };
-struct __declspec(uuid("f728044c-6305-4aeb-ab09-e0183986582d")) CallbackSlotSharedData {
+struct __declspec(uuid("bdd23457-bef9-4913-a24d-f0d4991ea44f")) CallbackSlotSharedData {
   cross_addon::vector<CallbackSlots*> modules;
 };
 static CallbackSlots callback_slots;
@@ -833,6 +839,25 @@ static sl::Result SubmitResourceTags(const sl::ViewportHandle& viewport, uint32_
   if (tag_submission_shared.data != nullptr) {
     for (const auto callback : tag_submission_shared.data->callbacks.Callbacks()) {
       callback(viewport, frame_index, tags, numTags, cmdBuffer);
+    }
+  }
+  // Type filters apply to top-level submissions, including tag clears. Resource
+  // overrides below still apply only to live resources.
+  std::vector<sl::ResourceTag> filtered_tags;
+  auto filters = GetSlotCallbacks(&CallbackSlots::drop_type);
+  if (tags != nullptr && !filters.empty()) {
+    const auto drop = [&](const sl::ResourceTag& tag) {
+      return std::ranges::any_of(filters, [&](const auto filter) { return filter(tag.type); });
+    };
+    const auto end = tags + numTags;
+    const auto first = std::find_if(tags, end, drop);
+    if (first != end) {
+      filtered_tags.reserve(numTags - 1u);
+      filtered_tags.insert(filtered_tags.end(), tags, first);
+      std::remove_copy_if(first + 1, end, std::back_inserter(filtered_tags), drop);
+      if (filtered_tags.empty()) return sl::Result::eOk;
+      tags = filtered_tags.data();
+      numTags = static_cast<uint32_t>(filtered_tags.size());
     }
   }
   std::vector<sl::ResourceTag> replacement_tags;
