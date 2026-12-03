@@ -59,6 +59,11 @@ struct HostConfig {
 #endif
 };
 
+struct Status {
+  bool dynamic_mfg_supported = false;
+  uint32_t frames_to_generate_max = 0u;
+};
+
 struct Options {
   Mode mode = Mode::OFF;
   uint32_t frames_to_generate = 1u;
@@ -501,6 +506,13 @@ inline void Shutdown() {
   // Keep the interposer loaded while DXGI and D3D12 wrappers unwind.
 }
 }  // namespace internal
+
+// Read cached SDK capabilities without querying or consuming presentation state.
+inline Status CopyStatus() {
+  const std::shared_lock lock(internal::runtime.mutex);
+  return {.dynamic_mfg_supported = internal::runtime.dynamic_mfg_supported,
+          .frames_to_generate_max = internal::runtime.frames_to_generate_max};
+}
 
 inline bool ConfigureHost(const HostConfig& config) {
   if (config.project_id.empty() || config.engine_version.empty()
