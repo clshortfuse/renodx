@@ -8,17 +8,21 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
 #include "./swapchain_v2.hpp"
+#include "../utils/device_proxy.hpp"
 #include "../utils/dlss/compatible_presentation.hpp"
 #include "../utils/dlss/frame_generation.hpp"
 #include "../utils/dlss/temporal.hpp"
+#include "../utils/gpu_fence.hpp"
 #include "../utils/log.hpp"
 
 namespace renodx::mods::streamline {
@@ -99,9 +103,92 @@ struct ProvidedFrame {
 };
 static ProvidedFrame provided_frame;
 
-static void OnResolveHudlessSource(reshade::api::command_queue*, reshade::api::swapchain*, reshade::api::resource) {
+struct HudlessTransfer {
+  utils::device_proxy::ProxySharedResourcePair pair;
+  reshade::api::resource_desc desc;
+  reshade::api::command_queue* queue = nullptr;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context11;
+  std::unique_ptr<utils::gpu_fence::Fence> host_fence;
+  std::unique_ptr<utils::gpu_fence::Fence> consumer_fence;
+  uint64_t consumer_value = utils::gpu_fence::NO_SIGNAL;
+  std::optional<uint32_t> tagged_frame;
+  bool failed = false;
+};
+static HudlessTransfer hudless_transfer;
+
+// Caller holds provided_frame.mutex. The output queue waits on both the
+// producer copy and the SDK completion before these endpoints are released.
+static void ResetHudlessTransfer() {
+  auto& transfer = hudless_transfer;
+  if (transfer.tagged_frame) {
+    utils::log::e("Streamline: cannot release HUD-less texture without matching SDK completion");
+    transfer.failed = true;
+    return;
+  }
+  if (transfer.queue) {
+    transfer.queue->wait_idle();
+  }
+  if (transfer.pair.host_shared_resource.handle || transfer.pair.proxy_shared_resource.handle) {
+    utils::device_proxy::ReleaseProxySharedResourcePair(&transfer.pair);
+  }
+  transfer = {};
+}
+
+static void OnResolveHudlessSource(reshade::api::command_queue* queue, reshade::api::swapchain*, reshade::api::resource) {
   auto source = hudless_source_callback();
   std::unique_lock lock(provided_frame.mutex);
+  provided_frame.hudless = {};
+  auto& transfer = hudless_transfer;
+  if (!source.resource.handle || transfer.failed || transfer.tagged_frame) return;
+  if (source.device != queue->get_device()) {
+    if (!source.device || source.device->get_api() != reshade::api::device_api::d3d11
+        || queue->get_device()->get_api() != reshade::api::device_api::d3d12) return;
+    auto desc = source.device->get_resource_desc(source.resource);
+    if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.samples != 1u
+        || desc.texture.levels != 1u || desc.texture.depth_or_layers != 1u) return;
+    desc.texture.format = reshade::api::format_to_default_typed(desc.texture.format, 0);
+    if (transfer.queue != queue || transfer.pair.host_device != source.device
+        || transfer.desc.texture.width != desc.texture.width || transfer.desc.texture.height != desc.texture.height
+        || transfer.desc.texture.format != desc.texture.format) {
+      ResetHudlessTransfer();
+      desc.heap = reshade::api::memory_heap::gpu_only;
+      desc.flags = reshade::api::resource_flags::none;
+      desc.usage = reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest;
+      if (!utils::device_proxy::AccessProxySharedResourcePair(source.device, desc, reshade::api::resource_usage::general,
+                                                             &transfer.pair, [](const auto&) {})) {
+        utils::log::e("Streamline: could not open the HUD-less shared texture");
+        transfer.failed = true;
+        return;
+      }
+      transfer.queue = queue;
+      transfer.desc = desc;
+      reinterpret_cast<ID3D11Device*>(static_cast<uintptr_t>(source.device->get_native()))->GetImmediateContext(&transfer.context11);
+      try {
+        transfer.host_fence = std::make_unique<utils::gpu_fence::Fence>(source.device);
+        transfer.consumer_fence = std::make_unique<utils::gpu_fence::Fence>(queue->get_device());
+      } catch (const std::runtime_error& error) {
+        utils::log::e("Streamline: could not create HUD-less transfer fences: ", error.what());
+        transfer.failed = true;
+        return;
+      }
+    }
+    if (transfer.consumer_value != utils::gpu_fence::NO_SIGNAL
+        && !utils::gpu_fence::QueueWait(transfer.context11.Get(), transfer.consumer_fence.get(), transfer.consumer_value)) {
+      utils::log::e("Streamline: could not wait for HUD-less texture reuse");
+      transfer.failed = true;
+      return;
+    }
+    transfer.context11->CopyResource(reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(transfer.pair.host_shared_resource.handle)),
+                                     reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(source.resource.handle)));
+    const auto copied = utils::gpu_fence::QueueSignal(transfer.context11.Get(), transfer.host_fence.get());
+    transfer.context11->Flush();
+    if (copied == utils::gpu_fence::NO_SIGNAL || !utils::gpu_fence::QueueWait(queue, transfer.host_fence.get(), copied)) {
+      utils::log::e("Streamline: could not synchronize the HUD-less copy");
+      transfer.failed = true;
+      return;
+    }
+    source = {.device = transfer.pair.proxy_device, .resource = transfer.pair.proxy_shared_resource};
+  }
   provided_frame.hudless = source;
 }
 
@@ -113,6 +200,10 @@ static void OnSubmitProvidedFrame(reshade::api::command_queue* queue, reshade::a
   {
     const std::shared_lock lock(provided_frame.mutex);
     hudless = provided_frame.hudless;
+    if (hudless_transfer.failed) {
+      input.failed = true;
+      input.waiting_reason = "HUD-less texture transfer failed";
+    }
     options = provided_frame.options;
     input.temporal.reset |= provided_frame.status.state != FrameGenerationState::READY;
     if (input.ready && !input.failed && provided_frame.last_submitted_index
@@ -180,6 +271,9 @@ static void OnSubmitProvidedFrame(reshade::api::command_queue* queue, reshade::a
     std::unique_lock lock(provided_frame.mutex);
     provided_frame.options = options;
     provided_frame.submitted = succeeded;
+    if (succeeded && hudless_transfer.pair.proxy_shared_resource.handle == hudless.resource.handle) {
+      hudless_transfer.tagged_frame = static_cast<uint32_t>(input.temporal.frame_index);
+    }
     auto& status = provided_frame.status;
     status.frame_index = input.temporal.frame_index;
     if (disable_rejected) {
@@ -207,16 +301,39 @@ static void OnSubmitProvidedFrame(reshade::api::command_queue* queue, reshade::a
 
 static void OnFinishFrame() {
   utils::dlss::frame_generation::Options options;
+  bool transferred;
   {
     std::unique_lock lock(provided_frame.mutex);
     if (!provided_frame.submitted && !utils::dlss::frame_generation::HasActiveFrame()) return;
     provided_frame.submitted = false;
     options = provided_frame.options;
+    transferred = hudless_transfer.tagged_frame.has_value();
   }
-  if (frame_generation_config.on_frame_completed) {
+  if (transferred || frame_generation_config.on_frame_completed) {
     utils::dlss::frame_generation::InputCompletion completion;
     utils::dlss::frame_generation::FinishFrame(options, &completion);
-    frame_generation_config.on_frame_completed(completion);
+    if (transferred) {
+      std::unique_lock lock(provided_frame.mutex);
+      auto& transfer = hudless_transfer;
+      if (completion.fence && transfer.tagged_frame == completion.frame_index) {
+        auto* queue = reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(transfer.queue->get_native()));
+        if (SUCCEEDED(queue->Wait(completion.fence.Get(), completion.value))) {
+          transfer.consumer_value = utils::gpu_fence::QueueSignal(transfer.queue, transfer.consumer_fence.get());
+          if (transfer.consumer_value != utils::gpu_fence::NO_SIGNAL) {
+            transfer.tagged_frame.reset();
+          }
+        }
+      }
+      if (transfer.tagged_frame) {
+        utils::log::e("Streamline: could not retire HUD-less frame ", *transfer.tagged_frame);
+        transfer.failed = true;
+        provided_frame.status.state = FrameGenerationState::FAILED;
+        provided_frame.status.reason = "HUD-less texture retirement failed";
+      }
+    }
+    if (frame_generation_config.on_frame_completed) {
+      frame_generation_config.on_frame_completed(completion);
+    }
   } else {
     utils::dlss::frame_generation::FinishFrame(options);
   }
@@ -230,7 +347,11 @@ static void OnResetProvidedFrame() {
     provided_frame.submitted = false;
     provided_frame.last_submitted_index.reset();
     provided_frame.hudless = {};
-    if (provided_frame.status.state != FrameGenerationState::OFF) {
+    ResetHudlessTransfer();
+    if (hudless_transfer.failed) {
+      provided_frame.status.state = FrameGenerationState::FAILED;
+      provided_frame.status.reason = "HUD-less texture retirement failed";
+    } else if (provided_frame.status.state != FrameGenerationState::OFF) {
       provided_frame.status.state = FrameGenerationState::PAUSED;
       provided_frame.status.reason = "Presentation reset";
     }
@@ -249,13 +370,18 @@ static void OnResetProvidedFrame() {
 inline void RegisterHudlessSourceCallback(HudlessSourceCallback callback) {
   assert(callback != nullptr && internal::hudless_source_callback == nullptr);
   internal::hudless_source_callback = callback;
-  swapchain::v2::swapchain_handler.before_render = internal::OnResolveHudlessSource;
+  if (internal::frame_generation_config.enabled) {
+    swapchain::v2::swapchain_handler.before_render = internal::OnResolveHudlessSource;
+  }
 }
 
 inline void UnregisterHudlessSourceCallback(HudlessSourceCallback callback) {
   assert(internal::hudless_source_callback == callback);
   swapchain::v2::swapchain_handler.before_render = nullptr;
   internal::hudless_source_callback = nullptr;
+  std::unique_lock lock(internal::provided_frame.mutex);
+  internal::provided_frame.hudless = {};
+  internal::ResetHudlessTransfer();
 }
 
 inline void Use(DWORD reason, const Config& config = {}) {
@@ -269,10 +395,15 @@ inline void Use(DWORD reason, const Config& config = {}) {
     if (!utils::dlss::compatible_presentation::TryAttach()) return;
     utils::dlss::frame_generation::Use(reason);
     active = config.frame_generation;
+    if (internal::hudless_source_callback) {
+      handler.before_render = internal::OnResolveHudlessSource;
+    }
     handler.before_present = internal::OnSubmitProvidedFrame;
     handler.after_present = internal::OnFinishFrame;
     handler.before_reset = internal::OnResetProvidedFrame;
   } else if (reason == DLL_PROCESS_DETACH && active.enabled) {
+    handler.before_render = nullptr;
+    internal::OnResetProvidedFrame();
     handler.before_present = nullptr;
     handler.after_present = nullptr;
     handler.before_reset = nullptr;
