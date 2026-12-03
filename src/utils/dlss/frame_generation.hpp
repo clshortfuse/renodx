@@ -258,14 +258,14 @@ inline bool BindDevice(reshade::api::device* device) {
 }
 
 inline bool ApplyOptionsLocked(const Options &requested, bool query_state, InputCompletion* completion = nullptr) {
-  if (requested.width == 0u || requested.height == 0u || requested.mvec_depth_width == 0u ||
-      requested.mvec_depth_height == 0u || requested.back_buffer_count == 0u ||
-      (requested.mode != Mode::OFF &&
-       (requested.color_format == reshade::api::format::unknown ||
-        requested.motion_format == reshade::api::format::unknown ||
-        requested.depth_format == reshade::api::format::unknown ||
-        requested.hudless_format == reshade::api::format::unknown)) ||
-      !runtime.features_ready) {
+  if (!runtime.features_ready) return false;
+  if (requested.mode != Mode::OFF &&
+      (requested.width == 0u || requested.height == 0u || requested.mvec_depth_width == 0u ||
+       requested.mvec_depth_height == 0u || requested.back_buffer_count == 0u ||
+       requested.color_format == reshade::api::format::unknown ||
+       requested.motion_format == reshade::api::format::unknown ||
+       requested.depth_format == reshade::api::format::unknown ||
+       requested.hudless_format == reshade::api::format::unknown)) {
     return false;
   }
 
