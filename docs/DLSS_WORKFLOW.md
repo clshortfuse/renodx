@@ -57,6 +57,12 @@ output chain is invalidated. Chain invalidation does not emit `PresentEnd`.
 For a temporary input gap, request Off with resource retention; this is not
 SDK shutdown. A successful submission alone does not establish generation.
 
+When another queue will overwrite or release the tagged inputs, call
+`FinishFrame(options, &completion)` and deliver that result to the producer
+that handed off the matching frame. Use its owned fence and value, not a
+later status query or the producer's newest capture ID. A valid fence with
+value zero requires no wait; a missing fence does not establish retirement.
+
 `DLSSGState::numFramesActuallyPresented` counts all frames presented since
 the preceding `slDLSSGGetState` call, not just generated frames. For example,
 two real frames with no interpolation can produce a count of two. Use a count
