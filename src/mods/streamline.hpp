@@ -125,6 +125,18 @@ struct HudlessTransfer {
     consumer_value = utils::gpu_fence::NO_SIGNAL;
     return true;
   }
+
+  bool TryWaitForRelease() {
+    if (tagged_frame) {
+      utils::log::e("Streamline: cannot release shared frame inputs without matching SDK completion");
+      failed = true;
+      return false;
+    }
+    if (queue) {
+      queue->wait_idle();
+    }
+    return true;
+  }
 };
 static HudlessTransfer hudless_transfer;
 
@@ -132,14 +144,7 @@ static HudlessTransfer hudless_transfer;
 // producer copy and the SDK completion before these endpoints are released.
 static void ResetHudlessTransfer() {
   auto& transfer = hudless_transfer;
-  if (transfer.tagged_frame) {
-    utils::log::e("Streamline: cannot release HUD-less texture without matching SDK completion");
-    transfer.failed = true;
-    return;
-  }
-  if (transfer.queue) {
-    transfer.queue->wait_idle();
-  }
+  if (!transfer.TryWaitForRelease()) return;
   if (transfer.pair.host_shared_resource.handle || transfer.pair.proxy_shared_resource.handle) {
     utils::device_proxy::ReleaseProxySharedResourcePair(&transfer.pair);
   }
@@ -378,6 +383,13 @@ static void OnResetProvidedFrame() {
 [[nodiscard]] inline bool TryWaitForD3D11FrameInputWrite() {
   std::unique_lock lock(internal::provided_frame.mutex);
   return internal::hudless_transfer.TryWaitForD3D11Write();
+}
+
+/// Before releasing inputs submitted with the D3D11 HUD-less transfer, wait on the CPU
+/// for their output-queue reads. A queued D3D11 reuse wait does not retire those reads.
+[[nodiscard]] inline bool TryWaitForD3D11FrameInputRelease() {
+  std::unique_lock lock(internal::provided_frame.mutex);
+  return internal::hudless_transfer.TryWaitForRelease();
 }
 
 inline void RegisterHudlessSourceCallback(HudlessSourceCallback callback) {
