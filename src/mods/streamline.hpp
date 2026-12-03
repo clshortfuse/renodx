@@ -17,6 +17,16 @@
 #include <string>
 #include <string_view>
 
+#include <d3d11_1.h>
+#include <wrl/client.h>
+
+#pragma push_macro("__ALL_CUSTOM_SHADERS")
+#undef __ALL_CUSTOM_SHADERS
+#include <renodx/mods/streamline/embed/shaders.h>
+#pragma pop_macro("__ALL_CUSTOM_SHADERS")
+
+#include "../utils/command_action.hpp"
+#include "../utils/render.hpp"
 #include "./swapchain_v2.hpp"
 #include "../utils/device_proxy.hpp"
 #include "../utils/dlss/compatible_presentation.hpp"
@@ -85,6 +95,279 @@ struct HudlessInput {
 };
 
 using HudlessSourceCallback = HudlessInput (*)();
+
+struct UIComposition {
+  reshade::api::device* device = nullptr;
+  reshade::api::resource accumulation = {};
+  reshade::api::resource_view rtv = {};
+  reshade::api::pipeline coverage_blend = {};
+  utils::render::RenderPass extract_pass;
+  reshade::api::device* extract_device = nullptr;
+  reshade::api::resource extract_source = {};
+  reshade::api::resource extract_destination = {};
+  reshade::api::command_list* command_list = nullptr;
+  reshade::api::resource target = {};
+  uint64_t frame_index = UINT64_MAX;
+  UINT om_uav_count = D3D11_PS_CS_UAV_REGISTER_COUNT;
+  bool active = false;
+  bool complete = false;
+
+  // Call only after the transport has retired GPU readers, also on resize.
+  void Destroy() {
+    if (extract_device != nullptr) {
+      extract_pass.DestroyAll(extract_device);
+    }
+    if (device != nullptr) {
+      if (coverage_blend.handle != 0u) {
+        device->destroy_pipeline(coverage_blend);
+      }
+      if (rtv.handle != 0u) {
+        utils::resource::OnDestroyResourceView(device, rtv);
+        device->destroy_resource_view(rtv);
+      }
+      if (accumulation.handle != 0u) {
+        utils::resource::OnDestroyResource(device, accumulation);
+        device->destroy_resource(accumulation);
+      }
+    }
+    *this = {};
+  }
+
+  [[nodiscard]] bool Initialize(reshade::api::device* source_device, uint32_t width, uint32_t height) {
+    assert(device == nullptr && source_device != nullptr && width != 0u && height != 0u);
+    device = source_device;
+    const auto api = device->get_api();
+    if (api != reshade::api::device_api::d3d11) {
+      utils::log::e("Streamline UI composition: unsupported capture backend ", static_cast<uint32_t>(api));
+      Destroy();
+      return false;
+    }
+    auto* native = reinterpret_cast<ID3D11Device*>(static_cast<uintptr_t>(device->get_native()));
+    if (native->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1) {
+      om_uav_count = D3D11_1_UAV_SLOT_COUNT;
+    }
+    constexpr auto format = reshade::api::format::r8g8b8a8_unorm;
+    if (!device->create_resource(
+            reshade::api::resource_desc(width, height, 1u, 1u, format, 1u,
+                reshade::api::memory_heap::gpu_only,
+                reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource
+                    | reshade::api::resource_usage::copy_source),
+            nullptr, reshade::api::resource_usage::general, &accumulation)) {
+      utils::log::e("Streamline UI composition: coverage target creation failed");
+      assert(false && "Required UI coverage target creation failed");
+      Destroy();
+      return false;
+    }
+    // Addon API allocations do not produce ReShade init events.
+    utils::resource::OnInitResource(device, device->get_resource_desc(accumulation), nullptr,
+        reshade::api::resource_usage::general, accumulation);
+    if (!device->create_resource_view(accumulation, reshade::api::resource_usage::render_target,
+            reshade::api::resource_view_desc(format), &rtv)) {
+      utils::log::e("Streamline UI composition: coverage RTV creation failed");
+      assert(false && "Required UI coverage RTV creation failed");
+      Destroy();
+      return false;
+    }
+    utils::resource::OnInitResourceView(device, accumulation, reshade::api::resource_usage::render_target,
+        device->get_resource_view_desc(rtv), rtv);
+    reshade::api::blend_desc blend = {
+        .blend_enable = {true},
+        .source_alpha_blend_factor = {reshade::api::blend_factor::one},
+        .dest_alpha_blend_factor = {reshade::api::blend_factor::one_minus_source_alpha},
+        .render_target_write_mask = {8u},
+    };
+    const reshade::api::pipeline_subobject subobject = {
+        .type = reshade::api::pipeline_subobject_type::blend_state,
+        .count = 1u,
+        .data = &blend,
+    };
+    if (!device->create_pipeline({}, 1u, &subobject, &coverage_blend)) {
+      utils::log::e("Streamline UI composition: coverage blend creation failed");
+      assert(false && "Required UI coverage blend creation failed");
+      Destroy();
+      return false;
+    }
+    return true;
+  }
+
+  void Begin(reshade::api::command_list* cmd_list, uint64_t identity) {
+    assert(device == cmd_list->get_device() && rtv.handle != 0u);
+    const float clear[4] = {};
+    cmd_list->clear_render_target_view(rtv, clear);
+    command_list = cmd_list;
+    target = {};
+    frame_index = identity;
+    active = true;
+    complete = true;
+  }
+
+  void InvalidateOverwrite(reshade::api::command_list* cmd_list, reshade::api::resource destination) {
+    if (!active || command_list != cmd_list || target.handle == 0u) return;
+    bool matches = target == destination;
+    utils::resource::GetLiveResourceInfo(destination, [&](const auto& info) {
+      matches |= info.clone == target;
+    });
+    if (matches) {
+      complete = false;
+    }
+  }
+
+  [[nodiscard]] bool ExtractAlpha(reshade::api::command_list* cmd_list,
+                                  reshade::api::resource source,
+                                  reshade::api::resource destination) {
+    active = false;
+    auto* output_device = cmd_list->get_device();
+    assert(output_device == device);
+    if (extract_device != output_device || extract_source != source || extract_destination != destination) {
+      if (extract_device != nullptr) {
+        extract_pass.DestroyAll(extract_device);
+      }
+      extract_device = output_device;
+      extract_source = source;
+      extract_destination = destination;
+      extract_pass.shader_resource_slots.resources = {source};
+      extract_pass.unordered_access_slots.resources = {destination};
+      extract_pass.pipeline_subobjects.compute_shader = __streamline_ui_alpha_extract;
+      const auto output_desc = output_device->get_resource_desc(destination);
+      extract_pass.dispatch_group_counts = {
+        (output_desc.texture.width + 7u) / 8u,
+        (output_desc.texture.height + 7u) / 8u,
+        1u,
+      };
+    }
+    Microsoft::WRL::ComPtr<ID3D11Predicate> predicate;
+    BOOL predicate_value = FALSE;
+    auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));
+    context->GetPredication(&predicate, &predicate_value);
+    context->SetPredication(nullptr, FALSE);
+    const bool rendered = extract_pass.Render(cmd_list);
+    context->SetPredication(predicate.Get(), predicate_value);
+    if (!rendered) {
+      complete = false;
+      utils::log::e("Streamline UI composition: alpha extraction failed");
+      assert(false && "Required UI alpha extraction failed");
+      return false;
+    }
+    return complete;
+  }
+
+  template <typename Context>
+  void Replay(Context* command) {
+    if (!active || command->cmd_list != command_list || command->IsDispatch()) return;
+    if (!utils::swapchain::HasBackBufferRenderTarget(command_list)) return;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11RenderTargetView> original_rtv;
+    ComPtr<ID3D11DepthStencilView> original_dsv;
+    ComPtr<ID3D11BlendState> original_blend;
+    D3D11_BLEND_DESC blend = {};
+    std::array<float, 4> blend_factor = {};
+    UINT sample_mask = UINT_MAX;
+    bool safe = true;
+    reshade::api::resource current_target = {};
+    auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(command_list->get_native()));
+    std::array<ID3D11RenderTargetView*, 8> targets = {};
+    context->OMGetRenderTargets(static_cast<UINT>(targets.size()), targets.data(), &original_dsv);
+    original_rtv.Attach(targets[0]);
+    for (size_t index = 1u; index < targets.size(); ++index) {
+      if (targets[index] != nullptr) {
+        safe = false;
+        targets[index]->Release();
+      }
+    }
+    if (!safe || original_rtv == nullptr) {
+      complete = false;
+      return;
+    }
+    current_target = device->get_resource_from_view({reinterpret_cast<uintptr_t>(original_rtv.Get())});
+    context->OMGetBlendState(&original_blend, blend_factor.data(), &sample_mask);
+    if (original_blend != nullptr) {
+      original_blend->GetDesc(&blend);
+    } else {
+      blend.RenderTarget[0] = {FALSE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO,
+          D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ZERO,
+          D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+    }
+    std::array<ID3D11UnorderedAccessView*, D3D11_1_UAV_SLOT_COUNT> uavs;
+    context->OMGetRenderTargetsAndUnorderedAccessViews(0u, nullptr, nullptr, 0u, om_uav_count, uavs.data());
+    for (auto* uav : std::span(uavs).first(om_uav_count)) {
+      if (uav != nullptr) {
+        safe = false;
+        uav->Release();
+      }
+    }
+    std::array<ID3D11Buffer*, 4> stream_outputs = {};
+    context->SOGetTargets(4u, stream_outputs.data());
+    for (auto* buffer : stream_outputs) {
+      if (buffer != nullptr) {
+        safe = false;
+        buffer->Release();
+      }
+    }
+    if (original_dsv != nullptr) {
+      ComPtr<ID3D11DepthStencilState> depth_state;
+      context->OMGetDepthStencilState(&depth_state, nullptr);
+      if (depth_state != nullptr) {
+        D3D11_DEPTH_STENCIL_DESC depth;
+        depth_state->GetDesc(&depth);
+        safe &= depth.DepthEnable == FALSE || depth.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO;
+        if (depth.StencilEnable != FALSE && depth.StencilWriteMask != 0u) {
+          for (const auto& face : {depth.FrontFace, depth.BackFace}) {
+            safe &= face.StencilFailOp == D3D11_STENCIL_OP_KEEP
+                 && face.StencilDepthFailOp == D3D11_STENCIL_OP_KEEP
+                 // ALWAYS/REPLACE writes the same reference again and cannot
+                 // change replay acceptance. Other stencil mutations are unsafe.
+                 && (face.StencilPassOp == D3D11_STENCIL_OP_KEEP
+                   || (face.StencilFunc == D3D11_COMPARISON_ALWAYS
+                     && face.StencilPassOp == D3D11_STENCIL_OP_REPLACE));
+          }
+        }
+      } else {
+        safe = false;
+      }
+    }
+    if (target.handle != 0u && target != current_target) {
+      complete = false;
+    }
+    target = current_target;
+    const auto target_desc = device->get_resource_desc(target);
+    const auto coverage_desc = device->get_resource_desc(accumulation);
+    safe &= target_desc.texture.width == coverage_desc.texture.width
+         && target_desc.texture.height == coverage_desc.texture.height
+         && target_desc.texture.samples == 1u && target_desc.texture.depth_or_layers == 1u;
+    const auto& original = blend.RenderTarget[0];
+    if ((original.RenderTargetWriteMask & 7u) == 0u
+        || (original.BlendEnable != FALSE && original.BlendOp == D3D11_BLEND_OP_ADD
+            && original.DestBlend == D3D11_BLEND_ONE
+            && (original.SrcBlend == D3D11_BLEND_ONE || original.SrcBlend == D3D11_BLEND_SRC_ALPHA))) {
+      return;
+    }
+    const bool source_over = original.BlendEnable != FALSE && original.BlendOp == D3D11_BLEND_OP_ADD
+        && original.DestBlend == D3D11_BLEND_INV_SRC_ALPHA
+        && (original.SrcBlend == D3D11_BLEND_ONE || original.SrcBlend == D3D11_BLEND_SRC_ALPHA);
+    if (!safe || !source_over || blend.AlphaToCoverageEnable != FALSE
+        || (original.RenderTargetWriteMask & 7u) != 7u) {
+      complete = false;
+      return;
+    }
+    command_list->bind_pipeline(reshade::api::pipeline_stage::output_merger, coverage_blend);
+    const auto state = reshade::api::dynamic_state::sample_mask;
+    command_list->bind_pipeline_states(1u, &state, &sample_mask);
+    command_list->bind_render_targets_and_depth_stencil(1u, &rtv, {reinterpret_cast<uintptr_t>(original_dsv.Get())});
+    const auto& args = command->arguments;
+    if constexpr (std::is_same_v<typename Context::ArgumentType, utils::command_action::DrawArguments>) {
+      command_list->draw(args.vertex_count, args.instance_count, args.first_vertex, args.first_instance);
+    } else if constexpr (std::is_same_v<typename Context::ArgumentType, utils::command_action::DrawIndexedArguments>) {
+      command_list->draw_indexed(args.index_count, args.instance_count, args.first_index, args.vertex_offset, args.first_instance);
+    } else {
+      command_list->draw_or_dispatch_indirect(args.command, args.buffer, args.offset, args.draw_count, args.stride);
+    }
+    // Tracked RTVs may name originals while native bindings use float clones.
+    // Replay changes only OM state; restore those exact native bindings.
+    auto* restored_rtv = original_rtv.Get();
+    context->OMSetRenderTargets(1u, &restored_rtv, original_dsv.Get());
+    context->OMSetBlendState(original_blend.Get(), blend_factor.data(), sample_mask);
+  }
+};
 
 struct Config {
   FrameGenerationConfig frame_generation;
