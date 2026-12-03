@@ -78,6 +78,11 @@ evidence, skip interpolation for this application frame rather than overwrite
 a texture the SDK may still read. A queued wait orders future GPU writes; it
 does not by itself make immediate CPU-side destruction safe.
 
+Replacing a HUD-less tag submitted by the game does not transfer frame ownership
+to RenoDX. Before enabling replacement, identify how the game-submitted frame
+signals that the SDK has finished reading that replacement texture. Completion
+from a separate RenoDX submission is not evidence for the game-submitted tag.
+
 `DLSSGState::numFramesActuallyPresented` counts all frames presented since
 the preceding `slDLSSGGetState` call, not just generated frames. For example,
 two real frames with no interpolation can produce a count of two. Use a count
