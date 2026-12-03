@@ -486,8 +486,9 @@ inline bool AcquireFrameLocked(uint32_t frame_index) {
   return true;
 }
 
-inline void Shutdown() {
+inline void Shutdown(reshade::api::device* destroyed_device = nullptr) {
   std::scoped_lock lock(runtime.mutex);
+  if (destroyed_device != nullptr && runtime.bound_reshade_device != destroyed_device) return;
   runtime.initialization_attempted = false;
   if (!runtime.initialized)
     return;
@@ -514,6 +515,19 @@ inline void Shutdown() {
   // Keep the interposer loaded while DXGI and D3D12 wrappers unwind.
 }
 }  // namespace internal
+
+inline void Use(DWORD reason) {
+  static bool attached = false;
+  static constexpr auto on_destroy_device = +[](reshade::api::device* device) { internal::Shutdown(device); };
+  if (reason == DLL_PROCESS_ATTACH && !attached) {
+    reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
+    attached = true;
+  } else if (reason == DLL_PROCESS_DETACH && attached) {
+    reshade::unregister_event<reshade::addon_event::destroy_device>(on_destroy_device);
+    internal::Shutdown();
+    attached = false;
+  }
+}
 
 // Read cached SDK status without querying or consuming presentation state.
 inline Status CopyStatus() {
