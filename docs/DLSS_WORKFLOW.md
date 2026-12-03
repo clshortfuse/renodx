@@ -72,7 +72,11 @@ the active token, but does not withdraw its resource tags. The host withdraws
 outstanding tags before another token allocation, on disable, or when the
 output chain is invalidated. Chain invalidation does not emit `PresentEnd`.
 For a temporary input gap, request Off with resource retention; this is not
-SDK shutdown. A successful submission alone does not establish generation.
+SDK shutdown. On a bound, feature-ready runtime, Off does not require input
+dimensions, formats, or a backbuffer count. Leave unknown values unset rather
+than inventing sizes before the first capture. Fixed and Automatic still
+require valid frame dimensions, formats, and a backbuffer count.
+A successful submission alone does not establish generation.
 
 When another queue will overwrite or release the tagged inputs, call
 `FinishFrame(options, &completion)` and deliver that result to the producer
