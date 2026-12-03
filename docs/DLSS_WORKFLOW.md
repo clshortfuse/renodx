@@ -41,6 +41,22 @@ chain and applying its color space. An in-place buffer resize keeps the same
 chain; releasing it clears readiness before native release, even when the
 device survives. Readiness is not a generated-frame count.
 
+### Submitting an application frame
+
+Call `TryBeginSimulation(frame_index)` only from a known application
+simulation-start callback. If the adapter observes only rendering or Present,
+skip that call. `SubmitFrame` can acquire the application's frame token without
+issuing Reflex sleep or a simulation-start marker. Use the actual frame ID;
+captured frames need not be consecutive.
+
+After the submitted application's Present completes, call `FinishFrame`.
+An output-worker or generated Present is not that completion. Finishing releases
+the active token, but does not withdraw its resource tags. The host withdraws
+outstanding tags before another token allocation, on disable, or when the
+output chain is invalidated. Chain invalidation does not emit `PresentEnd`.
+For a temporary input gap, request Off with resource retention; this is not
+SDK shutdown. A successful submission alone does not establish generation.
+
 ## Streamline hook-owner lifetime
 
 Add-ons participating in the shared Streamline hook owner stay loaded for the
