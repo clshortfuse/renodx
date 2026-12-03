@@ -35,9 +35,11 @@ The registry accepts one D3D12 backend provider; an occupied slot is not
 replaced. On unload, call `Use(DLL_PROCESS_DETACH)` before tearing down the
 registry. A rejected attach has nothing to withdraw.
 
-Registration installs queue and factory callbacks. It does not create a
-swapchain or establish that Frame Generation is ready. Check swapchain creation
-and presentation on the intended window separately from generated-frame counts.
+Registration installs the outer provider but does not establish readiness. The
+device proxy publishes readiness only after creating the final D3D12 output
+chain and applying its color space. An in-place buffer resize keeps the same
+chain; releasing it clears readiness before native release, even when the
+device survives. Readiness is not a generated-frame count.
 
 ## Streamline hook-owner lifetime
 

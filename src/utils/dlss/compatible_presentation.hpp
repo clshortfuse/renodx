@@ -81,6 +81,7 @@ inline HRESULT CreateDeviceProxyFactory(IDXGIFactory2** factory) {
 }
 
 inline void OnDeviceProxyDestroyed() {
+  frame_generation::SetPresentationChainReady(false);
   if (streamline_presentation::existing_queue::Detach()) {
     real_reshade_create_command_queue = nullptr;
   }
@@ -91,6 +92,7 @@ inline void OnDeviceProxyDestroyed() {
 inline constexpr device_proxy::D3D12BackendProvider DEVICE_PROXY_PROVIDER = {
     .create_queue = CreateDeviceProxyQueue,
     .create_factory = CreateDeviceProxyFactory,
+    .set_chain_ready = frame_generation::SetPresentationChainReady,
 };
 
 }  // namespace renodx::utils::dlss::compatible_presentation::internal

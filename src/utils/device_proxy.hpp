@@ -62,6 +62,8 @@ struct D3D12BackendProvider {
                           const D3D12_COMMAND_QUEUE_DESC& desc,
                           ID3D12CommandQueue** queue) = nullptr;
   HRESULT (*create_factory)(IDXGIFactory2** factory) = nullptr;
+  // Final output chain lifetime; in-place buffer resizing does not replace it.
+  void (*set_chain_ready)(bool ready) = nullptr;
 };
 
 struct ProxySharedResourcePair {
@@ -121,7 +123,7 @@ struct ProxyControlState {
   bool remove_device_proxy = false;
 };
 
-struct __declspec(uuid("b7e80213-9a2e-456f-9e94-b6b446e9e582")) SharedData {
+struct __declspec(uuid("bbaf1681-be48-43d2-83bc-87b682caf897")) SharedData {
   // Protects backend identity/publication and requested configuration, not borrowed lifetimes.
   std::shared_mutex backend_mutex;
   std::atomic<uintptr_t> proxy_native_device = 0u;
@@ -1448,6 +1450,9 @@ static IUnknown* GetDeviceProxy(const reshade::api::resource_desc& host_resource
     DisableProxyCreation();
     return nullptr;
   }
+  if (current_target == reshade::api::device_api::d3d12 && data->backend_provider.set_chain_ready != nullptr) {
+    data->backend_provider.set_chain_ready(true);
+  }
 
   return current_target == reshade::api::device_api::d3d12
              ? static_cast<IUnknown*>(proxy_device_12)
@@ -2281,6 +2286,9 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
 static void ReleaseProxySwapChain() {
   host_runtime_warning_back_buffer.store(0u, std::memory_order_release);
   if (proxy_swap_chain == nullptr) return;
+  if (proxy_device_12 != nullptr && shared.data->backend_provider.set_chain_ready != nullptr) {
+    shared.data->backend_provider.set_chain_ready(false);
+  }
 
   BOOL fullscreen = FALSE;
   const HRESULT fullscreen_hr = proxy_swap_chain->GetFullscreenState(&fullscreen, nullptr);
