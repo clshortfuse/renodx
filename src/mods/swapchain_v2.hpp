@@ -609,36 +609,27 @@ static void ReleaseBridgeSource(reshade::api::command_queue* queue, reshade::api
   swapchain_handler.ReleaseSource(queue, swapchain, &bridge_source_swapchain);
 }
 
-static bool GetBridgeSource(reshade::api::command_queue* queue,
-                            reshade::api::swapchain* swapchain,
-                            reshade::api::resource back_buffer,
-                            utils::swapchain::HandlerSource* description,
-                            reshade::api::resource* source) {
-  if (bridge_renderers_by_back_buffer.empty()) {
-    const auto* host = utils::data::Get<DeviceData>(swapchain->get_device());
-    if (host == nullptr) {
-      utils::log::e("swapchain v2: selected bridge host has no device data");
-      assert(host != nullptr);
-      return false;
-    }
-    swapchain_handler.settings = {
-        .vertex_shader = host->swap_chain_proxy_vertex_shader,
-        .pixel_shader = host->swap_chain_proxy_pixel_shader,
-        .expected_constant_buffer_index = host->expected_constant_buffer_index,
-        .expected_constant_buffer_space = host->expected_constant_buffer_space,
-        .shader_injection = shader_injection,
-        .shader_injection_size = shader_injection_size,
-    };
-  }
-  return utils::swapchain::Handler::TryGetSource(queue, swapchain, back_buffer, description, source);
-}
-
 static bool RenderBridgeOutput(reshade::api::command_list* commands,
                                reshade::api::command_queue* queue,
                                reshade::api::swapchain*,
                                reshade::api::resource source,
                                reshade::api::resource target,
                                const utils::swapchain::HandlerRecordingCompletion& completion) {
+  if (bridge_renderers_by_back_buffer.empty()) {
+    const auto* output = utils::data::Get<DeviceData>(commands->get_device());
+    if (output == nullptr) {
+      utils::log::e("swapchain v2: selected bridge output has no device data");
+      return false;
+    }
+    swapchain_handler.settings = {
+        .vertex_shader = output->swap_chain_proxy_vertex_shader,
+        .pixel_shader = output->swap_chain_proxy_pixel_shader,
+        .expected_constant_buffer_index = output->expected_constant_buffer_index,
+        .expected_constant_buffer_space = output->expected_constant_buffer_space,
+        .shader_injection = shader_injection,
+        .shader_injection_size = shader_injection_size,
+    };
+  }
   return swapchain_handler.RenderOutput(&bridge_renderers_by_back_buffer[target.handle][queue][commands],
                                         commands, source, target, completion);
 }
@@ -1625,7 +1616,7 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
         }
         swapchain_handler.reset_renderers = ResetBridgeRenderers;
         swapchain_handler.release = ReleaseBridgeSource;
-        swapchain_handler.source = GetBridgeSource;
+        swapchain_handler.source = utils::swapchain::Handler::TryGetSource;
         swapchain_handler.output = RenderBridgeOutput;
         if (!utils::device_proxy::RegisterSwapchainHandler(&swapchain_handler)) {
           utils::log::e("swapchain v2: bridge output handler registration rejected");
