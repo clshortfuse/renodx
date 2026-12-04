@@ -43,6 +43,15 @@ buffer binding. Copy the geometry before ReShade reuses its scratch buffers;
 an indexed draw event alone does not establish that its indices were captured.
 If the sequence is incomplete, leave the game's draws unchanged.
 
+For a final `DrawPrimitiveUP`, adding an `on_drawn` callback changes how the
+draw executes: RenoDX replays it through the command list before calling the
+callback. ReShade reports the uploaded buffer through `bind_vertex_buffers`,
+but that notification does not bind native stream 0. For this replay, bind
+the buffer and stride from the matching upload before drawing and clear stream
+0 afterward, as a successful `DrawPrimitiveUP` would. Check pixels on both
+sides of the final target's diagonal: a successful present and a correctly
+bound scene texture did not catch missing lower-right coverage in Hat.
+
 ## Registering the outer D3D12 presentation provider
 
 When the adapter selects ReShade on Streamline output, initialize the device
