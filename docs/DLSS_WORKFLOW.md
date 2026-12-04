@@ -27,6 +27,22 @@ To verify a mode switch, check the output chain's actual format, successful
 the host image, not what the display received. A successful `Present` does not
 prove that Streamline generated a frame.
 
+## Capturing D3D9 user-pointer draws in A Hat in Time
+
+Use a full-add-on ReShade runtime containing **both** upstream fixes:
+[927b9f18](https://github.com/crosire/reshade/commit/927b9f18428bb9daac4ac01e464f7b0ee3405bc4)
+stores the new index buffer in the correct handle; [9fa8c6ec](https://github.com/crosire/reshade/commit/9fa8c6ec)
+keeps a plain `DrawPrimitiveUP` from releasing that buffer before the next
+`DrawIndexedPrimitiveUP`. The `v6.8.0` release predates both fixes. Check the
+runtime loaded by the game, not just the headers used to build the add-on.
+
+To verify capture, inspect the standard depth-of-field sequence immediately
+before motion blur (`0xA49E8882`). Expect one plain draw and seven indexed
+draws. Each indexed draw needs a 12-byte upload and a matching 16-bit index
+buffer binding. Copy the geometry before ReShade reuses its scratch buffers;
+an indexed draw event alone does not establish that its indices were captured.
+If the sequence is incomplete, leave the game's draws unchanged.
+
 ## Registering the outer D3D12 presentation provider
 
 When the adapter selects ReShade on Streamline output, initialize the device
