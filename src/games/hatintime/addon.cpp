@@ -16,6 +16,14 @@
 #include "../../mods/swapchain.hpp"
 #include "../../utils/settings.hpp"
 #include "./shared.h"
+#ifdef _WIN64
+#include "../../mods/dlss_settings.hpp"
+#include "../../utils/path.hpp"
+#include "../../utils/resource.hpp"
+#include "./dlss/projection_jitter.hpp"
+#include "./postprocess.hpp"
+#include "./reconstruction.hpp"
+#endif
 
 namespace {
 
@@ -26,6 +34,525 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 ShaderInjectData shader_injection;
 
 float current_settings_mode = 0;
+
+#ifdef _WIN64
+float dlaa_setting = 0.f, dlaa_model_setting = 2.f;
+std::shared_mutex reconstruction_mutex;
+std::atomic_bool reconstruction_available{false};
+std::optional<hatintime::ReconstructionRecording> reconstruction;
+
+struct GeometryUpload {
+  reshade::api::resource resource{};
+  std::array<unsigned char, 192> bytes{};
+  size_t size = 0;
+};
+
+struct DrawUploads {
+  reshade::api::device* device = nullptr;
+  const void* mapped = nullptr;
+  GeometryUpload vertices, indexes;
+  UINT stride = 0;
+  bool indexes_bound = false;
+};
+
+thread_local DrawUploads uploads;
+uint64_t projection_generation = 1;
+std::atomic_bool previous_reconstruction_path = false;
+struct __declspec(uuid("4b0fabac-4579-4aca-8573-4847d6a05010")) DofCapture : hatintime::DofPreparationPass::DofPreparation {
+  std::optional<hatintime::projection_jitter::FrameState> scene_projection;
+  bool saw_scene_shader = false;
+  std::array<bool, 4> reported_projection_states{};
+  uint64_t last_attempt = 0;
+  std::optional<std::pair<HRESULT, NVSDK_NGX_Result>> last_evaluation;
+  Microsoft::WRL::ComPtr<IDirect3DPixelShader9> dof_depth_shader;
+  std::optional<HRESULT> last_replay;
+  struct FinalInputs {
+    uint32_t final_hash = 0;
+    Microsoft::WRL::ComPtr<IDirect3DTexture9> scene, resolved, motion_output, transferred;
+  } final_inputs;
+  Microsoft::WRL::ComPtr<IDirect3DBaseTexture9> restore_scene;
+  bool supported_path_this_frame = false;
+  bool final_up_stream = false;
+  size_t last_reported_count = SIZE_MAX;
+  std::optional<HRESULT> last_input_result;
+  Microsoft::WRL::ComPtr<IDirect3DPixelShader9> dense_shader;
+  Microsoft::WRL::ComPtr<IDirect3DTexture9> dense_texture;
+  Microsoft::WRL::ComPtr<IDirect3DSurface9> dense_motion;
+  std::unordered_map<uint32_t, Microsoft::WRL::ComPtr<IDirect3DPixelShader9>> velocity_mrt;
+  Microsoft::WRL::ComPtr<IDirect3DTexture9> raw_velocity, packed_target;
+  Microsoft::WRL::ComPtr<IDirect3DSurface9> raw_target;
+  bool raw_written = false;
+  std::optional<HRESULT> raw_result;
+  UINT width = 0, height = 0;
+  UINT view_width = 0, view_height = 0;
+
+  void ReleaseMotion(reshade::api::device* device) {
+    if (!dense_texture) return;
+    const auto handle = reinterpret_cast<uintptr_t>(dense_texture.Get());
+    renodx::utils::resource::OnDestroyResourceView(device, {handle});
+    renodx::utils::resource::OnDestroyResource(device, {handle});
+    dense_motion.Reset();
+    dense_texture.Reset();
+  }
+};
+
+void OnGeometryMap(reshade::api::device* device, reshade::api::resource resource, uint64_t offset,
+                   uint64_t size, reshade::api::map_access access, void** data) {
+  if (device->get_api() != reshade::api::device_api::d3d9) return;
+  if (device != uploads.device || size != 12 || uploads.mapped) uploads = {};
+  uploads.device = device;
+  if (offset || access != reshade::api::map_access::write_discard || !data || !*data
+      || (size != 12 && size != 96 && size != 128 && size != 192)) return;
+  auto& upload = size == 12 ? uploads.indexes : uploads.vertices;
+  upload.resource = resource;
+  upload.size = static_cast<size_t>(size);
+  uploads.mapped = *data;
+}
+
+void OnGeometryUnmap(reshade::api::device* device, reshade::api::resource resource) {
+  if (uploads.device != device || !uploads.mapped) return;
+  auto& upload = uploads.indexes.size ? uploads.indexes : uploads.vertices;
+  if (upload.resource.handle != resource.handle) {
+    uploads = {};
+    return;
+  }
+  std::memcpy(upload.bytes.data(), uploads.mapped, upload.size);
+  uploads.mapped = nullptr;
+}
+
+void OnGeometryVertices(reshade::api::command_list* list, uint32_t first, uint32_t count,
+                        const reshade::api::resource* buffers, const uint64_t* offsets, const uint32_t* strides) {
+  if (list->get_device() != uploads.device || first != 0 || count == 0) return;
+  uploads.stride = buffers && offsets && strides && !offsets[0] && buffers[0].handle == uploads.vertices.resource.handle ? strides[0] : 0;
+}
+
+void OnGeometryIndexes(reshade::api::command_list* list, reshade::api::resource buffer, uint64_t offset, uint32_t size) {
+  if (list->get_device() != uploads.device) return;
+  uploads.indexes_bound = buffer.handle && buffer.handle == uploads.indexes.resource.handle && !offset && size == 2;
+}
+
+void CaptureGeometry(reshade::api::command_list* list, bool indexed, uint32_t count) {
+  auto* device = list->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d9) return;
+  auto* capture = device->get_private_data<DofCapture>();
+  if (capture) {
+    if (!capture->saw_scene_shader && indexed && capture->width && capture->height) {
+      const auto vertex = renodx::utils::state::GetCurrentShaderHash(list, reshade::api::pipeline_stage::vertex_shader);
+      if (vertex == 0x14D2B0CA || vertex == 0x941F3F08) {
+        capture->saw_scene_shader = true;
+        auto* host = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
+        std::array<float, 16> gpu{};
+        if (SUCCEEDED(host->GetVertexShaderConstantF(0, gpu.data(), 4))) {
+          // A rigid view rotation preserves the dot product with the clip-W axis.
+          const auto center = [](const auto& m, unsigned axis) {
+            const float w2 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+            return (m[axis] * m[3] + m[4 + axis] * m[7] + m[8 + axis] * m[11]) / w2;
+          };
+          for (const auto& frame : hatintime::projection_jitter::CopyFrameHistory()) {
+            if (!frame.generation || projection_generation - frame.generation > 1
+                || frame.width != capture->view_width || frame.height != capture->view_height) continue;
+            const float x = (center(gpu, 0) - center(frame.unjittered_projection, 0)) * (0.5f * frame.width);
+            const float y = (center(gpu, 1) - center(frame.unjittered_projection, 1)) * (-0.5f * frame.height);
+            if (std::abs(x - frame.jitter_pixels_x) <= 0.001f && std::abs(y - frame.jitter_pixels_y) <= 0.001f) {
+              if (capture->scene_projection) {
+                capture->scene_projection.reset();
+                break;
+              }
+              capture->scene_projection = frame;
+            }
+          }
+        }
+      }
+    }
+    const auto hash = renodx::utils::state::GetCurrentShaderHash(list, reshade::api::pipeline_stage::pixel_shader);
+    if (hash == 0xA49E8882 || hash == 0x6B42306E) {
+      capture->final_inputs = {};
+      auto* host = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
+      Microsoft::WRL::ComPtr<IDirect3DSurface9> scene, packed_velocity;
+      D3DSURFACE_DESC scene_desc{}, velocity_desc{};
+      std::array<float, 4> depth_constants{}, velocity_scale{};
+      std::array<float, 16> previous_transform{};
+      const auto input_result = [&]() -> HRESULT {
+        if (uploads.device != device || uploads.mapped || !uploads.stride || count != (indexed ? 6u : 3u)
+            || uploads.vertices.size != (indexed ? 4ULL : 3ULL) * uploads.stride) return S_FALSE;
+        if (indexed) {
+          if (!uploads.indexes_bound || uploads.indexes.size != 6 * sizeof(uint16_t)) return S_FALSE;
+          for (size_t i = 0; i < uploads.indexes.size; i += 2) {
+            if (uploads.indexes.bytes[i] >= 4 || uploads.indexes.bytes[i + 1] != 0) return S_FALSE;
+          }
+        }
+        const auto surface = [host](DWORD slot, IDirect3DSurface9** result, D3DSURFACE_DESC* desc) -> HRESULT {
+          Microsoft::WRL::ComPtr<IDirect3DBaseTexture9> bound;
+          HRESULT hr = host->GetTexture(slot, &bound);
+          if (FAILED(hr)) return hr;
+          if (!bound || bound->GetType() != D3DRTYPE_TEXTURE) return S_FALSE;
+          auto* texture = static_cast<IDirect3DTexture9*>(bound.Get());
+          hr = texture->GetLevelDesc(0, desc);
+          if (FAILED(hr)) return hr;
+          return texture->GetSurfaceLevel(0, result);
+        };
+        HRESULT hr = surface(0, scene.GetAddressOf(), &scene_desc);
+        if (hr != S_OK) return hr;
+        hr = surface(1, packed_velocity.GetAddressOf(), &velocity_desc);
+        if (hr != S_OK) return hr;
+        if (!capture->view_width || !capture->view_height || capture->view_width > scene_desc.Width
+            || capture->view_height > scene_desc.Height || scene_desc.Width != velocity_desc.Width
+            || scene_desc.Height != velocity_desc.Height || scene.Get() == packed_velocity.Get()) return S_FALSE;
+        hr = host->GetPixelShaderConstantF(2, depth_constants.data(), 1);
+        if (FAILED(hr)) return hr;
+        hr = host->GetPixelShaderConstantF(47, previous_transform.data(), 4);
+        if (FAILED(hr)) return hr;
+        hr = host->GetPixelShaderConstantF(hash == 0x6B42306E ? 52 : 54, velocity_scale.data(), 1);
+        if (FAILED(hr)) return hr;
+        if (!std::isfinite(depth_constants[0]) || !std::isfinite(depth_constants[1])
+            || !std::ranges::all_of(previous_transform, [](float value) { return std::isfinite(value); })
+            || !std::isfinite(velocity_scale[0]) || !std::isfinite(velocity_scale[1])
+            || velocity_scale[0] == 0.f || velocity_scale[1] == 0.f) return S_FALSE;
+        if (!capture->dense_shader) {
+          hr = host->CreatePixelShader(reinterpret_cast<const DWORD*>(__dense_motion_pixel_shader.data()), &capture->dense_shader);
+          if (FAILED(hr)) return hr;
+        }
+        if (!capture->dense_motion || capture->width != scene_desc.Width || capture->height != scene_desc.Height) {
+          Microsoft::WRL::ComPtr<IDirect3DTexture9> texture;
+          hr = host->CreateTexture(scene_desc.Width, scene_desc.Height, 1, D3DUSAGE_RENDERTARGET,
+                                   D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &texture, nullptr);
+          if (FAILED(hr)) return hr;
+          Microsoft::WRL::ComPtr<IDirect3DSurface9> target;
+          hr = texture->GetSurfaceLevel(0, &target);
+          if (FAILED(hr)) return hr;
+          capture->ReleaseMotion(device);
+          capture->dense_texture = std::move(texture);
+          capture->dense_motion = std::move(target);
+          // For a linear D3D9 texture SRV the view handle is the texture itself.
+          const reshade::api::resource_view view{reinterpret_cast<uintptr_t>(capture->dense_texture.Get())};
+          const auto resource = device->get_resource_from_view(view);
+          renodx::utils::resource::OnInitResource(device, device->get_resource_desc(resource), nullptr,
+                                                  reshade::api::resource_usage::general, resource);
+          renodx::utils::resource::OnInitResourceView(device, resource, reshade::api::resource_usage::shader_resource,
+                                                      device->get_resource_view_desc(view), view);
+          renodx::utils::log::i("Hat DLAA: dense motion SRV=", static_cast<void*>(capture->dense_texture.Get()));
+          capture->width = scene_desc.Width;
+          capture->height = scene_desc.Height;
+        }
+        auto caller = renodx::utils::state::GetSnapshot(list);
+        if (!caller || caller->GetPrimitiveTopology() != reshade::api::primitive_topology::triangle_list) return S_FALSE;
+        for (uint32_t slot = 1; slot < 4; ++slot) {
+          if (caller->GetRenderTarget(slot).handle) return S_FALSE;
+        }
+        Microsoft::WRL::ComPtr<IDirect3DSurface9> previous_target, previous_depth;
+        hr = host->GetRenderTarget(0, &previous_target);
+        if (FAILED(hr)) return hr;
+        hr = host->GetDepthStencilSurface(&previous_depth);
+        if (FAILED(hr) && hr != D3DERR_NOTFOUND) return hr;
+        Microsoft::WRL::ComPtr<IDirect3DStateBlock9> native_state;
+        hr = host->CreateStateBlock(D3DSBT_ALL, &native_state);
+        if (FAILED(hr)) return hr;
+        const auto draw_motion = [&]() -> HRESULT {
+          HRESULT result = host->SetDepthStencilSurface(nullptr);
+          if (FAILED(result)) return result;
+          result = host->SetRenderTarget(0, capture->dense_motion.Get());
+          if (FAILED(result)) return result;
+          const D3DVIEWPORT9 viewport{0, 0, capture->view_width, capture->view_height, 0.f, 1.f};
+          result = host->SetViewport(&viewport);
+          if (FAILED(result)) return result;
+          for (auto state : {D3DRS_SCISSORTESTENABLE, D3DRS_ALPHATESTENABLE, D3DRS_ZENABLE, D3DRS_ZWRITEENABLE,
+                             D3DRS_STENCILENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_SRGBWRITEENABLE}) {
+            result = host->SetRenderState(state, FALSE);
+            if (FAILED(result)) return result;
+          }
+          result = host->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
+          if (FAILED(result)) return result;
+          result = host->SetPixelShader(capture->dense_shader.Get());
+          if (FAILED(result)) return result;
+          Microsoft::WRL::ComPtr<IDirect3DTexture9> packed_texture;
+          result = packed_velocity->GetContainer(IID_PPV_ARGS(&packed_texture));
+          if (FAILED(result)) return result;
+          const bool use_raw = capture->raw_written && packed_texture.Get() == capture->packed_target.Get();
+          result = host->SetTexture(2, use_raw ? capture->raw_velocity.Get() : nullptr);
+          if (FAILED(result)) return result;
+          for (DWORD slot : {1u, 2u}) {
+            for (auto filter : {D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER}) {
+              result = host->SetSamplerState(slot, filter, D3DTEXF_POINT);
+              if (FAILED(result)) return result;
+            }
+            result = host->SetSamplerState(slot, D3DSAMP_SRGBTEXTURE, FALSE);
+            if (FAILED(result)) return result;
+          }
+          result = host->SetPixelShaderConstantF(54, velocity_scale.data(), 1);
+          if (FAILED(result)) return result;
+          float size_and_raw_available[8] = {float(capture->view_width), float(capture->view_height), 1.f / scene_desc.Width, 1.f / scene_desc.Height, use_raw ? 1.f : 0.f};
+          if (capture->scene_projection) {
+            size_and_raw_available[5] = capture->scene_projection->jitter_pixels_x;
+            size_and_raw_available[6] = capture->scene_projection->jitter_pixels_y;
+          }
+          result = host->SetPixelShaderConstantF(56, size_and_raw_available, 2);
+          if (FAILED(result)) return result;
+          if (indexed) return host->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, 4, 2, uploads.indexes.bytes.data(),
+                                                            D3DFMT_INDEX16, uploads.vertices.bytes.data(), uploads.stride);
+          return host->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, uploads.vertices.bytes.data(), uploads.stride);
+        }();
+        // D3DSBT_ALL does not include render targets or the depth-stencil surface.
+        const HRESULT target_hr = host->SetRenderTarget(0, previous_target.Get());
+        const HRESULT depth_hr = host->SetDepthStencilSurface(previous_depth.Get());
+        hr = native_state->Apply();
+        if (FAILED(target_hr)) return target_hr;
+        if (FAILED(depth_hr)) return depth_hr;
+        if (FAILED(hr)) return hr;
+        return draw_motion;
+      }();
+      if (capture->last_input_result != input_result) {
+        capture->last_input_result = input_result;
+        renodx::utils::log::i("Hat DLAA: packed-input dense motion draw hr=", input_result,
+                              " dimensions=", scene_desc.Width, "x", scene_desc.Height);
+      }
+      if (hash == 0xA49E8882 && capture->last_reported_count != capture->passes.size()) {
+        capture->last_reported_count = capture->passes.size();
+        renodx::utils::log::i("Hat DLAA: standard DOF passes captured before motion blur: ", capture->passes.size(), "/8");
+      }
+      capture->supported_path_this_frame = input_result == S_OK && ((hash == 0xA49E8882 && capture->passes.size() == 8)
+          || (hash == 0x6B42306E && capture->passes.size() == 2));
+      if (input_result == S_OK) {
+        if (dlaa_setting == 1.f && capture->supported_path_this_frame && capture->scene_projection
+            && capture->scene_projection->width == capture->view_width && capture->scene_projection->height == capture->view_height
+            && capture->last_attempt != projection_generation && dlaa_model_setting >= 0.f && dlaa_model_setting <= 4.f) {
+          const std::unique_lock lock(reconstruction_mutex);
+          if (reconstruction) {
+            capture->last_attempt = projection_generation;
+            NVSDK_NGX_Result ngx = NVSDK_NGX_Result_FAIL_NotInitialized;
+            const auto hr = reconstruction->EvaluateFrame(host, scene.Get(), capture->dense_motion.Get(), scene_desc, capture->view_width, capture->view_height,
+                {__extract_scene_depth_dx12.data(), __extract_scene_depth_dx12.size()}, static_cast<unsigned>(dlaa_model_setting),
+                projection_generation, capture->scene_projection->jitter_pixels_x, capture->scene_projection->jitter_pixels_y, false, &ngx);
+            if (capture->last_evaluation != std::pair{hr, ngx}) {
+              capture->last_evaluation = std::pair{hr, ngx};
+              renodx::utils::log::i("Hat DLAA: evaluation/copyback hr=", hr, " NGX=", static_cast<unsigned>(ngx), " generation=", projection_generation);
+            }
+            if (hr == S_OK && NVSDK_NGX_SUCCEED(ngx)) {
+              HRESULT replay = S_OK;
+              if (!capture->dof_depth_shader) {
+                replay = host->CreatePixelShader(reinterpret_cast<const DWORD*>(__dof_depth_jitter_compensation.data()), &capture->dof_depth_shader);
+              }
+              if (SUCCEEDED(replay)) {
+                replay = capture->Replay(list, hash, reconstruction->frame.resolved.Get(), capture->dof_depth_shader.Get(),
+                    {capture->scene_projection->jitter_pixels_x / scene_desc.Width, capture->scene_projection->jitter_pixels_y / scene_desc.Height, 0.f, 0.f});
+              }
+              if (capture->last_replay != replay) {
+                capture->last_replay = replay;
+                renodx::utils::log::i("Hat DLAA: DOF replay hr=", replay, " generation=", projection_generation);
+              }
+              if (replay == S_OK) {
+                Microsoft::WRL::ComPtr<IDirect3DSurface9> output;
+                auto& inputs = capture->final_inputs;
+                inputs.final_hash = hash == 0x6B42306E ? 0x308A823E : 0xE9ADC9F0;
+                if (SUCCEEDED(host->GetRenderTarget(0, &output)) && SUCCEEDED(output->GetContainer(IID_PPV_ARGS(&inputs.motion_output)))
+                    && SUCCEEDED(scene->GetContainer(IID_PPV_ARGS(&inputs.scene)))) inputs.resolved = reconstruction->frame.resolved;
+              }
+            }
+          }
+        }
+        const unsigned state = capture->scene_projection ? unsigned(projection_generation - capture->scene_projection->generation)
+                                                        : capture->saw_scene_shader ? 2u : 3u;
+        if (!capture->reported_projection_states[state]) {
+          capture->reported_projection_states[state] = true;
+          constexpr std::array reasons = {"current jitter matched", "preceding jitter matched", "no unique jitter match", "no eligible scene draw"};
+          renodx::utils::log::i("Hat DLAA: ", reasons[state], " at motion generation=", projection_generation);
+        }
+      }
+      capture->passes.clear();
+    } else {
+      if (capture->final_inputs.resolved && capture->final_inputs.motion_output) {
+        auto& inputs = capture->final_inputs;
+        auto* host = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
+        Microsoft::WRL::ComPtr<IDirect3DBaseTexture9> source;
+        Microsoft::WRL::ComPtr<IDirect3DSurface9> output;
+        if (hash == 0x09770847 && SUCCEEDED(host->GetTexture(0, &source)) && source.Get() == inputs.motion_output.Get()
+            && SUCCEEDED(host->GetRenderTarget(0, &output))) output->GetContainer(IID_PPV_ARGS(&inputs.transferred));
+        inputs.motion_output.Reset();
+      }
+      capture->Capture(list, hash, count, indexed,
+                       device == uploads.device && !uploads.mapped ? uploads.stride : 0,
+                       std::span(uploads.vertices.bytes).first(uploads.vertices.size),
+                       std::span(uploads.indexes.bytes).first(indexed && uploads.indexes_bound ? uploads.indexes.size : 0));
+    }
+  }
+  uploads = {};
+}
+
+bool OnGeometryDraw(reshade::api::command_list* list, uint32_t count, uint32_t instances, uint32_t first, uint32_t instance) {
+  auto* device = list->get_device();
+  // The post-draw callback replays this UP draw even when reconstruction is Off.
+  if (device == uploads.device && instances == 1 && !first && !instance && count && uploads.stride && !uploads.mapped
+      && uploads.vertices.size == uint64_t(count) * uploads.stride) {
+    const auto hash = renodx::utils::state::GetCurrentShaderHash(list, reshade::api::pipeline_stage::pixel_shader);
+    auto* capture = device->get_private_data<DofCapture>();
+    if (capture && (hash == 0xE9ADC9F0 || hash == 0x308A823E)) {
+      auto* host = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
+      const HRESULT hr = host->SetStreamSource(0, reinterpret_cast<IDirect3DVertexBuffer9*>(uploads.vertices.resource.handle), 0, uploads.stride);
+      capture->final_up_stream = SUCCEEDED(hr);
+      if (FAILED(hr)) renodx::utils::log::e("Hat DLAA: failed to bind final draw vertex stream hr=", hr);
+    }
+  }
+  if (dlaa_setting != 1.f) {
+    uploads = {};
+    return false;
+  }
+  CaptureGeometry(list, false, instances == 1 && !first && !instance ? count : 0);
+  return false;
+}
+
+bool OnGeometryDrawIndexed(reshade::api::command_list* list, uint32_t count, uint32_t instances, uint32_t first, int32_t base, uint32_t instance) {
+  if (dlaa_setting != 1.f) {
+    uploads = {};
+    return false;
+  }
+  CaptureGeometry(list, true, instances == 1 && !first && !base && !instance ? count : 0);
+  auto* device = list->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d9 || instances != 1 || instance != 0) return false;
+  const auto hash = renodx::utils::state::GetCurrentShaderHash(list, reshade::api::pipeline_stage::pixel_shader);
+  switch (hash) {
+    case 0x62615462: case 0x60F58523: case 0x265A7A65: case 0xEB6FA79C:
+    case 0x84B9B64E: case 0x4DEB9709: case 0x23026043: case 0x386E9AF3: break;
+    default: return false;
+  }
+  auto* capture = device->get_private_data<DofCapture>();
+  if (!capture) return false;
+  auto* host = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
+  Microsoft::WRL::ComPtr<IDirect3DSurface9> packed_surface, occupied;
+  Microsoft::WRL::ComPtr<IDirect3DTexture9> packed;
+  Microsoft::WRL::ComPtr<IDirect3DPixelShader9> original;
+  D3DSURFACE_DESC desc{};
+  DWORD blend = 0, mask = 0;
+  bool drawn = false;
+  const HRESULT hr = [&]() -> HRESULT {
+    HRESULT result = host->GetRenderTarget(0, &packed_surface);
+    if (FAILED(result)) return result;
+    result = packed_surface->GetDesc(&desc);
+    if (FAILED(result)) return result;
+    if (desc.Format != D3DFMT_A8R8G8B8 || desc.MultiSampleType != D3DMULTISAMPLE_NONE) return S_FALSE;
+    result = packed_surface->GetContainer(IID_PPV_ARGS(&packed));
+    if (FAILED(result)) return result;
+    result = host->GetRenderTarget(1, &occupied);
+    if (result != D3DERR_NOTFOUND) return SUCCEEDED(result) ? S_FALSE : result;
+    result = host->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
+    if (FAILED(result) || blend) return FAILED(result) ? result : S_FALSE;
+    result = host->GetRenderState(D3DRS_COLORWRITEENABLE1, &mask);
+    if (FAILED(result)) return result;
+    result = host->GetPixelShader(&original);
+    if (FAILED(result) || !original) return FAILED(result) ? result : S_FALSE;
+    const auto snapshot = renodx::utils::state::GetSnapshot(list);
+    if (!snapshot || snapshot->GetPrimitiveTopology() != reshade::api::primitive_topology::triangle_list || !count || count % 3) return S_FALSE;
+    Microsoft::WRL::ComPtr<IDirect3DVertexBuffer9> vertices;
+    UINT offset = 0, stride = 0;
+    result = host->GetStreamSource(0, &vertices, &offset, &stride);
+    if (FAILED(result) || !vertices || !stride || base < 0) return FAILED(result) ? result : S_FALSE;
+    D3DVERTEXBUFFER_DESC vb{};
+    result = vertices->GetDesc(&vb);
+    if (FAILED(result)) return result;
+    if (offset >= vb.Size || UINT(base) >= (vb.Size - offset) / stride) return S_FALSE;
+    D3DVIEWPORT9 viewport{};
+    result = host->GetViewport(&viewport);
+    if (FAILED(result)) return result;
+    auto& shader = capture->velocity_mrt[hash];
+    if (!shader) {
+      UINT bytes = 0;
+      result = original->GetFunction(nullptr, &bytes);
+      if (FAILED(result)) return result;
+      if (bytes < 16 * sizeof(DWORD) || bytes % sizeof(DWORD)) return D3DERR_INVALIDCALL;
+      std::vector<DWORD> code(bytes / sizeof(DWORD));
+      result = original->GetFunction(code.data(), &bytes);
+      if (FAILED(result)) return result;
+      // These eight producers keep unnormalized XY in r0 until their final CMP, MAD, MOV.
+      // Add a second output before the CMP; retain all material kills and the packed oC0.
+      auto tail = code.end() - 14;
+      if (code.front() != D3DPS_VERSION(3, 0) || tail[0] != 0x04000058 || tail[1] != 0x80230000
+          || tail[3] != 0x80E40000 || tail[5] != 0x04000004 || tail[6] != 0x80230800
+          || tail[7] != 0x80E40000 || tail[8] != tail[9] || tail[10] != 0x02000001
+          || tail[11] != 0x800C0800 || tail[13] != D3DSIO_END) return D3DERR_INVALIDCALL;
+      const DWORD half = tail[8];
+      code.insert(tail, {0x02000001, 0x80030801, 0x80E40000,  // mov oC1.xy, r0
+                         0x03000002, 0x800C0801, half, half}); // add oC1.zw, half, half
+      if (hash == 0x62615462) {
+        // The rigid producer retains current projection jitter after its blur scale is decoded.
+        code.insert(code.end() - 14, {0x02000001, 0x80040801, 0xA00000DF});
+        code.insert(code.begin() + 1, {0x05000051, 0xA00F00DF, 0x40400000, 0, 0, 0});
+      } else if (hash == 0x23026043) {
+        // Save signed displacement before the character material scales it for motion blur.
+        constexpr DWORD scale_mul[] = {0x03000005, 0x802F0000, 0x80E40000, 0xA0E40012};
+        auto at = std::search(code.begin(), code.end(), std::begin(scale_mul), std::end(scale_mul));
+        if (at == code.end()) return D3DERR_INVALIDCALL;
+        code.insert(at, {0x03000002, 0x8003001F, 0x80E40000, 0x80EE0000,
+                         0x03000009, 0x8004001F, 0xA0E40012, 0xA0E40012});
+        // When scale is zero, publish unscaled XY with tag 2; otherwise retain scaled XY and tag 1.
+        code.insert(code.end() - 14, {0x04000058, 0x80030801, 0x81AA001F, 0x80E4001F, 0x80E40000,
+                                     0x04000058, 0x80040801, 0x81AA001F, 0xA00000DF, 0xA05500DF});
+        code.insert(code.begin() + 1, {0x05000051, 0xA00F00DF, 0x40000000, 0x3F800000, 0, 0});
+      }
+      result = host->CreatePixelShader(code.data(), &shader);
+      if (FAILED(result)) return result;
+    }
+    if (capture->packed_target.Get() != packed.Get()) {
+      Microsoft::WRL::ComPtr<IDirect3DTexture9> texture;
+      Microsoft::WRL::ComPtr<IDirect3DSurface9> target;
+      result = host->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &texture, nullptr);
+      if (FAILED(result)) return result;
+      result = texture->GetSurfaceLevel(0, &target);
+      if (FAILED(result)) return result;
+      capture->raw_velocity = std::move(texture);
+      capture->raw_target = std::move(target);
+      capture->packed_target = packed;
+      capture->raw_written = false;
+      capture->final_inputs = {};
+    }
+    if (!capture->raw_written) {
+      result = host->ColorFill(capture->raw_target.Get(), nullptr, 0);
+      if (FAILED(result)) return result;
+    }
+    result = host->SetRenderTarget(1, capture->raw_target.Get());
+    if (FAILED(result)) return result;
+    result = host->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xf);
+    if (SUCCEEDED(result)) result = host->SetViewport(&viewport);
+    if (SUCCEEDED(result)) result = host->SetPixelShader(shader.Get());
+    if (SUCCEEDED(result)) {
+      result = host->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, base, 0, (vb.Size - offset) / stride - UINT(base), first, count / 3);
+      drawn = SUCCEEDED(result);
+      if (drawn) capture->raw_written = true;
+    }
+    const HRESULT restore_shader = host->SetPixelShader(original.Get());
+    const HRESULT restore_mask = host->SetRenderState(D3DRS_COLORWRITEENABLE1, mask);
+    const HRESULT restore_target = host->SetRenderTarget(1, nullptr);
+    const HRESULT restore_viewport = host->SetViewport(&viewport);
+    if (FAILED(restore_shader)) return restore_shader;
+    if (FAILED(restore_mask)) return restore_mask;
+    if (FAILED(restore_viewport)) return restore_viewport;
+    return FAILED(restore_target) ? restore_target : result;
+  }();
+  if (capture->raw_result != hr) {
+    capture->raw_result = hr;
+    if (FAILED(hr)) renodx::utils::log::e("Hat raw velocity MRT failed: ", hr);
+    else renodx::utils::log::i("Hat raw velocity MRT draw: hr=", hr, " producer=", hash);
+  }
+  return drawn;
+}
+
+void OnReconstructionDeviceCreated(reshade::api::device*, ID3D12Device* device) {
+  const std::unique_lock lock(reconstruction_mutex);
+  const auto result = reconstruction.emplace().Initialize(device, renodx::utils::path::GetExecutableBasePath().c_str());
+  reconstruction_available.store(NVSDK_NGX_SUCCEED(result), std::memory_order_relaxed);
+  if (NVSDK_NGX_FAILED(result)) {
+    renodx::utils::log::e("Hat DLAA: NGX initialization failed: ", static_cast<unsigned int>(result));
+  }
+}
+
+void OnReconstructionDeviceDestroy() {
+  const std::unique_lock lock(reconstruction_mutex);
+  reconstruction_available.store(false, std::memory_order_relaxed);
+  if (!reconstruction) return;
+  const auto result = reconstruction->Shutdown();
+  if (NVSDK_NGX_FAILED(result)) {
+    renodx::utils::log::e("Hat DLAA: NGX shutdown failed: ", static_cast<unsigned int>(result));
+  }
+  reconstruction.reset();
+}
+#endif
 
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
@@ -538,6 +1065,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           }
         }
 
+#ifdef _WIN64
+        auto dlaa_settings = renodx::mods::dlss::reconstruction::CreateDlaaSettings(&dlaa_setting, &dlaa_model_setting);
+        settings.insert(settings.end(), dlaa_settings.begin(), dlaa_settings.end());
+#endif
         initialized = true;
       }
 
@@ -545,7 +1076,155 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+#ifdef _WIN64
+  const auto init_capture = +[](reshade::api::device* device) {
+    if (device->get_api() == reshade::api::device_api::d3d9) {
+      device->create_private_data<DofCapture>();
+      (void)hatintime::projection_jitter::TryAttach();
+    }
+  };
+  const auto destroy_capture = +[](reshade::api::device* device) {
+    if (device->get_api() == reshade::api::device_api::d3d9) {
+      if (auto* capture = device->get_private_data<DofCapture>()) capture->ReleaseMotion(device);
+      device->destroy_private_data<DofCapture>();
+    }
+    if (uploads.device == device) uploads = {};
+  };
+  const auto end_frame = +[](reshade::api::command_queue* queue, reshade::api::swapchain* chain, const reshade::api::rect* src, const reshade::api::rect* dst, uint32_t, const reshade::api::rect*) {
+    auto* device = queue->get_device();
+    if (device->get_api() != reshade::api::device_api::d3d9) return;
+    if (auto* capture = device->get_private_data<DofCapture>()) {
+      if (!src) {
+        const auto desc = device->get_resource_desc(chain->get_current_back_buffer());
+        capture->view_width = desc.texture.width;
+        capture->view_height = desc.texture.height;
+      } else if (!dst && !src->left && !src->top && src->right > 0 && src->bottom > 0) {
+        capture->view_width = src->right;
+        capture->view_height = src->bottom;
+      } else {
+        capture->view_width = capture->view_height = 0;
+      }
+      hatintime::projection_jitter::SetRenderSize(capture->view_width, capture->view_height);
+      capture->passes.clear();
+      capture->raw_written = false;
+      capture->scene_projection.reset();
+      capture->final_inputs = {};
+      previous_reconstruction_path.store(std::exchange(capture->supported_path_this_frame, false), std::memory_order_relaxed);
+      capture->saw_scene_shader = false;
+      hatintime::projection_jitter::SetFrameGeneration(projection_generation++);
+    }
+    if (uploads.device == device) uploads = {};
+  };
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+      auto& gameplay_shader = custom_shaders[0x308A823E];
+      gameplay_shader.crc32 = 0x308A823E;
+      gameplay_shader.on_replace = [](reshade::api::command_list*) { return false; };
+      for (auto hash : {0xE9ADC9F0u, 0x308A823Eu}) {
+      auto& final_shader = custom_shaders.at(hash);
+      final_shader.on_draw = [hash](reshade::api::command_list* list) {
+        auto* device = list->get_device();
+        if (device->get_api() != reshade::api::device_api::d3d9) return true;
+        auto* capture = device->get_private_data<DofCapture>();
+        if (!capture || capture->final_inputs.final_hash != hash || !capture->final_inputs.transferred || !capture->final_inputs.resolved || dlaa_setting != 1.f) return true;
+        auto* host = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
+        Microsoft::WRL::ComPtr<IDirect3DBaseTexture9> scene, filtered;
+        if (SUCCEEDED(host->GetTexture(0, &scene)) && scene.Get() == capture->final_inputs.scene.Get()
+            && SUCCEEDED(host->GetTexture(hash == 0x308A823E ? 4 : 3, &filtered)) && filtered.Get() == capture->final_inputs.transferred.Get()
+            && SUCCEEDED(host->SetTexture(0, capture->final_inputs.resolved.Get()))) capture->restore_scene = std::move(scene);
+        return true;
+      };
+      final_shader.on_drawn = [](reshade::api::command_list* list) {
+        auto* device = list->get_device();
+        if (device->get_api() != reshade::api::device_api::d3d9) return;
+        auto* capture = device->get_private_data<DofCapture>();
+        if (!capture) return;
+        auto* host = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
+        if (capture->final_up_stream) {
+          const HRESULT clear = host->SetStreamSource(0, nullptr, 0, 0);
+          if (FAILED(clear)) renodx::utils::log::e("Hat DLAA: failed to clear UP stream hr=", clear);
+          capture->final_up_stream = false;
+        }
+        if (!capture->restore_scene) return;
+        const HRESULT hr = host->SetTexture(0, capture->restore_scene.Get());
+        capture->restore_scene.Reset();
+        capture->final_inputs = {};
+        if (FAILED(hr)) renodx::utils::log::e("Hat DLAA: failed to restore final scene texture hr=", hr);
+      };
+      }
+      renodx::utils::state::use_snapshot = true;
+      renodx::mods::swapchain::v2::RequireOutputDevice(reshade::api::device_api::d3d9, reshade::api::device_api::d3d12, false);
+  } else if (fdw_reason == DLL_PROCESS_DETACH) {
+    renodx::utils::device_proxy::UnregisterD3D12DeviceCreatedCallback(OnReconstructionDeviceCreated);
+    renodx::utils::device_proxy::UnregisterBeforeDestroyCallback(OnReconstructionDeviceDestroy);
+    OnReconstructionDeviceDestroy();
+  }
+  if (fdw_reason == DLL_PROCESS_ATTACH || fdw_reason == DLL_PROCESS_DETACH) {
+    hatintime::projection_jitter::Use(fdw_reason, lpv_reserved, {
+        .is_temporal_processing_enabled = +[] { return dlaa_setting == 1.f; },
+        .is_jitter_enabled = +[] { return dlaa_setting == 1.f && reconstruction_available.load(std::memory_order_relaxed)
+                                         && previous_reconstruction_path.load(std::memory_order_relaxed); },
+    });
+    const auto event = [&]<reshade::addon_event E>(auto callback) {
+      if (fdw_reason == DLL_PROCESS_ATTACH) reshade::register_event<E>(callback);
+      else reshade::unregister_event<E>(callback);
+    };
+    event.operator()<reshade::addon_event::init_device>(init_capture);
+    event.operator()<reshade::addon_event::destroy_device>(destroy_capture);
+    event.operator()<reshade::addon_event::destroy_command_queue>(+[](reshade::api::command_queue* queue) {
+      auto* device = queue->get_device();
+      if (device->get_api() != reshade::api::device_api::d3d9) return;
+      const std::unique_lock lock(reconstruction_mutex);
+      if (!reconstruction) return;
+      auto& frame = reconstruction->frame;
+      if (reinterpret_cast<uintptr_t>(frame.host_device) != device->get_native()) return;
+      // D3D9 fires this event before Reset. Release DEFAULT-pool references even for a same-size reset;
+      // the modern allocations remain owned until EvaluateFrame checks the D3D12 fence.
+      frame.host_device = nullptr;
+      frame.ready.Reset();
+      frame.resolved.Reset();
+      frame.color.host.Reset();
+      frame.motion.host.Reset();
+      frame.copyback.host.Reset();
+      reconstruction->last_resolved_frame.reset();
+    });
+    event.operator()<reshade::addon_event::destroy_swapchain>(+[](reshade::api::swapchain* chain, bool) {
+      auto* device = chain->get_device();
+      if (device->get_api() != reshade::api::device_api::d3d9) return;
+      if (auto* capture = device->get_private_data<DofCapture>()) {
+        capture->passes.clear();
+        capture->ReleaseMotion(device);
+        capture->width = capture->height = 0;
+        capture->view_width = capture->view_height = 0;
+        capture->supported_path_this_frame = false;
+        previous_reconstruction_path.store(false, std::memory_order_relaxed);
+        capture->final_inputs = {};
+        capture->restore_scene.Reset();
+        capture->scene_projection.reset();
+        capture->saw_scene_shader = false;
+        hatintime::projection_jitter::SetRenderSize(0, 0);
+        hatintime::projection_jitter::SetFrameGeneration(projection_generation++);
+        capture->packed_target.Reset();
+        capture->raw_target.Reset();
+        capture->raw_velocity.Reset();
+        capture->raw_written = false;
+      }
+    });
+    event.operator()<reshade::addon_event::map_buffer_region>(OnGeometryMap);
+    event.operator()<reshade::addon_event::unmap_buffer_region>(OnGeometryUnmap);
+    event.operator()<reshade::addon_event::bind_vertex_buffers>(OnGeometryVertices);
+    event.operator()<reshade::addon_event::bind_index_buffer>(OnGeometryIndexes);
+    event.operator()<reshade::addon_event::draw>(OnGeometryDraw);
+    event.operator()<reshade::addon_event::draw_indexed>(OnGeometryDrawIndexed);
+    event.operator()<reshade::addon_event::present>(end_frame);
+  }
+#endif
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
+#ifdef _WIN64
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    renodx::utils::device_proxy::RegisterD3D12DeviceCreatedCallback(OnReconstructionDeviceCreated);
+    renodx::utils::device_proxy::RegisterBeforeDestroyCallback(OnReconstructionDeviceDestroy);
+  }
+#endif
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
   if (fdw_reason == DLL_PROCESS_DETACH) reshade::unregister_addon(h_module);
