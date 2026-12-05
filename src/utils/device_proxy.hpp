@@ -176,6 +176,7 @@ static thread_local bool is_creating_proxy_swapchain = false;
 static thread_local bool is_testing_proxy_present = false;
 
 static IDXGISwapChain1* proxy_swap_chain = nullptr;
+static SIZE proxy_source_size = {};
 static reshade::api::color_space applied_proxy_color_space = reshade::api::color_space::unknown;
 static ID3D11Device* proxy_device = nullptr;
 static ID3D11DeviceContext* proxy_device_context = nullptr;
@@ -1426,6 +1427,7 @@ static IUnknown* GetDeviceProxy(const reshade::api::resource_desc& host_resource
     return nullptr;
   }
 
+  proxy_source_size = {static_cast<LONG>(sc_desc.Width), static_cast<LONG>(sc_desc.Height)};
   // Keep application composition and callbacks on the construction queue.
   // A middleware output runtime may use a separate worker/presentation queue;
   // its immediate list is not application-owned.
@@ -2982,6 +2984,8 @@ static void OnPresent(
       proxy_swap_chain->Present(0, DXGI_PRESENT_RESTART);
     }
 
+    proxy_source_size = {static_cast<LONG>(width), static_cast<LONG>(height)};
+
     {
       const std::unique_lock lock(proxy_resize.mutex);
       proxy_resize.last_width = width;
@@ -3201,6 +3205,26 @@ static void OnPresent(
     }
   }
   if (proxy_swap_chain == nullptr) return;
+  if (device->get_api() == reshade::api::device_api::d3d9) {
+    SIZE desired = {static_cast<LONG>(host_resource_desc.texture.width), static_cast<LONG>(host_resource_desc.texture.height)};
+    if (source_rect != nullptr && dest_rect == nullptr && source_rect->left == 0 && source_rect->top == 0) {
+      desired = {source_rect->right, source_rect->bottom};
+    }
+    if (desired.cx != proxy_source_size.cx || desired.cy != proxy_source_size.cy) {
+      IDXGISwapChain2* chain = nullptr;
+      HRESULT hr = proxy_swap_chain->QueryInterface(IID_PPV_ARGS(&chain));
+      if (SUCCEEDED(hr)) {
+        hr = chain->SetSourceSize(desired.cx, desired.cy);
+        chain->Release();
+      }
+      if (FAILED(hr)) {
+        log::e("utils::device_proxy::OnPresent(failed to apply source size ", desired.cx, "x", desired.cy, ", hr=", log::AsHex(hr), ")");
+        assert(SUCCEEDED(hr));
+        return;
+      }
+      proxy_source_size = desired;
+    }
+  }
 #ifndef NDEBUG
   static std::atomic_uint64_t diagnostic_present_count = 0;
   const auto diagnostic_frame = diagnostic_present_count.fetch_add(1, std::memory_order_relaxed);
