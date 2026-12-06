@@ -79,13 +79,13 @@ void main(
   uint3 SV_GroupThreadID : SV_GroupThreadID,
   uint SV_GroupIndex : SV_GroupIndex
 ) {
-  min16int _14 = min16int((uint)(SV_GroupThreadID.x));
-  min16int _16 = (min16uint)(_14) >> 1;
-  min16int _19 = (min16uint)(_14) >> 2;
-  min16int _22 = (min16uint)(_14) >> 3;
-  min16int _31 = ((min16int)(((min16int)(((min16int)(((min16int)(_14 & 1)) | ((min16uint)((min16int)(min16int((uint)(SV_GroupID.x))) << 4)))) | ((min16int)(_16 & 2)))) | ((min16int)(_19 & 4)))) | ((min16int)(_22 & 8));
-  min16int _36 = ((min16int)(((min16int)(((min16int)(((min16int)(_16 & 1)) | ((min16uint)((min16int)(min16int((uint)(SV_GroupID.y))) << 4)))) | ((min16int)(_19 & 2)))) | ((min16int)(_22 & 4)))) | ((min16int)(((min16int)((min16uint)(_14) >> 4)) & 8));
-  float4 _48 = GUIImage.SampleLevel(PointClamp, float2(((float((min16uint)_31) + 0.5f) * screenInverseSize.x), ((float((min16uint)_36) + 0.5f) * screenInverseSize.y)), 0.0f);
+  int _14 = int((uint)(SV_GroupThreadID.x));
+  int _16 = (uint)(_14) >> 1;
+  int _19 = (uint)(_14) >> 2;
+  int _22 = (uint)(_14) >> 3;
+  int _31 = ((int)(((int)(((int)(((int)(_14 & 1)) | ((uint)((int)(int((uint)(SV_GroupID.x))) << 4)))) | ((int)(_16 & 2)))) | ((int)(_19 & 4)))) | ((int)(_22 & 8));
+  int _36 = ((int)(((int)(((int)(((int)(_16 & 1)) | ((uint)((int)(int((uint)(SV_GroupID.y))) << 4)))) | ((int)(_19 & 2)))) | ((int)(_22 & 4)))) | ((int)(((int)((uint)(_14) >> 4)) & 8));
+  float4 _48 = GUIImage.SampleLevel(PointClamp, float2(((float((uint)_31) + 0.5f) * screenInverseSize.x), ((float((uint)_36) + 0.5f) * screenInverseSize.y)), 0.0f);
   float _69;
   float _70;
   float _71;
@@ -124,7 +124,7 @@ void main(
           } else {
             _83 = false;
           }
-          float3 _87 = RWResult.Load(int2(((int)(min16uint)(_31)), ((int)(min16uint)(_36))));
+          float3 _87 = RWResult.Load(int2(((int)(uint)(_31)), ((int)(uint)(_36))));
           float _101 = 1.0f / fConvertToLimitForOverlay;
           float _105 = 1.0f / fGammaForOverlay;
           float _112 = exp2(log2(_101 * max((_87.x - fLowerLimitForOverlay), 0.0f)) * _105);
@@ -196,7 +196,7 @@ void main(
               _198 = (((pow(_165, 0.4166666567325592f)) * 1.0549999475479126f) + -0.054999999701976776f);
             }
             if (CUSTOM_SHOW_UI != 0.f) {
-              RWResult[int2(((int)(min16uint)(_31)), ((int)(min16uint)(_36)))] = float3((((pow(_176, fGammaForOverlay))*fConvertToLimitForOverlay) + fLowerLimitForOverlay), (((pow(_187, fGammaForOverlay))*fConvertToLimitForOverlay) + fLowerLimitForOverlay), (((pow(_198, fGammaForOverlay))*fConvertToLimitForOverlay) + fLowerLimitForOverlay));
+              RWResult[int2(((int)(uint)(_31)), ((int)(uint)(_36)))] = float3((((pow(_176, fGammaForOverlay))*fConvertToLimitForOverlay) + fLowerLimitForOverlay), (((pow(_187, fGammaForOverlay))*fConvertToLimitForOverlay) + fLowerLimitForOverlay), (((pow(_198, fGammaForOverlay))*fConvertToLimitForOverlay) + fLowerLimitForOverlay));
             }
           } while (false);
         } while (false);

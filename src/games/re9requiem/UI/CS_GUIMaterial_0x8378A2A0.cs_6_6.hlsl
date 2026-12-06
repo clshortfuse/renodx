@@ -103,13 +103,13 @@ void main(
     uint3 SV_GroupID: SV_GroupID,
     uint3 SV_GroupThreadID: SV_GroupThreadID,
     uint SV_GroupIndex: SV_GroupIndex) {
-  min16int _14 = min16int((uint)(SV_GroupThreadID.x));
-  min16int _16 = (min16uint)(_14) >> 1;
-  min16int _19 = (min16uint)(_14) >> 2;
-  min16int _22 = (min16uint)(_14) >> 3;
-  min16int _31 = ((min16int)(((min16int)(((min16int)(((min16int)(_14 & 1)) | ((min16uint)((min16int)(min16int((uint)(SV_GroupID.x))) << 4)))) | ((min16int)(_16 & 2)))) | ((min16int)(_19 & 4)))) | ((min16int)(_22 & 8));
-  min16int _36 = ((min16int)(((min16int)(((min16int)(((min16int)(_16 & 1)) | ((min16uint)((min16int)(min16int((uint)(SV_GroupID.y))) << 4)))) | ((min16int)(_19 & 2)))) | ((min16int)(_22 & 4)))) | ((min16int)(((min16int)((min16uint)(_14) >> 4)) & 8));
-  float4 _48 = GUIImage.SampleLevel(PointClamp, float2(((float((min16uint)_31) + 0.5f) * screenInverseSize.x), ((float((min16uint)_36) + 0.5f) * screenInverseSize.y)), 0.0f);
+  int _14 = int((uint)(SV_GroupThreadID.x));
+  int _16 = (uint)(_14) >> 1;
+  int _19 = (uint)(_14) >> 2;
+  int _22 = (uint)(_14) >> 3;
+  int _31 = ((int)(((int)(((int)(((int)(_14 & 1)) | ((uint)((int)(int((uint)(SV_GroupID.x))) << 4)))) | ((int)(_16 & 2)))) | ((int)(_19 & 4)))) | ((int)(_22 & 8));
+  int _36 = ((int)(((int)(((int)(((int)(_16 & 1)) | ((uint)((int)(int((uint)(SV_GroupID.y))) << 4)))) | ((int)(_19 & 2)))) | ((int)(_22 & 4)))) | ((int)(((int)((uint)(_14) >> 4)) & 8));
+  float4 _48 = GUIImage.SampleLevel(PointClamp, float2(((float((uint)_31) + 0.5f) * screenInverseSize.x), ((float((uint)_36) + 0.5f) * screenInverseSize.y)), 0.0f);
 
 #if 1
   if (TONE_MAP_TYPE != 0.f) {
@@ -183,8 +183,8 @@ void main(
       do {
         [branch]
         if (_48.w == 1.0f) {
-          _324 = ((int)(min16uint)(_36));
-          _325 = ((int)(min16uint)(_31));
+          _324 = ((int)(uint)(_36));
+          _325 = ((int)(uint)(_31));
           _326 = _239;
           _327 = _240;
           _328 = _241;
@@ -195,8 +195,8 @@ void main(
             } else {
               _250 = false;
             }
-            int _251 = (int)(min16uint)(_31);
-            int _252 = (int)(min16uint)(_36);
+            int _251 = (int)(uint)(_31);
+            int _252 = (int)(uint)(_36);
             float3 _254 = RWResult.Load(int2(_251, _252));
             float _267 = exp2(log2(saturate(_254.x)) * 0.012683313339948654f);
             float _268 = exp2(log2(saturate(_254.y)) * 0.012683313339948654f);
