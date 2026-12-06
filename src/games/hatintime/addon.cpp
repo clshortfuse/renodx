@@ -1116,9 +1116,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     if (uploads.device == device) uploads = {};
   };
   if (fdw_reason == DLL_PROCESS_ATTACH) {
-      auto& gameplay_shader = custom_shaders[0x308A823E];
-      gameplay_shader.crc32 = 0x308A823E;
-      gameplay_shader.on_replace = [](reshade::api::command_list*) { return false; };
       for (auto hash : {0xE9ADC9F0u, 0x308A823Eu}) {
       auto& final_shader = custom_shaders.at(hash);
       final_shader.on_draw = [hash](reshade::api::command_list* list) {
