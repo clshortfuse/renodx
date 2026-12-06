@@ -8,3 +8,11 @@ with DLAA Off. Older runtimes are not supported for this addon configuration.
 DLAA is Off by default. On supported NVIDIA hardware, switch **NVIDIA DLAA**
 on or off in gameplay without restarting. Reconstruction runs at the active
 render resolution; it does not enable upscaling or frame generation.
+
+## Checking brightness in gameplay
+
+Start with **Game Brightness** and **UI Brightness** at their defaults of
+203 nits. With the HUD visible, change **Game Brightness**: the scene should
+change while the HUD stays fixed. Restore it to 203, then change **UI
+Brightness**: the HUD should change while the scene stays fixed. Text drawn
+as part of the scene follows **Game Brightness** instead.
