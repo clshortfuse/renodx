@@ -672,7 +672,8 @@ void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
   if (fg_startup_proxy) ResetFrameTransport();
   {
     const std::scoped_lock lock(published.mutex);
-    published.frame = {};
+    // A new swapchain can request inputs before the first resized scene is published.
+    published.frame = {.options = published.frame.options};
     published.source_device = nullptr;
     published.color.Reset();
     published.offered_color.Reset();
