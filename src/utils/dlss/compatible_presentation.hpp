@@ -61,6 +61,10 @@ inline HRESULT CreateDeviceProxyQueue(reshade::api::device* reshade_device, ID3D
 inline HRESULT CreateDeviceProxyFactory(IDXGIFactory2** factory) {
   if (!reshade_output_device) return E_UNEXPECTED;
   Microsoft::WRL::ComPtr<IDXGIFactory2> base;
+  if (!directx::Initialize()) {
+    log::e("Streamline: could not initialize DirectX in the output factory provider.");
+    return E_FAIL;
+  }
   const HRESULT result = directx::pCreateDXGIFactory1(IID_PPV_ARGS(&base));
   if (FAILED(result)) return result;
   Microsoft::WRL::ComPtr<IDXGIFactory2> adapter;
