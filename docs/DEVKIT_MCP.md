@@ -63,6 +63,13 @@ The exact MCP schema can evolve, but the current workflow is built around these 
 - `devkit_dump_resource_with_hash`
 - `devkit_set_resource_clone`
 
+`devkit_get_reconstruction_debug` lists providers on the selected device (or an explicit `deviceIndex`). No providers means none are registered on that device. For a registered provider, `publicationSequence` distinguishes two cases:
+
+- **Zero:** the provider has not published yet.
+- **Nonzero:** `resources` describes the latest publication. An empty list means the provider published no valid inputs. Each entry identifies a resource by tag, name, handle, and frame index.
+
+The handles identify resources at publication time. Reading them does not retain a texture or prove SDK evaluation.
+
 Use `devkit_get_snapshot_graph` for a Mermaid overview of the capture. To follow one resource, pass its resource handle to `devkit_get_resource_history`, then use a returned draw index with `devkit_get_draw`. A captured binding is not proof that a shader accessed a pixel. See the [snapshot tool reference](../src/addons/devkit/mcp/README.md) for graph filters and history pagination.
 
 To include Streamline v2 resource-tag calls in D3D12 snapshots, set `HookNVNGXAndStreamline=1` under `[renodx-dev]` in `ReShade.ini` before starting the application. Draw summaries include `vendorEvent` only for calls attributed to the selected device's command lists. `frame` is null for unframed calls. A tag records what the application submitted to Streamline, not whether Streamline evaluated a feature or the GPU executed the command list.
@@ -206,8 +213,6 @@ Example:
 ```powershell
 bin\cmd_Decompiler.exe --decompile tmp\road96\original\0x1561F9BA.cso
 ```
-
-`devkit_get_reconstruction_debug` reads the latest input publication for the selected device (or an explicit `deviceIndex`). Each provider reports its key, publication sequence, and resources with a tag, name, handle, and frame index. An empty provider list means no producer is registered on that device; an empty resource list means the producer published no valid inputs. Handles identify resources at publication time, not retained textures or proof of SDK evaluation.
 
 ## 8. Live shader iteration
 
