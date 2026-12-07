@@ -216,12 +216,15 @@ struct UIComposition {
     }
   }
 
+  // Both textures belong to cmd_list's device. On a separate output device,
+  // the caller owns import, synchronization, and a non-predicated command list.
   [[nodiscard]] bool ExtractAlpha(reshade::api::command_list* cmd_list,
                                   reshade::api::resource source,
                                   reshade::api::resource destination) {
     active = false;
     auto* output_device = cmd_list->get_device();
-    assert(output_device == device);
+    const bool uses_predication = output_device->get_api() == reshade::api::device_api::d3d11;
+    assert(uses_predication || output_device->get_api() == reshade::api::device_api::d3d12);
     if (extract_device != output_device || extract_source != source || extract_destination != destination) {
       if (extract_device != nullptr) {
         extract_pass.DestroyAll(extract_device);
@@ -241,11 +244,16 @@ struct UIComposition {
     }
     Microsoft::WRL::ComPtr<ID3D11Predicate> predicate;
     BOOL predicate_value = FALSE;
-    auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));
-    context->GetPredication(&predicate, &predicate_value);
-    context->SetPredication(nullptr, FALSE);
+    ID3D11DeviceContext* context = nullptr;
+    if (uses_predication) {
+      context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));
+      context->GetPredication(&predicate, &predicate_value);
+      context->SetPredication(nullptr, FALSE);
+    }
     const bool rendered = extract_pass.Render(cmd_list);
-    context->SetPredication(predicate.Get(), predicate_value);
+    if (context != nullptr) {
+      context->SetPredication(predicate.Get(), predicate_value);
+    }
     if (!rendered) {
       complete = false;
       utils::log::e("Streamline UI composition: alpha extraction failed");
