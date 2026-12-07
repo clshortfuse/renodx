@@ -3,6 +3,22 @@
 The standalone **DLSS Fix** add-on is deprecated and unmaintained on `dev`.
 Do not use it as the starting point for new Streamline integrations.
 
+## Required per-game Streamline verification
+
+Before moving on from a game's Streamline integration, run it in representative
+gameplay with NVIDIA's development runtime. Record the selected SDK release,
+resolve the DLLs actually loaded by the game, and compare their SHA-256 hashes
+with that release's managed development binaries. A Debug addon build, matching
+DLL names, or a production-runtime pass does not establish this.
+
+Inspect the development diagnostics for the feature under test. For frame
+generation, record successful post-Present state queries for consecutive
+application frames, with exactly one application Present per query interval.
+Record the SDK status and `numFramesActuallyPresented`; a count above one in
+such an interval distinguishes generation from readiness. Use the existing
+query rather than polling again and changing the interval. If the development
+runtime or the feature evidence is missing, mark that game unverified.
+
 ## SDR/HDR ownership on a D3D12 presentation proxy
 
 Swapchain v2 decides whether the game outputs SDR or HDR. Requesting a D3D12
