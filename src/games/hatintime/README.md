@@ -1,9 +1,11 @@
 # A Hat in Time: NVIDIA DLAA
 
 The 64-bit addon uses a D3D12 output proxy for the game's D3D9 renderer.
-Use a ReShade build containing both D3D9 user-pointer draw fixes
-(`927b9f18` and `9fa8c6ec`). The final game draw relies on this behavior even
-with DLAA Off. Older runtimes are not supported for this addon configuration.
+The entire addon requires a fixed ReShade runtime, even with DLAA Off.
+Stock ReShade 6.8.0 is not supported. The tested 6.8.0.3 development build
+includes `927b9f18` (separate vertex and index buffer handles), `b7e7882e`
+(correct vertex range for indexed user-pointer draws), and `9fa8c6ec`
+(release vertex sampler textures on D3D9 reset).
 
 DLAA is Off by default. On supported NVIDIA hardware, switch **NVIDIA DLAA**
 on or off in gameplay without restarting. Reconstruction runs at the active
