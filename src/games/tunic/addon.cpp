@@ -15,6 +15,7 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/dlss_settings.hpp"
+#include "../../mods/dlss/d3d11_frame_inputs.hpp"
 #include "../../mods/dlss/unity_frame_capture.hpp"
 #include "../../mods/swapchain.hpp"
 #include "../../utils/dlss/capture.hpp"
@@ -61,11 +62,7 @@ renodx::utils::render::RenderPass fg_color_pass;
 Microsoft::WRL::ComPtr<ID3D11Texture2D> fg_color;
 Microsoft::WRL::ComPtr<ID3D11RenderTargetView> fg_color_rtv;
 uint64_t fg_color_frame = 0;
-std::array<renodx::utils::device_proxy::ProxySharedResourcePair, 3> fg_pairs;
-std::array<reshade::api::resource_view, 4> fg_uavs = {};
-reshade::api::resource fg_oriented_texture = {};
-reshade::api::resource_view fg_oriented_color = {};
-renodx::utils::render::RenderPass fg_input_pass;
+renodx::mods::dlss::D3D11FrameInputs fg_inputs;
 bool fg_transport_failed = false;
 struct PublishedFrame {
   std::mutex mutex;
@@ -85,26 +82,7 @@ void ResetFrameTransport() {
     published.frame.device = nullptr;
     published.color.Reset();
   }
-  if (!renodx::mods::streamline::TryWaitForD3D11FrameInputRelease()) {
-    fg_transport_failed = true;
-    return;
-  }
-  if (auto* device = fg_pairs.front().host_device) {
-    fg_input_pass.DestroyAll(device);
-    for (auto& view : fg_uavs) {
-      if (view.handle) device->destroy_resource_view(view);
-      view = {};
-    }
-    if (fg_oriented_color.handle) device->destroy_resource_view(fg_oriented_color);
-    if (fg_oriented_texture.handle) device->destroy_resource(fg_oriented_texture);
-    fg_oriented_color = {};
-    fg_oriented_texture = {};
-  }
-  fg_input_pass = {};
-  for (auto& pair : fg_pairs) {
-    if (pair.host_device) renodx::utils::device_proxy::ReleaseProxySharedResourcePair(&pair);
-  }
-  fg_transport_failed = false;
+  fg_transport_failed = !fg_inputs.TryRelease();
 }
 
 renodx::mods::streamline::HudlessInput GetHudlessSource() {
@@ -767,50 +745,22 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
         fg_color_pass.push_constants[{13, 0}] = {reinterpret_cast<const float*>(&shader_injection), sizeof(shader_injection) / sizeof(float)};
       }
     }
-    if (!fg_transport_failed && fg_pairs.front().host_shared_resource.handle) {
-      const auto size = scene.device->get_resource_desc(fg_pairs.front().host_shared_resource).texture;
+    if (!fg_transport_failed && fg_inputs.pairs.front().host_shared_resource.handle) {
+      const auto size = scene.device->get_resource_desc(fg_inputs.pairs.front().host_shared_resource).texture;
       if (size.width != desc.Width || size.height != desc.Height) ResetFrameTransport();
     }
-    if (!fg_transport_failed && !fg_oriented_color.handle && fg_color_rtv && renodx::utils::device_proxy::IsProxyRuntimeAccessible()) {
-      using namespace reshade::api;
-      constexpr std::array formats = {reshade::api::format::r32_float, reshade::api::format::r16g16_float, reshade::api::format::r8_unorm};
-      for (size_t i = 0; i < formats.size(); ++i) {
-        if (!renodx::utils::device_proxy::AccessProxySharedResourcePair(scene.device,
-                reshade::api::resource_desc(desc.Width, desc.Height, 1, 1, formats[i], 1, reshade::api::memory_heap::gpu_only,
-                    reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::unordered_access),
-                reshade::api::resource_usage::general, &fg_pairs[i], [](const auto&) {}) ||
-            !scene.device->create_resource_view(fg_pairs[i].host_shared_resource, resource_usage::unordered_access,
-                resource_view_desc(formats[i]), &fg_uavs[i])) {
-          fg_transport_failed = true;
-          break;
-        }
-      }
-      constexpr auto color_format = format::r16g16b16a16_float;
-      if (!fg_transport_failed && (!scene.device->create_resource(
-              resource_desc(desc.Width, desc.Height, 1, 1, color_format, 1, memory_heap::gpu_only,
-                            resource_usage::shader_resource | resource_usage::unordered_access),
-              nullptr, resource_usage::general, &fg_oriented_texture)
-          || !scene.device->create_resource_view(fg_oriented_texture, resource_usage::unordered_access, resource_view_desc(color_format), &fg_uavs[3])
-          || !scene.device->create_resource_view(fg_oriented_texture, resource_usage::shader_resource, resource_view_desc(color_format), &fg_oriented_color))) {
-        fg_transport_failed = true;
-      }
-      if (fg_transport_failed) {
-        reshade::log::message(reshade::log::level::error, "Tunic FG: shared temporal input allocation failed.");
-      } else {
-        fg_input_pass.pipeline_subobjects.compute_shader = __streamline_temporal_inputs;
-        fg_input_pass.unordered_access_slots.views.assign(fg_uavs.begin(), fg_uavs.end());
-        fg_input_pass.dispatch_group_counts = {(desc.Width + 7) / 8, (desc.Height + 7) / 8, 1};
-      }
+    if (!fg_transport_failed && !fg_inputs.oriented_color.handle && fg_color_rtv && renodx::utils::device_proxy::IsProxyRuntimeAccessible()) {
+      fg_transport_failed = !fg_inputs.TryAllocate(scene.device, desc.Width, desc.Height);
     }
-    if (!fg_transport_failed && fg_oriented_color.handle && fg_color_rtv && commands
+    if (!fg_transport_failed && fg_inputs.oriented_color.handle && fg_color_rtv && commands
         && captured_depth.FrameIndex() == temporal_frame_index && motion_capture_frame == temporal_frame_index
         && renodx::mods::streamline::TryWaitForD3D11FrameInputWrite()) {
       static constexpr std::array<float, 8> constants = {-1.f, 1.f, std::bit_cast<float>(1u), std::bit_cast<float>(1u), std::bit_cast<float>(1u)};
-      fg_input_pass.push_constants[{0, 0}] = constants;
-      fg_input_pass.shader_resource_slots.views = {captured_depth.View(), captured_motion.View(),
+      fg_inputs.pass.push_constants[{0, 0}] = constants;
+      fg_inputs.pass.shader_resource_slots.views = {captured_depth.View(), captured_motion.View(),
           {reinterpret_cast<uintptr_t>(scene.alpha_srv.Get())}, {reinterpret_cast<uintptr_t>(scene.hudless_srv.Get())}};
-      fg_color_pass.shader_resource_slots.views = {fg_oriented_color};
-      if (renodx::utils::state::GetSnapshot(commands) && fg_input_pass.Render(commands) && fg_color_pass.Render(commands)) {
+      fg_color_pass.shader_resource_slots.views = {fg_inputs.oriented_color};
+      if (renodx::utils::state::GetSnapshot(commands) && fg_inputs.pass.Render(commands) && fg_color_pass.Render(commands)) {
         fg_color_frame = temporal_frame_index;
       } else {
         reshade::log::message(reshade::log::level::error, "Tunic FG: HUD-less HDR10 conversion did not run.");
@@ -837,6 +787,7 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
         .waiting_reason = fg_color_frame ? "Waiting for shared depth and motion" : "Waiting for matching scene and camera"};
     published.frame.failed = fg_transport_failed;
     if (fg_transport_failed) published.frame.waiting_reason = "Temporal input transport failed";
+    const auto& fg_pairs = fg_inputs.pairs;
     if (fg_color_frame && fg_pairs[0].proxy_device && fg_pairs[0].proxy_device == fg_pairs[1].proxy_device && fg_pairs[0].proxy_device == fg_pairs[2].proxy_device) {
       // The compute pass reflects texture Y. Apply that basis change only to the FG copy.
       auto& temporal = published.frame.temporal;
