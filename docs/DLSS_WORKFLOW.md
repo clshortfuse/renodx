@@ -52,6 +52,18 @@ the buffer and stride from the matching upload before drawing and clear stream
 sides of the final target's diagonal: a successful present and a correctly
 bound scene texture did not catch missing lower-right coverage in Hat.
 
+For HUD coverage, start at the destination of the completed final scene draw
+after `RenderIntermediatePass`. Check both the translucent credits and the red
+star over the character in gameplay. The star shaders discard on texture
+alpha but write zero output alpha at visible pixels with blending disabled.
+Replaying every draw as source-over therefore misses the star, even on FP16.
+Preserve the original shader's discard. For these two observed blend modes,
+replay can track the fraction of background left in each pixel: start at one,
+multiply by `1 - source_alpha` for source-over, and write zero for surviving
+replacement fragments. Publish **one minus** that fraction as opacity. Check
+the actual R8 input independently: D3D9 A8 readback proves producer coverage,
+not the format, channel, or lifetime of the resource tagged for Streamline.
+
 ## Registering the outer D3D12 presentation provider
 
 When the adapter selects ReShade on Streamline output, initialize the device
