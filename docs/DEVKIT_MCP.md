@@ -207,6 +207,8 @@ Example:
 bin\cmd_Decompiler.exe --decompile tmp\road96\original\0x1561F9BA.cso
 ```
 
+`devkit_get_reconstruction_debug` reads the latest input publication for the selected device (or an explicit `deviceIndex`). Each provider reports its key, publication sequence, and resources with a tag, name, handle, and frame index. An empty provider list means no producer is registered on that device; an empty resource list means the producer published no valid inputs. Handles identify resources at publication time, not retained textures or proof of SDK evaluation.
+
 ## 8. Live shader iteration
 
 `devkit_list_shaders` and `devkit_get_shader` include `pipelineTags`: distinct pipeline debug names observed for that shader during captures on the selected device. Names that are not valid UTF-8 are omitted. An empty array means no usable name was observed; tags are not shader identifiers.

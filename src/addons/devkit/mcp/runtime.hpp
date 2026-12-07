@@ -24,6 +24,7 @@
 namespace renodx::addons::devkit::mcp::runtime {
 
 struct RegistrationContext {
+  std::function<renodx::utils::mcp::ToolResult(const renodx::utils::mcp::json&)> get_reconstruction_debug;
   std::function<snapshot_tools::ToolContext()> build_snapshot_tools_context;
   std::function<shader_inspection::ToolContext()> build_shader_inspection_tool_context;
   std::function<live_shaders::ToolContext()> build_live_shaders_tool_context;
@@ -53,6 +54,7 @@ inline void RegisterTools(renodx::utils::mcp::Server& server, const Registration
     });
   };
 
+  register_tool("devkit_get_reconstruction_debug", context.get_reconstruction_debug);
   register_tool("devkit_status", [build_snapshot_tools_context = context.build_snapshot_tools_context](
                                       const renodx::utils::mcp::json& arguments) {
     return snapshot_tools::HandleStatusTool(arguments, build_snapshot_tools_context());

@@ -5,7 +5,10 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 
@@ -13,6 +16,7 @@
 #include <wrl/client.h>
 
 #include "../../utils/command_action.hpp"
+#include "../../utils/dlss/debug.hpp"
 #include "../streamline.hpp"
 
 namespace renodx::mods::dlss::unity_frame_capture {
@@ -21,6 +25,7 @@ namespace renodx::mods::dlss::unity_frame_capture {
 // source remains untouched; coverage is accumulated in a separate texture.
 struct Capture {
   reshade::api::device* device = nullptr;
+  std::optional<utils::dlss::debug::TaggedResourceProviderHandle> provider;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> hudless;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> hudless_srv;
@@ -101,7 +106,13 @@ inline void CaptureGlow(reshade::api::command_list* commands, uint64_t frame) {
   auto& state = capture;
   if (state.failed || commands->get_device()->get_api() != reshade::api::device_api::d3d11) return;
   if (state.device != nullptr && state.device != commands->get_device()) return;
-  state.device = commands->get_device();
+  if (state.device == nullptr) {
+    state.device = commands->get_device();
+    state.provider = utils::dlss::debug::RegisterTaggedResourceProvider(state.device, "unity-fg-inputs");
+    if (!state.provider) {
+      reshade::log::message(reshade::log::level::error, "Unity FG: could not register diagnostic resources.");
+    }
+  }
   state.invalid_reason = "Scene capture incomplete";
   state.active = false;
   state.valid = false;
@@ -214,10 +225,33 @@ inline void Publish(uint64_t frame) {
   state.starting_ui = false;
   state.active = false;
   state.valid = state.valid && state.frame == frame;
+  if (!state.provider) return;
+  const std::array resources = {
+      utils::dlss::debug::TaggedResource{
+          .tag = utils::dlss::debug::Tag::INPUT_COLOR,
+          .resource = {reinterpret_cast<uintptr_t>(state.hudless.Get())},
+          .frame_index = frame,
+          .name = "FG HUD-less scene",
+      },
+      utils::dlss::debug::TaggedResource{
+          .tag = utils::dlss::debug::Tag::UI_COVERAGE,
+          .resource = state.composition.accumulation,
+          .frame_index = frame,
+          .name = "FG UI coverage",
+      },
+  };
+  const size_t count = (state.valid && !state.failed ? (state.composition.complete ? 2u : 1u) : 0u);
+  if (!utils::dlss::debug::PublishTaggedResources(*state.provider, std::span(resources).first(count))) {
+    reshade::log::message(reshade::log::level::error, "Unity FG: could not publish diagnostic resources.");
+    state.provider.reset();
+  }
 }
 
 inline void Reset(reshade::api::device* device) {
   if (capture.device != device) return;
+  if (capture.provider) {
+    utils::dlss::debug::UnregisterTaggedResourceProvider(*capture.provider);
+  }
   capture.composition.Destroy();
   capture = {};
 }

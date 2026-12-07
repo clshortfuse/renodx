@@ -862,6 +862,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH: {
       if (!reshade::register_addon(h_module)) return FALSE;
+      renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
       renodx::utils::state::use_snapshot = true;
       renodx::utils::constants::capture_constant_buffers = true;
 
@@ -976,6 +977,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
-  if (fdw_reason == DLL_PROCESS_DETACH) reshade::unregister_addon(h_module);
+  if (fdw_reason == DLL_PROCESS_DETACH) {
+    renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
+    reshade::unregister_addon(h_module);
+  }
   return TRUE;
 }

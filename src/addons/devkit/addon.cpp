@@ -51,6 +51,7 @@
 #include "./resource_preview.hpp"
 #include "../../utils/device_upgrade.hpp"
 #include "../../utils/dlss/streamline.hpp"
+#include "../../utils/dlss/debug.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/icons.hpp"
 #include "../../utils/mcp/server.hpp"
@@ -4222,6 +4223,25 @@ void ProcessPendingLiveShaderRequests(
 
 void RegisterDevkitMcpTools(renodx::utils::mcp::Server& server) {
   const devkit_mcp_runtime::RegistrationContext context = {
+      .get_reconstruction_debug = [](const json& arguments) -> renodx::utils::mcp::ToolResult {
+        std::shared_lock list_lock(device_data_list_mutex);
+        const auto device_count = device_data_list.size();
+        const auto selected = device_count == 0 ? 0u : std::min(device_data_index.load(), static_cast<uint32_t>(device_count - 1));
+        const auto index = devkit_device_selection::ResolveRequestedDeviceIndex(arguments, device_count, selected);
+        const auto providers = renodx::utils::dlss::debug::GetTaggedResourceProviders(device_data_list.at(index)->device);
+        list_lock.unlock();
+        json entries = json::array();
+        for (const auto& provider : providers) {
+          json resources = json::array();
+          for (const auto& resource : provider.resources) {
+            resources.push_back({{"tag", static_cast<uint32_t>(resource.tag)}, {"name", std::string(resource.name, strnlen(resource.name, sizeof(resource.name)))},
+                                 {"resourceHandle", FormatHandle(resource.resource.handle)}, {"frameIndex", resource.frame_index}});
+          }
+          entries.push_back({{"key", provider.key}, {"publicationSequence", provider.publication_sequence}, {"resources", std::move(resources)}});
+        }
+        return {.text = "Read reconstruction inputs for the selected device.",
+                .structured_content = {{"deviceIndex", index}, {"taggedResourceProviders", std::move(entries)}}};
+      },
       .build_snapshot_tools_context = BuildSnapshotToolsContext,
       .build_shader_inspection_tool_context = []() { return devkit_shader_inspection::ToolContext{
                                                          .resolve_device_index = BuildResolveDeviceIndexCallback(),
@@ -9517,6 +9537,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
+      renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
 
       // while (IsDebuggerPresent() == 0) Sleep(100);
 
@@ -9659,6 +9680,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   // ResourceWatcher::Use(fdwReason);
 
   if (fdw_reason == DLL_PROCESS_DETACH) {
+    renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
     reshade::unregister_addon(h_module);
   }
 
