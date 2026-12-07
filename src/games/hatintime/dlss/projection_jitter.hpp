@@ -82,6 +82,14 @@ inline constexpr std::array EXECUTABLE_PATCHES = {
         .projection_constructor_prologue = PROJECTION_CONSTRUCTOR_PROLOGUE,
     },
     ExecutablePatch{
+        .executable_crc32 = 0x92168BFCu,
+        .projection_constructor_rva = 0x80A180u,
+        .projection_matrix_offset = 0x250u,
+        .viewport_width_offset = 0x78u,
+        .viewport_height_offset = 0x7Cu,
+        .projection_constructor_prologue = PROJECTION_CONSTRUCTOR_PROLOGUE,
+    },
+    ExecutablePatch{
         .executable_crc32 = 0x43BF0BB3u,
         .projection_constructor_rva = 0x80A190u,
         .projection_matrix_offset = 0x250u,
