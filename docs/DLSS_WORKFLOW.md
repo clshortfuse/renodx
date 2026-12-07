@@ -73,6 +73,16 @@ replacement, overlapping half-opacity layers, one layer, and untouched pixels
 read `255, 192, 128, 0` in both blend configurations. This tests transport,
 not Streamline's release of a tagged frame.
 
+For a gameplay check, sample the imported BGRA8 and the extracted R8 on the
+application's coprocessor queue, after extraction and before either texture is
+reused. Compare each R8 byte to `255 - imported_alpha` at the same pixel.
+Gate the sample on the gameplay star draws as well as the indexed credits
+shader: the credits shader also runs on the title screen. In a 1280x720 Hat
+capture, the star-and-credits frame had 2,252 fractional R8 pixels, all in
+the lower-right quadrant; a star-only frame had 397 opaque pixels and no
+fractional pixels. Neither frame had a mismatch in 921,600 comparisons.
+Use these counts as observations, not thresholds for animated content.
+
 ## Registering the outer D3D12 presentation provider
 
 When the adapter selects ReShade on Streamline output, initialize the device
