@@ -6,5 +6,9 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
   uint width, height;
   ui_alpha.GetDimensions(width, height);
   if (thread_id.x >= width || thread_id.y >= height) return;
-  ui_alpha[thread_id.xy] = coverage.Load(int3(thread_id.xy, 0)).a;
+  float alpha = coverage.Load(int3(thread_id.xy, 0)).a;
+#ifdef RENODX_UI_RETAINED_BACKGROUND
+  alpha = 1.f - alpha;
+#endif
+  ui_alpha[thread_id.xy] = alpha;
 }
