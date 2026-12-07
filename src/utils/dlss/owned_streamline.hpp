@@ -212,7 +212,8 @@ inline sl::Result SetFrameTags(
     const sl::FrameToken& frame,
     const sl::ViewportHandle& viewport,
     std::span<const FrameResource> frame_resources,
-    sl::CommandBuffer* command_buffer = nullptr) {
+    sl::CommandBuffer* command_buffer,
+    const sl::FrameToken** dispatched_frame) {
   if (api.set_tag_for_frame == nullptr) return sl::Result::eErrorInitNotCalled;
   if (frame_resources.empty() || frame_resources.size() > 8u) {
     return sl::Result::eErrorInvalidParameter;
@@ -248,12 +249,25 @@ inline sl::Result SetFrameTags(
         frame_resources[i].lifecycle,
         &extents[i]);
   }
+  // Streamline installs each tag separately. Even a failed dispatch may need withdrawal.
+  if (dispatched_frame != nullptr) {
+    *dispatched_frame = &frame;
+  }
   return api.set_tag_for_frame(
       frame,
       viewport,
       tags.data(),
       static_cast<uint32_t>(frame_resources.size()),
       command_buffer);
+}
+
+inline sl::Result SetFrameTags(
+    const Api& api,
+    const sl::FrameToken& frame,
+    const sl::ViewportHandle& viewport,
+    std::span<const FrameResource> frame_resources,
+    sl::CommandBuffer* command_buffer = nullptr) {
+  return SetFrameTags(api, frame, viewport, frame_resources, command_buffer, nullptr);
 }
 
 inline sl::Result ClearFrameTags(
@@ -287,11 +301,7 @@ inline sl::Result ClearFrameTags(
 class FrameGenerationTags {
  public:
   sl::Result Submit(const Api& api, const sl::FrameToken& frame, std::span<const FrameResource> resources) {
-    const auto result = SetFrameTags(api, frame, sl::ViewportHandle(0u), resources);
-    if (result == sl::Result::eOk) {
-      tagged_frame_token = &frame;
-    }
-    return result;
+    return SetFrameTags(api, frame, sl::ViewportHandle(0u), resources, nullptr, &tagged_frame_token);
   }
 
   sl::Result Withdraw(const Api& api) {
