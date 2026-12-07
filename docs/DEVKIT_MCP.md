@@ -69,6 +69,15 @@ To include Streamline v2 resource-tag calls in D3D12 snapshots, set `HookNVNGXAn
 
 Texture-region copy rows include `copyRegion`: source and destination subresource indexes, boxes, extents, and the reported filter. A null box denotes a whole subresource; its extent is implicit, not zero. `extent.depthOrLayers` follows the backend's box convention. `aspect` is null because the callback does not expose an aspect mask. Whole-resource copies omit `copyRegion` in draw summaries and report null in resource-history metadata.
 
+To find a potential depth writer in `devkit_get_snapshot_graph`, follow the
+bidirectional edge between the depth attachment and a draw. A resource-to-draw
+arrow means depth testing was enabled with writes disabled; a draw-to-resource
+arrow marks a clear. An undirected edge means the attachment was bound but
+depth access was disabled or unknown. Use `devkit_get_resource_history` to
+distinguish those cases (`none` versus `attachment`) and inspect the clear's
+depth and stencil values separately. A potential writer is not proof that a
+sample passed the depth test.
+
 ### Texture replacement rules (experimental)
 
 - `devkit_set_texture_replace_enabled`
