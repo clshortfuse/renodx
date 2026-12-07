@@ -29,12 +29,11 @@ prove that Streamline generated a frame.
 
 ## Capturing D3D9 user-pointer draws in A Hat in Time
 
-Use a full-add-on ReShade runtime containing **both** upstream fixes:
-[927b9f18](https://github.com/crosire/reshade/commit/927b9f18428bb9daac4ac01e464f7b0ee3405bc4)
-stores the new index buffer in the correct handle; [9fa8c6ec](https://github.com/crosire/reshade/commit/9fa8c6ec)
-keeps a plain `DrawPrimitiveUP` from releasing that buffer before the next
-`DrawIndexedPrimitiveUP`. The `v6.8.0` release predates both fixes. Check the
-runtime loaded by the game, not just the headers used to build the add-on.
+Use the full-add-on ReShade runtime specified in the [Hat addon requirements](../src/games/hatintime/README.md).
+Check the runtime loaded by the game, not just the headers used to build the addon.
+For an indexed user-pointer draw with a nonzero `MinVertexIndex`, the uploaded
+vertex buffer must cover `MinVertexIndex + NumVertices` vertices; correctly
+separating the vertex and index buffer handles alone is insufficient.
 
 To verify capture, inspect the standard depth-of-field sequence immediately
 before motion blur (`0xA49E8882`). Expect one plain draw and seven indexed
