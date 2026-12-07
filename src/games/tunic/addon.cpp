@@ -899,6 +899,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       renodx::mods::swapchain::use_resource_cloning = true;
 
+      renodx::mods::swapchain::block_focus_loss = true;
       // Always upgrade first of format
       renodx::mods::swapchain::use_resource_cloning = true;
       renodx::mods::swapchain::swap_chain_upgrade_targets.push_back({

@@ -259,6 +259,7 @@ static bool& device_proxy_wait_idle_source = utils::device_proxy::device_proxy_w
 static bool& device_proxy_wait_idle_destination = utils::device_proxy::device_proxy_wait_idle_destination;
 static bool upgrade_resource_views = true;
 static bool prevent_full_screen = true;
+static bool block_focus_loss = false;
 static bool force_borderless = true;
 static bool force_screen_tearing = true;
 static bool swapchain_proxy_compatibility_mode = true;
@@ -291,6 +292,7 @@ static thread_local std::optional<reshade::api::resource_desc> local_original_re
 static thread_local std::optional<reshade::api::resource_view_desc> local_original_resource_view_desc;
 static thread_local bool local_swapchain_resize = false;
 static utils::data::ParallelNodeHashMap<HWND, std::unordered_set<reshade::api::swapchain*>, std::shared_mutex> flip_swapchains_by_window;
+static utils::data::ParallelNodeHashMap<HWND, std::unordered_set<reshade::api::swapchain*>, std::shared_mutex> hooked_swapchains_by_window;
 
 // Methods
 
@@ -431,6 +433,18 @@ static bool OnSwapchainWindowMessage(
     LPARAM lparam,
     LRESULT* out_result,
     void* callback_context) {
+  if (block_focus_loss) {
+    if (msg == WM_NCACTIVATE && wparam == FALSE) {
+      *out_result = TRUE;
+      return true;
+    }
+    if ((msg == WM_ACTIVATEAPP && wparam == FALSE)
+        || (msg == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE)
+        || msg == WM_KILLFOCUS) {
+      *out_result = 0;
+      return true;
+    }
+  }
   if (msg == WM_ACTIVATEAPP && (wparam != FALSE)) {
     utils::windowing::RestoreWindowIfMinimized(hwnd, true);
   }
@@ -1135,6 +1149,7 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   {
     const std::unique_lock lock(data->mutex);
     if (!resize) {
+      bool hook_window = block_focus_loss;
       // OpenGL may not have fired create_swapchain
       if (swapchain_desc_optional.has_value()) {
         data->swapchain_desc = swapchain_desc_optional.value();
@@ -1146,7 +1161,7 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
         if (original_swapchain_desc.has_value()) {
           if (original_swapchain_desc->fullscreen_state && !upgraded_swapchain_desc->fullscreen_state) {
             data->fake_fullscreen_pending = true;
-            utils::windowing::HookSwapchainWindowProc(hwnd, OnSwapchainWindowMessage, nullptr);
+            hook_window = true;
             std::stringstream s;
             s << "mods::swapchain::OnInitSwapchain(fake_fullscreen_pending=1, hwnd="
               << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd))
@@ -1164,6 +1179,11 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
         upgraded_swapchain_desc.reset();
       } else {
         data->swap_chain_upgrade_info.new_format = primary_swapchain_resource_desc.texture.format;
+      }
+      if (hook_window && hwnd != nullptr && utils::windowing::HookSwapchainWindowProc(hwnd, OnSwapchainWindowMessage, nullptr)) {
+        hooked_swapchains_by_window.lazy_emplace_l(
+            hwnd, [&](auto& entry) { entry.second.insert(swapchain); },
+            [&](const auto& ctor) { ctor(hwnd, std::unordered_set<reshade::api::swapchain*>{swapchain}); });
       }
     }
     data->primary_swapchain_resource_desc = primary_swapchain_resource_desc;
@@ -1281,17 +1301,10 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
     if (!resize) {
       data->upgraded_swapchains.erase(swapchain);
 
-      if (data->prevent_full_screen && hwnd != nullptr) {
-        bool has_other_swapchain_on_window = false;
-        for (const auto& [tracked_swapchain, tracked_desc] : data->upgraded_swapchains) {
-          (void)tracked_desc;
-          if (tracked_swapchain == nullptr) continue;
-          if (static_cast<HWND>(tracked_swapchain->get_hwnd()) == hwnd) {
-            has_other_swapchain_on_window = true;
-            break;
-          }
-        }
-        should_unhook_wndproc = !has_other_swapchain_on_window;
+      if (hwnd != nullptr) {
+        should_unhook_wndproc = hooked_swapchains_by_window.erase_if(hwnd, [&](auto& entry) {
+          return entry.second.erase(swapchain) != 0 && entry.second.empty();
+        });
       }
     }
   }
