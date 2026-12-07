@@ -64,6 +64,16 @@ replacement fragments. Publish **one minus** that fraction as opacity. Check
 the actual R8 input independently: D3D9 A8 readback proves producer coverage,
 not the format, channel, or lifetime of the resource tagged for Streamline.
 
+When accumulating in D3D9 target alpha, set **both** the color and alpha
+blend equations for replay and for the complement draw. Leave separate-alpha
+enable unchanged and restore both original equations afterward. Setting only
+color factors passed with unified blending but made even untouched pixels
+opaque with separate alpha enabled. A D3D9Ex-to-D3D12 test transported
+opacity in BGRA8 alpha and extracted it into a separate R8 UNORM texture:
+replacement, overlapping half-opacity layers, one layer, and untouched pixels
+read `255, 192, 128, 0` in both blend configurations. This tests transport,
+not Streamline's release of a tagged frame.
+
 ## Registering the outer D3D12 presentation provider
 
 When the adapter selects ReShade on Streamline output, initialize the device
