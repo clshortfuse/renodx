@@ -699,7 +699,6 @@ function Install-Tools {
     $installedVersionInfo = Get-ToolInstalledVersionInfo -Name $name
     $desiredVersionInfo = Get-ToolDesiredVersionInfo -Name $name
     $needsInstall = -not $hasExpectedFiles
-    $actionReason = $null
 
     if ($hasExpectedFiles) {
       if (($null -ne $installedVersionInfo) -and ($null -ne $desiredVersionInfo)) {
@@ -712,16 +711,11 @@ function Install-Tools {
         }
 
         $needsInstall = $true
-        $actionReason = "installed version $($installedVersionInfo.Text) is older than configured $($desiredVersionInfo.Text)"
       } else {
         Write-Warn "Could not determine installed version for tool '$name'; leaving existing files in place to avoid downgrading."
         continue
       }
     } else {
-      if ($missingFiles.Count -gt 0) {
-        $actionReason = "missing files: $($missingFiles -join ', ')"
-      }
-
       if ((Test-Path $primaryPath) -and ($null -eq $installedVersionInfo)) {
         Write-Warn "Tool '$name' is missing files, but the installed version could not be determined from $primaryPath. Skipping install to avoid downgrading an unknown local version."
         continue
@@ -732,9 +726,6 @@ function Install-Tools {
         if ($comparison -gt 0) {
           Write-Warn "Tool '$name' is missing files ($($missingFiles -join ', ')), but installed version $($installedVersionInfo.Text) is newer than configured $($desiredVersionInfo.Text). Skipping install to avoid downgrading."
           continue
-        }
-        if ($comparison -lt 0) {
-          $actionReason = "installed version $($installedVersionInfo.Text) is older than configured $($desiredVersionInfo.Text); missing files: $($missingFiles -join ', ')"
         }
       }
     }
