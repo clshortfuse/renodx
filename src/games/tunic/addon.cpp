@@ -62,8 +62,9 @@ Microsoft::WRL::ComPtr<ID3D11Texture2D> fg_color;
 Microsoft::WRL::ComPtr<ID3D11RenderTargetView> fg_color_rtv;
 uint64_t fg_color_frame = 0;
 std::array<renodx::utils::device_proxy::ProxySharedResourcePair, 3> fg_pairs;
-std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, 4> fg_uavs;
-Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> fg_oriented_color;
+std::array<reshade::api::resource_view, 4> fg_uavs = {};
+reshade::api::resource fg_oriented_texture = {};
+reshade::api::resource_view fg_oriented_color = {};
 renodx::utils::render::RenderPass fg_input_pass;
 bool fg_transport_failed = false;
 struct PublishedFrame {
@@ -88,10 +89,18 @@ void ResetFrameTransport() {
     fg_transport_failed = true;
     return;
   }
-  if (fg_pairs.front().host_device) fg_input_pass.DestroyAll(fg_pairs.front().host_device);
+  if (auto* device = fg_pairs.front().host_device) {
+    fg_input_pass.DestroyAll(device);
+    for (auto& view : fg_uavs) {
+      if (view.handle) device->destroy_resource_view(view);
+      view = {};
+    }
+    if (fg_oriented_color.handle) device->destroy_resource_view(fg_oriented_color);
+    if (fg_oriented_texture.handle) device->destroy_resource(fg_oriented_texture);
+    fg_oriented_color = {};
+    fg_oriented_texture = {};
+  }
   fg_input_pass = {};
-  fg_oriented_color.Reset();
-  for (auto& view : fg_uavs) view.Reset();
   for (auto& pair : fg_pairs) {
     if (pair.host_device) renodx::utils::device_proxy::ReleaseProxySharedResourcePair(&pair);
   }
@@ -762,42 +771,45 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
       const auto size = scene.device->get_resource_desc(fg_pairs.front().host_shared_resource).texture;
       if (size.width != desc.Width || size.height != desc.Height) ResetFrameTransport();
     }
-    if (!fg_transport_failed && !fg_oriented_color && fg_color_rtv && renodx::utils::device_proxy::IsProxyRuntimeAccessible()) {
-      Microsoft::WRL::ComPtr<ID3D11Device> device;
-      scene.context->GetDevice(&device);
+    if (!fg_transport_failed && !fg_oriented_color.handle && fg_color_rtv && renodx::utils::device_proxy::IsProxyRuntimeAccessible()) {
+      using namespace reshade::api;
       constexpr std::array formats = {reshade::api::format::r32_float, reshade::api::format::r16g16_float, reshade::api::format::r8_unorm};
       for (size_t i = 0; i < formats.size(); ++i) {
         if (!renodx::utils::device_proxy::AccessProxySharedResourcePair(scene.device,
                 reshade::api::resource_desc(desc.Width, desc.Height, 1, 1, formats[i], 1, reshade::api::memory_heap::gpu_only,
                     reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::unordered_access),
                 reshade::api::resource_usage::general, &fg_pairs[i], [](const auto&) {}) ||
-            FAILED(device->CreateUnorderedAccessView(reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(fg_pairs[i].host_shared_resource.handle)), nullptr, &fg_uavs[i]))) {
+            !scene.device->create_resource_view(fg_pairs[i].host_shared_resource, resource_usage::unordered_access,
+                resource_view_desc(formats[i]), &fg_uavs[i])) {
           fg_transport_failed = true;
           break;
         }
       }
-      Microsoft::WRL::ComPtr<ID3D11Texture2D> oriented;
-      desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-      if (!fg_transport_failed && (FAILED(device->CreateTexture2D(&desc, nullptr, &oriented)) ||
-          FAILED(device->CreateUnorderedAccessView(oriented.Get(), nullptr, &fg_uavs[3])) ||
-          FAILED(device->CreateShaderResourceView(oriented.Get(), nullptr, &fg_oriented_color)))) fg_transport_failed = true;
+      constexpr auto color_format = format::r16g16b16a16_float;
+      if (!fg_transport_failed && (!scene.device->create_resource(
+              resource_desc(desc.Width, desc.Height, 1, 1, color_format, 1, memory_heap::gpu_only,
+                            resource_usage::shader_resource | resource_usage::unordered_access),
+              nullptr, resource_usage::general, &fg_oriented_texture)
+          || !scene.device->create_resource_view(fg_oriented_texture, resource_usage::unordered_access, resource_view_desc(color_format), &fg_uavs[3])
+          || !scene.device->create_resource_view(fg_oriented_texture, resource_usage::shader_resource, resource_view_desc(color_format), &fg_oriented_color))) {
+        fg_transport_failed = true;
+      }
       if (fg_transport_failed) {
         reshade::log::message(reshade::log::level::error, "Tunic FG: shared temporal input allocation failed.");
       } else {
         fg_input_pass.pipeline_subobjects.compute_shader = __streamline_temporal_inputs;
-        for (const auto& view : fg_uavs) fg_input_pass.unordered_access_slots.views.push_back({reinterpret_cast<uintptr_t>(view.Get())});
+        fg_input_pass.unordered_access_slots.views.assign(fg_uavs.begin(), fg_uavs.end());
         fg_input_pass.dispatch_group_counts = {(desc.Width + 7) / 8, (desc.Height + 7) / 8, 1};
       }
     }
-    if (!fg_transport_failed && fg_oriented_color && fg_color_rtv && commands
+    if (!fg_transport_failed && fg_oriented_color.handle && fg_color_rtv && commands
         && captured_depth.FrameIndex() == temporal_frame_index && motion_capture_frame == temporal_frame_index
         && renodx::mods::streamline::TryWaitForD3D11FrameInputWrite()) {
       static constexpr std::array<float, 8> constants = {-1.f, 1.f, std::bit_cast<float>(1u), std::bit_cast<float>(1u), std::bit_cast<float>(1u)};
       fg_input_pass.push_constants[{0, 0}] = constants;
       fg_input_pass.shader_resource_slots.views = {captured_depth.View(), captured_motion.View(),
           {reinterpret_cast<uintptr_t>(scene.alpha_srv.Get())}, {reinterpret_cast<uintptr_t>(scene.hudless_srv.Get())}};
-      fg_color_pass.shader_resource_slots.views = {{reinterpret_cast<uintptr_t>(fg_oriented_color.Get())}};
+      fg_color_pass.shader_resource_slots.views = {fg_oriented_color};
       if (renodx::utils::state::GetSnapshot(commands) && fg_input_pass.Render(commands) && fg_color_pass.Render(commands)) {
         fg_color_frame = temporal_frame_index;
       } else {
