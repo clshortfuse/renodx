@@ -83,6 +83,17 @@ the lower-right quadrant; a star-only frame had 397 opaque pixels and no
 fractional pixels. Neither frame had a mismatch in 921,600 comparisons.
 Use these counts as observations, not thresholds for animated content.
 
+Verify reuse separately from mask contents. For each rotating input set,
+record the application frame ID and slot at submission. After its Present,
+record the SDK's presented-frame count, input fence identity, target value,
+and completed value. At the next write to that slot, match the old frame,
+slot, and fence; its completed value must have reached the recorded target.
+Exclude the device-removed sentinel (`UINT64_MAX`). In Hat gameplay, frame
+3582 reported two presented frames and target 3582 while the fence was still
+at zero. The same slot was reused at 3584. Startup receipts with target zero
+and one presented frame do not exercise this case. Normal reuse does not
+establish safe cleanup on reset or when a completion receipt is missing.
+
 ## Registering the outer D3D12 presentation provider
 
 When the adapter selects ReShade on Streamline output, initialize the device
