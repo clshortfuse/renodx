@@ -460,10 +460,11 @@ inline void ReleaseActiveFrameLocked() {
   runtime.present_started = false;
 }
 
-inline void EndFrameLocked() {
+inline bool EndFrameLocked() {
   // Aborting a submission is not a completed Present.
-  TryWithdrawFrameTagsLocked();
+  const bool withdrawn = TryWithdrawFrameTagsLocked();
   ReleaseActiveFrameLocked();
+  return withdrawn;
 }
 
 inline bool AcquireFrameLocked(uint32_t frame_index) {
@@ -562,12 +563,18 @@ inline bool ApplyOptions(const Options& options, bool query_state = false) {
 }
 
 inline bool SubmitFrame(const Options& options,
-                        const FrameSubmission& submission) {
+                        const FrameSubmission& submission,
+                        bool* inputs_retained = nullptr) {
   auto& runtime = internal::runtime;
   std::scoped_lock lock(runtime.mutex);
 
-  const auto fail_submission = []() {
-    internal::EndFrameLocked();
+  if (inputs_retained != nullptr) {
+    *inputs_retained = false;
+  }
+  const auto fail_submission = [inputs_retained]() {
+    if (internal::EndFrameLocked() && inputs_retained != nullptr) {
+      *inputs_retained = false;
+    }
     return false;
   };
   if (!runtime.features_ready || (runtime.frame_token != nullptr &&
@@ -646,6 +653,9 @@ inline bool SubmitFrame(const Options& options,
     };
   }
 
+  if (inputs_retained != nullptr) {
+    *inputs_retained = true;
+  }
   auto result = runtime.frame_generation_tags.Submit(
       runtime.api, *runtime.frame_token,
       std::span(resources).first(submission.resources.size()));
@@ -735,7 +745,8 @@ inline bool TryBeginSimulation(uint32_t frame_index) {
   return runtime.simulation_started;
 }
 
-inline void Disable(const Options& options) {
+/// Returns whether the SDK tags were withdrawn, not whether a presented frame has retired.
+inline bool Disable(const Options& options) {
   auto& runtime = internal::runtime;
   std::scoped_lock lock(runtime.mutex);
   auto disabled = options;
@@ -747,7 +758,7 @@ inline void Disable(const Options& options) {
         reshade::log::level::error,
         "Streamline: could not apply disabled frame-generation options.");
   }
-  internal::TryWithdrawFrameTagsLocked();
+  return internal::TryWithdrawFrameTagsLocked();
 }
 
 inline bool HasActiveFrame() {

@@ -620,7 +620,7 @@ inline renodx::mods::streamline::FrameInput GetFrame() {
   return frame;
 }
 
-inline void OnFrameSubmitted(bool, bool submitted) {
+inline void OnFrameSubmitted(bool, bool submitted, bool) {
   std::scoped_lock lock(bridge.mutex);
   if (submitted) {
     ++bridge.status.submission_count;

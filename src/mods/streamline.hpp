@@ -88,7 +88,7 @@ struct FrameGenerationConfig {
   bool enabled = false;
   utils::dlss::frame_generation::HostConfig host;
   FrameInput (*get_frame)() = nullptr;
-  void (*on_frame_submitted)(bool attempted, bool succeeded) = nullptr;
+  void (*on_frame_submitted)(bool attempted, bool succeeded, bool inputs_retained) = nullptr;
   void (*on_frame_completed)(const utils::dlss::frame_generation::InputCompletion&) = nullptr;
 };
 
@@ -541,6 +541,7 @@ static void OnSubmitProvidedFrame(reshade::api::command_queue* queue, reshade::a
   }
   bool attempted = false;
   bool succeeded = false;
+  bool inputs_retained = false;
   auto* device = queue->get_device();
   if (requested && input.ready && !input.failed && device == input.device && device == hudless.device
       && input.depth.handle && input.motion_vectors.handle && hudless.resource.handle
@@ -577,19 +578,21 @@ static void OnSubmitProvidedFrame(reshade::api::command_queue* queue, reshade::a
       attempted = true;
       succeeded = SubmitFrame(options, {.frame_index = static_cast<uint32_t>(input.temporal.frame_index),
                                         .temporal = input.temporal,
-                                        .resources = std::span(resources).first(input.ui_alpha.handle ? 4u : 3u)});
+                                        .resources = std::span(resources).first(input.ui_alpha.handle ? 4u : 3u)}, &inputs_retained);
     }
   }
   if (!succeeded) {
     options.mode = utils::dlss::frame_generation::Mode::OFF;
-    utils::dlss::frame_generation::Disable(options);
+    if (utils::dlss::frame_generation::Disable(options)) {
+      inputs_retained = false;
+    }
   }
   const bool disable_rejected = !succeeded && utils::dlss::frame_generation::HasActiveConfiguration();
   {
     std::unique_lock lock(provided_frame.mutex);
     provided_frame.options = options;
     provided_frame.submitted = succeeded;
-    if (succeeded && hudless_transfer.pair.proxy_shared_resource.handle == hudless.resource.handle) {
+    if (inputs_retained && hudless_transfer.pair.proxy_shared_resource.handle == hudless.resource.handle) {
       hudless_transfer.tagged_frame = static_cast<uint32_t>(input.temporal.frame_index);
     }
     auto& status = provided_frame.status;
@@ -613,7 +616,7 @@ static void OnSubmitProvidedFrame(reshade::api::command_queue* queue, reshade::a
     }
   }
   if (frame_generation_config.on_frame_submitted != nullptr) {
-    frame_generation_config.on_frame_submitted(attempted, succeeded);
+    frame_generation_config.on_frame_submitted(attempted, succeeded, inputs_retained);
   }
 }
 
