@@ -50,7 +50,7 @@ std::array<float, 16> raster_view_projection = {};
 renodx::utils::dlss::capture::D3D11PixelConstants pixel_constants;
 renodx::utils::dlss::capture::D3D11Texture captured_depth;
 renodx::utils::dlss::capture::D3D11Texture captured_motion;
-renodx::utils::dlss::nvngx_host::D3D11Reconstruction reconstruction;
+renodx::utils::dlss::nvngx_host::D3D11Reconstruction reconstruction{/*invert_indicator_y=*/true};
 reshade::api::swapchain* camera_host = nullptr;
 uint64_t evaluated_frame = 0;
 renodx::utils::dlss::temporal::FrameState fg_temporal;

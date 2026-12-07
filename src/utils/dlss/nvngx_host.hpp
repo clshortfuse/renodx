@@ -12,6 +12,7 @@ namespace renodx::utils::dlss::nvngx_host {
 class D3D11Reconstruction {
  public:
   D3D11Reconstruction() = default;
+  explicit D3D11Reconstruction(bool invert_indicator_y) : indicator_invert_y_axis(invert_indicator_y) {}
   D3D11Reconstruction(const D3D11Reconstruction&) = delete;
   D3D11Reconstruction& operator=(const D3D11Reconstruction&) = delete;
 
@@ -126,6 +127,7 @@ class D3D11Reconstruction {
         .pInExposureTexture = exposure,
         .InPreExposure = 1.f,
         .InExposureScale = 1.f,
+        .InIndicatorInvertYAxis = indicator_invert_y_axis,
     };
     const auto result = NGX_D3D11_EVALUATE_DLSS_EXT(context, feature, parameters, &eval);
     if (NVSDK_NGX_SUCCEED(result)) {
@@ -135,6 +137,7 @@ class D3D11Reconstruction {
   }
 
  private:
+  const bool indicator_invert_y_axis = false;
   ID3D11Device* device = nullptr;
   bool initialized = false;
   NVSDK_NGX_Result initialization_result = NVSDK_NGX_Result_FAIL_NotInitialized;
