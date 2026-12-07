@@ -115,6 +115,7 @@ struct Runtime {
   bool initialized = false;
   reshade::api::device* bound_reshade_device = nullptr;
   bool features_ready = false;
+  bool multiple_presents_logged = false;
   bool state_ok = true;
   std::atomic_bool presentation_chain_ready = false;
   bool dynamic_mfg_supported = false;
@@ -423,6 +424,12 @@ inline bool ApplyOptionsLocked(const Options &requested, bool query_state, Input
 
       runtime.dynamic_mfg_supported = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
       runtime.state_ok = state.status == sl::DLSSGStatus::eOk;
+      if (options.mode != Mode::OFF && runtime.state_ok && state.numFramesActuallyPresented > 1u && !runtime.multiple_presents_logged) {
+        runtime.multiple_presents_logged = true;
+        reshade::log::message(reshade::log::level::info,
+                              std::format("{}: DLSS-G reported {} frames presented since the previous state query (application frame {}).",
+                                          runtime.config.log_label, state.numFramesActuallyPresented, runtime.requested_frame_index).c_str());
+      }
       if (options.mode != Mode::OFF && !runtime.state_ok) {
         reshade::log::message(reshade::log::level::error,
                               std::format("{}: DLSS-G runtime status failure: {:#x}.",
@@ -496,6 +503,7 @@ inline void Shutdown(reshade::api::device* destroyed_device = nullptr) {
   EndFrameLocked();
   runtime.has_configured_options = false;
   runtime.frames_to_generate_max = 0u;
+  runtime.multiple_presents_logged = false;
   runtime.dynamic_mfg_supported = false;
   runtime.state_query_failed = false;
   runtime.state_ok = true;
