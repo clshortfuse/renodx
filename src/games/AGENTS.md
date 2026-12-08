@@ -24,6 +24,7 @@ Scope: `src/games/{gamename}` folders.
 
 - An `addon.cpp` in a game folder creates `renodx-{mod}.addon64` for 64-bit builds or `.addon32` for 32-bit builds.
 - Prefer building the specific mod target instead of rebuilding the whole repository.
+- Put game-specific link libraries and target properties in the game's optional `CMakeLists.txt`. It runs after the `${ADDON}` target is created and before shader setup. Modify that target rather than defining it again or adding a game-name condition to the root build.
 
 ## Verification
 
