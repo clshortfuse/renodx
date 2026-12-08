@@ -83,6 +83,19 @@ with (root / 'app.log').open('w') as app_log:
         recordings = [row['commandListRecordingId'] for row in copies]
         assert all(recordings) and len(set(recordings)) == 4, recordings
         assert recordings[1] == recordings[2] and recordings[3] == recordings[4] != recordings[5], recordings
+        graph = tool('devkit_get_snapshot_graph', 15)
+        expected_edges = set()
+        expected_nodes = set()
+        for row in draws:
+            if row['commandListHandle'] and row['commandListRecordingId']:
+                node = f"recording_{row['commandListHandle']}_{row['commandListRecordingId']}"
+                expected_nodes.add(node)
+                expected_edges.add(f"{node} --> draw_{row['index']}")
+        lines = [line.strip() for line in graph['mermaid'].splitlines() if line.strip().startswith('recording_')]
+        declarations = [line.split('[', 1)[0] for line in lines if '[' in line]
+        assert graph['commandListNodes'] == len(expected_nodes) == len(declarations), graph
+        assert set(declarations) == expected_nodes, graph
+        assert {line for line in lines if ' --> ' in line} == expected_edges, graph
         for request_id, row in enumerate(copies, start=8):
             history = tool('devkit_get_resource_history', request_id, resourceHandle=row['copyDestinationHandle'])
             writes = [event for event in history['events'] if event['binding'] == 'CopyDestination']

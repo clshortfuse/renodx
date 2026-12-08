@@ -1,5 +1,7 @@
 # DevKit D3D12 snapshot regression
 
+The snapshot graph exposes `commandListNodes`, the number of distinct (command-list handle, recording ID) pairs. The test checks one Mermaid node per pair and an edge to each recorded draw, including recordings never submitted. Rows without a known pair have no recording edge.
+
 This standalone E2E test needs Windows, a D3D12 device, Python 3, a Visual Studio Developer PowerShell, and matching x64 DevKit and MCP bridge builds. From a fresh directory containing the add-on-enabled ReShade `dxgi.dll`, `renodx-devkit.addon64`, and `renodx-mcp-bridge.exe`, run:
 
 ```powershell

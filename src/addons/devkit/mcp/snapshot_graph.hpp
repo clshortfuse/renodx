@@ -32,6 +32,7 @@ struct Result {
   std::size_t shader_nodes = 0u;
   std::size_t resource_nodes = 0u;
   std::size_t edges = 0u;
+  std::size_t command_list_nodes = 0u;
 };
 
 // NOLINTNEXTLINE(readability-identifier-naming)
@@ -39,6 +40,7 @@ inline void to_json(renodx::utils::mcp::json& j, const Result& value) {
   j = {
       {"format", "mermaid"},
       {"mermaid", value.mermaid},
+      {"commandListNodes", value.command_list_nodes},
       {"drawNodes", value.draw_nodes},
       {"shaderNodes", value.shader_nodes},
       {"resourceNodes", value.resource_nodes},
@@ -53,6 +55,7 @@ enum class EdgeKind : std::uint8_t {
   RTV,
   COPY,
   DSV,
+  RECORDING,
   COUNT,
 };
 
@@ -100,6 +103,7 @@ enum class EdgeKind : std::uint8_t {
   std::ostringstream nodes;
   std::ostringstream edges;
   std::set<std::string> shader_node_ids;
+  std::set<std::string> recording_node_ids;
   std::set<std::string> resource_node_ids;
   std::set<std::string> emitted_edges;
   std::array<std::vector<std::size_t>, static_cast<std::size_t>(EdgeKind::COUNT)> edge_indexes_by_kind;
@@ -166,6 +170,16 @@ enum class EdgeKind : std::uint8_t {
     nodes << "    " << draw_node_id << "[\"#" << draw.index << " "
           << escape_label(draw.method) << "\"]\n";
     ++result.draw_nodes;
+
+    if (draw.command_list_handle && draw.command_list_recording_id != 0u) {
+      const auto& handle = *draw.command_list_handle;
+      const auto recording = draw.command_list_recording_id;
+      const auto node_id = std::format("recording_{}_{}", handle, recording);
+      if (recording_node_ids.insert(node_id).second) {
+        nodes << std::format("    {}[\"Command list {}<br/>Recording {}\"]\n", node_id, handle, recording);
+      }
+      append_edge(std::format("{} --> {}", node_id, draw_node_id), EdgeKind::RECORDING);
+    }
 
     if (draw.pipelines.has_value()) {
       for (const auto& pipeline : draw.pipelines.value()) {
@@ -269,6 +283,7 @@ enum class EdgeKind : std::uint8_t {
   }
 
   result.shader_nodes = shader_node_ids.size();
+  result.command_list_nodes = recording_node_ids.size();
   result.resource_nodes = resource_node_ids.size();
   result.mermaid = "flowchart LR\n" + nodes.str() + edges.str();
   constexpr std::array<std::string_view, static_cast<std::size_t>(EdgeKind::COUNT)> edge_styles = {
@@ -278,6 +293,7 @@ enum class EdgeKind : std::uint8_t {
       "stroke:#fb923c,stroke-width:2px",
       "stroke:#4ade80,stroke-width:2px",
       "stroke:#2dd4bf,stroke-width:2px",
+      "stroke:#94a3b8,stroke-width:1px",
   };
   for (std::size_t kind = 0u; kind < edge_indexes_by_kind.size(); ++kind) {
     if (edge_indexes_by_kind[kind].empty()) continue;
