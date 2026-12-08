@@ -219,7 +219,7 @@ bool UpgradeRTVShader(reshade::api::command_list* cmd_list) {
 
 const renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x16EA43C2),
-    {0x25693184, {.crc32 = 0x25693184, .on_draw = &OnBeforeDepthOfField}},
+    {0x25693184, {.crc32 = 0x25693184, .code = __0x25693184, .on_draw = &OnBeforeDepthOfField}},
     {0x8BCBB918, {.crc32 = 0x8BCBB918, .code = __0x8BCBB918, .on_draw = &OnCameraMotionDraw, .on_drawn = &OnMotionDrawn}},
     {0x942C12D2, {.crc32 = 0x942C12D2, .on_draw = &OnObjectMotionDraw}},
     {0x949E4014, {.crc32 = 0x949E4014, .on_draw = &OnObjectMotionDraw}},
@@ -567,6 +567,15 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return settings[0]->GetValue() >= 1; },
     },
     new renodx::utils::settings::Setting{
+        .key = "FxDepthOfField",
+        .binding = &shader_injection.custom_depth_of_field,
+        .default_value = 100.f,
+        .label = "Depth of Field",
+        .section = "Effects",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.01f; },
+    },
+    new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
         .label = "Reset All",
         .section = "Options",
@@ -645,6 +654,7 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("FxScreenGlow", 100.f);
   renodx::utils::settings::UpdateSetting("FxBloom", 100.f);
   renodx::utils::settings::UpdateSetting("FxMotionBlur", 100.f);
+  renodx::utils::settings::UpdateSetting("FxDepthOfField", 100.f);
 }
 
 bool fired_on_init_swapchain = false;
