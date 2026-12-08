@@ -6054,6 +6054,7 @@ void RenderCapturePane(reshade::api::device* device, DeviceData* data) {
         ImGui::TreeNodeEx("", bullet_flags, "Resource");
         ImGui::PopID();
         if (ImGui::IsItemClicked()) {
+          selection.resource_view_handle = search.resource_view_handle;
           MakeSelectionCurrent(selection);
           ImGui::SetItemDefaultFocus();
         }
@@ -6103,6 +6104,7 @@ void RenderCapturePane(reshade::api::device* device, DeviceData* data) {
         ImGui::TreeNodeEx("", bullet_flags, "Dimensions");
         ImGui::PopID();
         if (ImGui::IsItemClicked()) {
+          selection.resource_view_handle = search.resource_view_handle;
           MakeSelectionCurrent(selection);
           ImGui::SetItemDefaultFocus();
         }
@@ -8820,6 +8822,38 @@ void RenderResourceCloneHotSwapControls(reshade::api::device* device, const resh
   }
 }
 
+struct __declspec(uuid("13261223-1425-409a-a3e9-60835d7500c0")) DiagnosticPanel {
+  int mode = 0;
+  float depth_range[2] = {0.f, 1.f};
+  float motion_scale[2] = {1.f, 1.f};
+  float motion_maximum = 64.f;
+  reshade::api::device* source_device = nullptr;
+  uint64_t source_view = 0;
+  std::shared_ptr<devkit_resource_analysis::PendingRequest> pending;
+  reshade::api::resource texture = {};
+  reshade::api::resource_view view = {};
+  ImVec2 size = {};
+  std::string error;
+
+  void ReleaseImage(reshade::api::effect_runtime* runtime) {
+    if (texture.handle == 0u) return;
+    runtime->get_command_queue()->wait_idle();
+    if (view.handle != 0u) {
+      runtime->get_device()->destroy_resource_view(view);
+    }
+    runtime->get_device()->destroy_resource(texture);
+    view = {};
+    texture = {};
+  }
+};
+
+void OnDestroyDiagnosticPanel(reshade::api::effect_runtime* runtime) {
+  if (auto* panel = renodx::utils::data::Get<DiagnosticPanel>(runtime)) {
+    panel->ReleaseImage(runtime);
+    renodx::utils::data::Delete(runtime, panel);
+  }
+}
+
 // Returns false selection is to be removed
 void RenderResourceView(reshade::api::effect_runtime* runtime, reshade::api::device* device, DeviceData* data, SettingSelection& selection) {
   ImGui::PushID(std::format("##resource_view_view_tab_0x{:08x}", selection.resource_view_handle).c_str());
@@ -8860,6 +8894,82 @@ void RenderResourceView(reshade::api::effect_runtime* runtime, reshade::api::dev
         case 1:
           RenderResourceViewPreview(runtime, device, data, resource);
           break;
+        case 2: {
+          if (selection.resource_view_handle == 0u) {
+            ImGui::TextDisabled("Select a captured resource view.");
+            break;
+          }
+          DiagnosticPanel* panel = nullptr;
+          renodx::utils::data::CreateOrGet(runtime, panel);
+          ImGui::Combo("Display", &panel->mode, "Depth\0Motion direction\0Motion magnitude\0");
+          if (panel->mode == 0) {
+            ImGui::InputFloat2("Depth range", panel->depth_range);
+          } else {
+            ImGui::InputFloat2("Motion scale", panel->motion_scale);
+            ImGui::InputFloat("Full magnitude", &panel->motion_maximum);
+          }
+          if (ImGui::Button("Capture")) {
+            panel->ReleaseImage(runtime);
+            panel->pending.reset();
+            panel->error.clear();
+            panel->source_device = device;
+            panel->source_view = selection.resource_view_handle;
+            if (panel->mode == 0 && !(std::isfinite(panel->depth_range[0]) && std::isfinite(panel->depth_range[1]) && panel->depth_range[1] > panel->depth_range[0])) {
+              panel->error = "Enter a finite, increasing depth range.";
+            } else if (panel->mode != 0 && !(std::isfinite(panel->motion_scale[0]) && std::isfinite(panel->motion_scale[1]) && std::isfinite(panel->motion_maximum) && panel->motion_maximum > 0.f)) {
+              panel->error = "Enter finite motion scales and a positive maximum.";
+            } else {
+              panel->pending = std::make_shared<devkit_resource_analysis::PendingRequest>();
+              panel->pending->resource_view = {selection.resource_view_handle};
+              auto& options = panel->pending->diagnostic.emplace();
+              if (panel->mode == 0) {
+                options.minimum = panel->depth_range[0];
+                options.maximum = panel->depth_range[1];
+              } else {
+                options.display = (panel->mode == 1 ? devkit_resource_analysis::DiagnosticDisplay::MOTION_DIRECTION : devkit_resource_analysis::DiagnosticDisplay::MOTION_MAGNITUDE);
+                options.maximum = panel->motion_maximum;
+                options.motion_scale_x = panel->motion_scale[0];
+                options.motion_scale_y = panel->motion_scale[1];
+              }
+              panel->pending->captured_preview.emplace();
+              data->pending_resource_analysis_requests.push_back(panel->pending);
+            }
+          }
+          if (panel->source_device != device || panel->source_view != selection.resource_view_handle) break;
+          if (const auto request = panel->pending) {
+            const std::unique_lock lock(request->mutex);
+            if (!request->completed) {
+              ImGui::TextDisabled("Waiting for capture.");
+              break;
+            }
+            if (request->result->is_error) {
+              panel->error = request->result->text;
+            } else {
+              auto& pixels = *request->captured_preview;
+              const reshade::api::subresource_data upload = {.data = pixels.rgba.data(), .row_pitch = pixels.width * 4u, .slice_pitch = pixels.width * pixels.height * 4u};
+              auto* destination = runtime->get_device();
+              constexpr auto format = reshade::api::format::r8g8b8a8_unorm;
+              constexpr auto usage = reshade::api::resource_usage::shader_resource;
+              if (destination->create_resource(reshade::api::resource_desc(pixels.width, pixels.height, 1, 1, format, 1, reshade::api::memory_heap::gpu_only, usage), &upload, usage, &panel->texture)
+                  && destination->create_resource_view(panel->texture, usage, reshade::api::resource_view_desc(format), &panel->view)) {
+                panel->size = {static_cast<float>(pixels.width), static_cast<float>(pixels.height)};
+              } else {
+                panel->error = "Could not create the preview texture or view.";
+                reshade::log::message(reshade::log::level::error, panel->error.c_str());
+                panel->ReleaseImage(runtime);
+              }
+            }
+            panel->pending.reset();
+          }
+          if (!panel->error.empty()) {
+            ImGui::TextWrapped("%s", panel->error.c_str());
+          }
+          if (panel->view.handle != 0u) {
+            const float width = std::min(ImGui::GetContentRegionAvail().x, panel->size.x);
+            ImGui::Image(panel->view.handle, {width, width * panel->size.y / panel->size.x});
+          }
+          break;
+        }
         default:
           break;
       }
@@ -9291,6 +9401,9 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         } else if (selection->get().resource_handle != 0u) {
           ImGui::RadioButton("History", &selection->get().resource_view, 0);
           ImGui::RadioButton("Preview", &selection->get().resource_view, 1);
+          if (selection->get().resource_view_handle != 0u) {
+            ImGui::RadioButton("Diagnostic", &selection->get().resource_view, 2);
+          }
         } else if (selection->get().constant_buffer_handle != 0u) {
           ImGui::RadioButton("History", &selection->get().constant_view, 0);
           ImGui::RadioButton("Preview", &selection->get().constant_view, 1);
@@ -9596,6 +9709,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
 
       reshade::register_overlay("RenoDX DevKit", OnRegisterOverlay);
+      reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyDiagnosticPanel);
 
       break;
     case DLL_PROCESS_DETACH:
@@ -9655,6 +9769,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
       reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(OnDrawOrDispatchIndirect);
       reshade::unregister_overlay("RenoDX DevKit", OnRegisterOverlay);
+      reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyDiagnosticPanel);
 
       break;
   }

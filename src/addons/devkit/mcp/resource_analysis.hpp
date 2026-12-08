@@ -64,6 +64,12 @@ struct DiagnosticPreview {
   double motion_scale_y = 1.;
 };
 
+struct PreviewPixels {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<std::uint8_t> rgba;
+};
+
 struct PendingRequest {
   reshade::api::resource_view resource_view = {0u};
   std::optional<std::filesystem::path> output_path = std::nullopt;
@@ -73,6 +79,7 @@ struct PendingRequest {
   std::string preview_mode_name = "clamped";
   bool prefer_clone = false;
   std::optional<DiagnosticPreview> diagnostic;
+  std::optional<PreviewPixels> captured_preview;
   std::mutex mutex;
   std::condition_variable cv;
   bool started = false;
@@ -640,7 +647,8 @@ inline void EncodePreviewPixel(
     PreviewMode preview_mode,
     std::string_view preview_mode_name,
     bool prefer_clone,
-    const std::optional<DiagnosticPreview>& diagnostic) {
+    const std::optional<DiagnosticPreview>& diagnostic,
+    PreviewPixels* captured_preview) {
   AnalysisTarget target = {};
   try {
     target = ResolveAnalysisTarget(context, resource_view, device, prefer_clone);
@@ -846,7 +854,7 @@ inline void EncodePreviewPixel(
       preferred_crc32 = latest_upload->crc32;
       preferred_crc32_source = "latest_upload";
     }
-    if (output_path.has_value() && output_format == OutputFormat::PNG) {
+    if (captured_preview != nullptr || (output_path.has_value() && output_format == OutputFormat::PNG)) {
       preview_pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
     }
     if (output_path.has_value() && output_format == OutputFormat::EXR) {
@@ -960,7 +968,11 @@ inline void EncodePreviewPixel(
       json output_json = nullptr;
       json hash_dump_json = nullptr;
       std::optional<std::string> output_error = std::nullopt;
-      if (output_path.has_value()) {
+      if (diagnostic.has_value() && diagnostic->display != DiagnosticDisplay::DEPTH && channel_count < 2u) {
+        output_error = "Motion display requires at least two decoded channels.";
+      } else if (captured_preview != nullptr) {
+        *captured_preview = {.width = width, .height = height, .rgba = std::move(preview_pixels)};
+      } else if (output_path.has_value()) {
         std::error_code filesystem_error;
         const auto parent_path = output_path->parent_path();
         if (!parent_path.empty()) {
@@ -974,9 +986,7 @@ inline void EncodePreviewPixel(
         } else {
           switch (output_format) {
             case OutputFormat::PNG:
-              if (diagnostic.has_value() && diagnostic->display != DiagnosticDisplay::DEPTH && channel_count < 2u) {
-                output_error = "Motion display requires at least two decoded channels.";
-              } else if (!WritePngPreview(output_path.value(), width, height, preview_pixels)) {
+              if (!WritePngPreview(output_path.value(), width, height, preview_pixels)) {
                 output_error = std::format(
                     "Failed to write preview PNG to '{}'.",
                     output_path->string());
@@ -1572,7 +1582,8 @@ inline void ProcessPendingRequests(
           request->preview_mode,
           request->preview_mode_name,
           request->prefer_clone,
-          request->diagnostic);
+          request->diagnostic,
+          request->captured_preview ? &*request->captured_preview : nullptr);
     } catch (const std::exception& exception) {
       result = ToolResult{
           .text = exception.what(),

@@ -269,6 +269,8 @@ This is the authoritative way to answer whether the upgraded path is actually pr
 
 `devkit_analyze_resource` can write both preview and HDR-preserving outputs.
 
+For an in-game check without writing a file, select the **Resource** or **Dimensions** row of a captured shader resource view. Choose **Diagnostic**, set the depth range or motion-vector scales, and click **Capture**. The image is frozen; click **Capture** again to sample the live view with new settings. **Preview** remains the ordinary texture view.
+
 - `.png`
   SDR preview only
   Set `diagnosticDisplay: "depth"` to map the decoded red channel to opaque grayscale.
