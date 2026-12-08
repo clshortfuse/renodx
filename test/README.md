@@ -43,3 +43,22 @@ package is downloaded and extracted when the test suite is built.
   Direct3D and OpenGL, the safe Vulkan descriptor-set 0 interpretation,
   explicit Vulkan descriptor sets, descriptor mapping, and pipeline-layout
   destruction.
+
+### DevKit panel: native D3D11 pixel test
+
+From the repository root in an x64 Visual Studio Developer PowerShell, with the
+usual DevKit build dependencies installed, run the standalone fixture build.
+Supply the x64 DLL from ReShade 6.8.0 **with add-on support**; the runner checks
+its SHA-256 before loading it.
+
+```powershell
+cmake -S test\devkit_panel -B build\panel-test -G Ninja -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Debug '-DRESHADE_DLL=C:\path\to\ReShade64.dll'
+cmake --build build\panel-test --target panel_host devkit
+ctest --test-dir build\panel-test -R '^devkit_panel_d3d11$' --output-on-failure
+```
+
+The test selects the diagnostic tab and activates Capture programmatically. It
+checks native readback from the SRV submitted to ImGui for depth, changed-range
+recapture, motion direction, and magnitude, then checks runtime cleanup. A
+negative control substitutes the first capture for the second and requires the
+pixel check to reject it. This tests the D3D11 rendering path, not mouse input.
