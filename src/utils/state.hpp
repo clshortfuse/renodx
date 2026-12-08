@@ -3719,6 +3719,55 @@ static void OnResetCommandList(reshade::api::command_list* cmd_list) {
   });
 }
 
+namespace internal {
+
+[[nodiscard]] inline std::optional<descriptor::DescriptorHeapSlot> CopyBoundTableSlot(
+    reshade::api::command_list* cmd_list, reshade::api::shader_stage stage,
+    reshade::api::descriptor_type type, uint32_t slot, uint32_t space) {
+  auto* device = cmd_list->get_device();
+  auto* descriptor_data = data::Get<descriptor::DeviceData>(device);
+  if (descriptor_data == nullptr) return std::nullopt;
+  const auto tables = CopyBoundDescriptorTables(cmd_list,
+      (bitwise::HasAnyFlag(stage, reshade::api::shader_stage::all_graphics) ? PipelineBindPoint::GRAPHICS : PipelineBindPoint::COMPUTE));
+  if (!tables.has_value() || !tables->known) return std::nullopt;
+  const auto binding_type = GetResourceViewBindingType(type);
+  std::optional<descriptor::DescriptorHeapSlot> result;
+  const auto resolve_ranges = [&](const auto& ranges, reshade::api::descriptor_table table) {
+    for (const auto& range : ranges) {
+      if (GetResourceViewBindingType(range.type) != binding_type
+          || !bitwise::HasAnyFlag(range.visibility, stage)
+          || range.dx_register_space != space || slot < range.dx_register_index
+          || slot - range.dx_register_index >= range.count) continue;
+      reshade::api::descriptor_heap heap = {};
+      uint32_t offset = 0u;
+      device->get_descriptor_heap_offset(table, range.binding + (slot - range.dx_register_index), 0u, &heap, &offset);
+      const std::shared_lock lock(descriptor_data->mutex);
+      const auto found = descriptor_data->heaps.find(heap.handle);
+      if (found == descriptor_data->heaps.end() || offset >= found->second.size()) continue;
+      const auto& binding = found->second[offset];
+      if (GetResourceViewBindingType(binding.type) == binding_type) {
+        result = binding;
+        return;
+      }
+    }
+  };
+  pipeline_layout::GetPipelineLayoutData(tables->layout, [&](const auto* layout_data) {
+    for (const auto& [parameter, table] : tables->tables.entries()) {
+      if (parameter >= layout_data->params.size() || table.handle == 0u) continue;
+      const auto& param = layout_data->params[parameter];
+      if (param.type == reshade::api::pipeline_layout_param_type::descriptor_table) {
+        resolve_ranges(std::span(param.descriptor_table.ranges, param.descriptor_table.count), table);
+      } else if (param.type == reshade::api::pipeline_layout_param_type::descriptor_table_with_static_samplers) {
+        resolve_ranges(std::span(param.descriptor_table_with_static_samplers.ranges,
+                           param.descriptor_table_with_static_samplers.count), table);
+      }
+      if (result.has_value()) return;
+    }
+  });
+  return result;
+}
+}  // namespace internal
+
 [[nodiscard]] inline std::optional<reshade::api::buffer_range> CopyBoundConstantBuffer(
     reshade::api::command_list* cmd_list,
     reshade::api::shader_stage stage,
@@ -3745,45 +3794,9 @@ static void OnResetCommandList(reshade::api::command_list* cmd_list) {
         }
       });
   if (result.has_value()) return result;
-  auto* descriptor_data = data::Get<descriptor::DeviceData>(cmd_list->get_device());
-  if (descriptor_data == nullptr) return std::nullopt;
-  const auto tables = CopyBoundDescriptorTables(cmd_list,
-      (domain == GRAPHICS_ROOT_DOMAIN ? PipelineBindPoint::GRAPHICS : PipelineBindPoint::COMPUTE));
-  if (!tables.has_value() || !tables->known) return std::nullopt;
-  const auto resolve_ranges = [&](const auto& ranges, reshade::api::descriptor_table table) {
-    for (const auto& range : ranges) {
-      if (range.type != reshade::api::descriptor_type::constant_buffer
-          || !bitwise::HasAnyFlag(range.visibility, stage)
-          || range.dx_register_space != space || slot < range.dx_register_index
-          || slot - range.dx_register_index >= range.count) continue;
-      reshade::api::descriptor_heap heap = {};
-      uint32_t offset = 0u;
-      cmd_list->get_device()->get_descriptor_heap_offset(
-          table, range.binding + (slot - range.dx_register_index), 0u, &heap, &offset);
-      const std::shared_lock lock(descriptor_data->mutex);
-      const auto found = descriptor_data->heaps.find(heap.handle);
-      if (found == descriptor_data->heaps.end() || offset >= found->second.size()) continue;
-      const auto& binding = found->second[offset];
-      if (binding.type == reshade::api::descriptor_type::constant_buffer) {
-        result = binding.buffer_range;
-        return;
-      }
-    }
-  };
-  pipeline_layout::GetPipelineLayoutData(tables->layout, [&](const auto* layout_data) {
-    for (const auto& [parameter, table] : tables->tables.entries()) {
-      if (parameter >= layout_data->params.size() || table.handle == 0u) continue;
-      const auto& param = layout_data->params[parameter];
-      if (param.type == reshade::api::pipeline_layout_param_type::descriptor_table) {
-        resolve_ranges(std::span(param.descriptor_table.ranges, param.descriptor_table.count), table);
-      } else if (param.type == reshade::api::pipeline_layout_param_type::descriptor_table_with_static_samplers) {
-        resolve_ranges(std::span(param.descriptor_table_with_static_samplers.ranges,
-                           param.descriptor_table_with_static_samplers.count), table);
-      }
-      if (result.has_value()) return;
-    }
-  });
-  return result;
+  const auto binding = internal::CopyBoundTableSlot(cmd_list, stage, reshade::api::descriptor_type::constant_buffer, slot, space);
+  if (!binding.has_value()) return std::nullopt;
+  return binding->buffer_range;
 }
 
 [[nodiscard]] inline std::optional<ShaderStagePushState> CopyShaderStagePushState(
@@ -3900,7 +3913,12 @@ static void OnResetCommandList(reshade::api::command_list* cmd_list) {
 
   const auto* state = internal::GetTrackedSnapshotData(cmd_list, cache);
   if (state == nullptr) return {0u};
-  return state->GetBoundResourceView(stage, type, slot, space);
+  const auto view = state->GetBoundResourceView(stage, type, slot, space);
+  if (view.handle == 0u && device_api == reshade::api::device_api::d3d12
+      && GetSingleTrackedShaderStageIndex(stage) < TRACKED_SHADER_STAGE_COUNT && IsResourceViewDescriptorType(type)) {
+    if (const auto binding = internal::CopyBoundTableSlot(cmd_list, stage, type, slot, space)) return binding->resource_view;
+  }
+  return view;
 }
 
 [[nodiscard]] inline reshade::api::resource_view GetRenderTarget(
