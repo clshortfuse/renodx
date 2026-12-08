@@ -1851,9 +1851,8 @@ static void OnInitPipelineLayout(
   }
 
   {
-    // Should update before fanning out to others and any pipeline creation
-    utils::pipeline_layout::UpdatePipelineLayoutData(layout, [&](utils::pipeline_layout::PipelineLayoutData& pipeline_data) {
-      pipeline_data.layout = layout;
+    // A tracker handoff can move parameter capture after this init callback.
+    utils::pipeline_layout::CreatePipelineLayoutData(layout, [&](utils::pipeline_layout::PipelineLayoutData& pipeline_data) {
       pipeline_data.replacement_layout = injection_layout;
       pipeline_data.injection_index = injection_index;
       pipeline_data.injection_layout = injection_layout;
