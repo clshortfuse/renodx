@@ -274,6 +274,9 @@ This is the authoritative way to answer whether the upgraded path is actually pr
   Set `diagnosticDisplay: "depth"` to map the decoded red channel to opaque grayscale.
   `displayMinimum` and `displayMaximum` select the black and white endpoints (default `0` and `1`)
   before preview encoding. This does not linearize device depth, infer reversed Z, or change the reported statistics.
+  Use `motionMagnitude` for opaque grayscale speed or `motionDirection` for direction encoded as color.
+  Both read decoded R and G as X and Y. `motionScaleX` and `motionScaleY` default to `1`; set them to convert the source units or flip an axis.
+  Zero motion is black. Magnitude reaches full scale at `displayMaximum` (default `64` in the scaled units).
 - `.exr`
   HDR-preserving `RGBA16F` dump
 

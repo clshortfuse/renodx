@@ -54,9 +54,14 @@ enum class OutputFormat : std::uint8_t {
   BIN = 2,
 };
 
-struct DepthDisplayRange {
+enum class DiagnosticDisplay { DEPTH, MOTION_MAGNITUDE, MOTION_DIRECTION };
+
+struct DiagnosticPreview {
+  DiagnosticDisplay display = DiagnosticDisplay::DEPTH;
   double minimum = 0.;
   double maximum = 1.;
+  double motion_scale_x = 1.;
+  double motion_scale_y = 1.;
 };
 
 struct PendingRequest {
@@ -67,7 +72,7 @@ struct PendingRequest {
   PreviewMode preview_mode = PreviewMode::CLAMPED;
   std::string preview_mode_name = "clamped";
   bool prefer_clone = false;
-  std::optional<DepthDisplayRange> depth_display;
+  std::optional<DiagnosticPreview> diagnostic;
   std::mutex mutex;
   std::condition_variable cv;
   bool started = false;
@@ -635,7 +640,7 @@ inline void EncodePreviewPixel(
     PreviewMode preview_mode,
     std::string_view preview_mode_name,
     bool prefer_clone,
-    const std::optional<DepthDisplayRange>& depth_display) {
+    const std::optional<DiagnosticPreview>& diagnostic) {
   AnalysisTarget target = {};
   try {
     target = ResolveAnalysisTarget(context, resource_view, device, prefer_clone);
@@ -864,14 +869,32 @@ inline void EncodePreviewPixel(
           }
           if (!preview_pixels.empty()) {
             float display_rgba[4];
-            if (depth_display.has_value()) {
-              const double normalized = (rgba[0] - depth_display->minimum) / (depth_display->maximum - depth_display->minimum);
-              const float depth_value = (std::isfinite(rgba[0]) ? static_cast<float>(std::clamp(normalized, 0., 1.)) : rgba[0]);
-              display_rgba[0] = display_rgba[1] = display_rgba[2] = depth_value;
+            if (diagnostic.has_value()) {
+              if (diagnostic->display == DiagnosticDisplay::DEPTH) {
+                const double normalized = (rgba[0] - diagnostic->minimum) / (diagnostic->maximum - diagnostic->minimum);
+                const float depth_value = (std::isfinite(rgba[0]) ? static_cast<float>(std::clamp(normalized, 0., 1.)) : rgba[0]);
+                display_rgba[0] = display_rgba[1] = display_rgba[2] = depth_value;
+              } else {
+                const double x_motion = rgba[0] * diagnostic->motion_scale_x;
+                const double y_motion = rgba[1] * diagnostic->motion_scale_y;
+                const double length = std::hypot(x_motion, y_motion);
+                const float magnitude = (std::isfinite(length) ? static_cast<float>(std::min(length / diagnostic->maximum, 1.)) : std::numeric_limits<float>::quiet_NaN());
+                if (diagnostic->display == DiagnosticDisplay::MOTION_DIRECTION && length > 0. && std::isfinite(length)) {
+                  // Project the unit direction onto three axes spaced 120 degrees apart.
+                  const double x = x_motion / length;
+                  const double y = y_motion / length;
+                  constexpr double sin_120 = 0.8660254037844386;
+                  display_rgba[0] = static_cast<float>(0.5 * magnitude * (1. + x));
+                  display_rgba[1] = static_cast<float>(0.5 * magnitude * (1. - 0.5 * x - sin_120 * y));
+                  display_rgba[2] = static_cast<float>(0.5 * magnitude * (1. - 0.5 * x + sin_120 * y));
+                } else {
+                  display_rgba[0] = display_rgba[1] = display_rgba[2] = magnitude;
+                }
+              }
               display_rgba[3] = 1.f;
             }
             EncodePreviewPixel(
-                depth_display.has_value() ? display_rgba : rgba,
+                diagnostic.has_value() ? display_rgba : rgba,
                 preview_mode,
                 preview_pixels.data() + ((static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u));
           }
@@ -951,7 +974,9 @@ inline void EncodePreviewPixel(
         } else {
           switch (output_format) {
             case OutputFormat::PNG:
-              if (!WritePngPreview(output_path.value(), width, height, preview_pixels)) {
+              if (diagnostic.has_value() && diagnostic->display != DiagnosticDisplay::DEPTH && channel_count < 2u) {
+                output_error = "Motion display requires at least two decoded channels.";
+              } else if (!WritePngPreview(output_path.value(), width, height, preview_pixels)) {
                 output_error = std::format(
                     "Failed to write preview PNG to '{}'.",
                     output_path->string());
@@ -1241,10 +1266,16 @@ inline void EncodePreviewPixel(
       }
       if (!output_json.is_null()) {
         if (output_format == OutputFormat::PNG) {
-          if (depth_display.has_value()) {
-            output_json["diagnosticDisplay"] = "depth";
-            output_json["displayMinimum"] = depth_display->minimum;
-            output_json["displayMaximum"] = depth_display->maximum;
+          if (diagnostic.has_value()) {
+            if (diagnostic->display == DiagnosticDisplay::DEPTH) {
+              output_json["diagnosticDisplay"] = "depth";
+              output_json["displayMinimum"] = diagnostic->minimum;
+            } else {
+              output_json["diagnosticDisplay"] = (diagnostic->display == DiagnosticDisplay::MOTION_DIRECTION ? "motionDirection" : "motionMagnitude");
+              output_json["motionScaleX"] = diagnostic->motion_scale_x;
+              output_json["motionScaleY"] = diagnostic->motion_scale_y;
+            }
+            output_json["displayMaximum"] = diagnostic->maximum;
           }
           result["preview"] = output_json;
         } else {
@@ -1359,23 +1390,35 @@ inline void EncodePreviewPixel(
 
   auto request = std::make_shared<PendingRequest>();
   const auto display = mcp_arguments::GetOptional<std::string>(arguments, "diagnosticDisplay").value_or("color");
-  if (display == "depth") {
+  if (display == "depth" || display == "motionMagnitude" || display == "motionDirection") {
     if (!output_path.has_value() || output_path->extension() != L".png") {
-      throw std::runtime_error("Depth display requires a PNG outputPath.");
+      throw std::runtime_error("Diagnostic display requires a PNG outputPath.");
     }
-    const auto read_endpoint = [&](std::string_view key, double fallback) {
+    const auto read_number = [&](std::string_view key, double fallback) {
       const auto* value = mcp_arguments::FindValue(arguments, key);
       if (value == nullptr) return fallback;
       if (!value->is_number()) throw std::runtime_error(std::format("{} must be a number.", key));
       return value->get<double>();
     };
-    const DepthDisplayRange range{.minimum = read_endpoint("displayMinimum", 0.), .maximum = read_endpoint("displayMaximum", 1.)};
-    if (!(range.maximum > range.minimum) || !std::isfinite(range.maximum - range.minimum)) {
-      throw std::runtime_error("Depth display requires a finite positive range.");
+    if (display == "depth") {
+      request->diagnostic = DiagnosticPreview{.minimum = read_number("displayMinimum", 0.), .maximum = read_number("displayMaximum", 1.)};
+    } else {
+      request->diagnostic = DiagnosticPreview{
+          .display = (display == "motionDirection" ? DiagnosticDisplay::MOTION_DIRECTION : DiagnosticDisplay::MOTION_MAGNITUDE),
+          .maximum = read_number("displayMaximum", 64.),
+          .motion_scale_x = read_number("motionScaleX", 1.),
+          .motion_scale_y = read_number("motionScaleY", 1.),
+      };
+      if (!std::isfinite(request->diagnostic->motion_scale_x) || !std::isfinite(request->diagnostic->motion_scale_y)) {
+        throw std::runtime_error("Motion scales must be finite.");
+      }
     }
-    request->depth_display = range;
+    const auto& range = *request->diagnostic;
+    if (!(range.maximum > range.minimum) || !std::isfinite(range.maximum - range.minimum)) {
+      throw std::runtime_error("Diagnostic display requires a finite positive range.");
+    }
   } else if (display != "color") {
-    throw std::runtime_error("diagnosticDisplay must be color or depth.");
+    throw std::runtime_error("diagnosticDisplay must be color, depth, motionMagnitude, or motionDirection.");
   }
   request->resource_view = reshade::api::resource_view{resource_view_handle};
   request->output_path = std::move(output_path);
@@ -1529,7 +1572,7 @@ inline void ProcessPendingRequests(
           request->preview_mode,
           request->preview_mode_name,
           request->prefer_clone,
-          request->depth_display);
+          request->diagnostic);
     } catch (const std::exception& exception) {
       result = ToolResult{
           .text = exception.what(),
