@@ -18,7 +18,7 @@
 
 .PARAMETER Tools
   Limits setup and status checks to the selected managed tools. The default is all managed tools.
-  Use 'streamline' to provision/check the pinned NVIDIA SDK runtime sets.
+  Use 'streamline' alone to provision/check only the pinned NVIDIA runtime sets, without configuring the Windows SDK or copying fxc.exe.
 
 .EXAMPLE
     .\setup-dev-env.ps1 -Install
@@ -892,8 +892,23 @@ function Install-WindowsSdk {
 
 ### Script root: minimal orchestration
 # Install or report tools
-Import-HelperModule
 Initialize-BinDir
+if ($selectedTools.Count -eq 1 -and $selectedTools[0] -eq 'streamline') {
+  $toolActionCount = Install-Tools
+  Write-Info (Get-ToolStatusLine -Name 'streamline')
+  if ($isDryRun) {
+    if ($toolActionCount -gt 0) { Write-Info 'Next: use -Update to install the configured Streamline runtime sets.' }
+  } else {
+    $missing = @(Get-ToolMissingFiles -Name 'streamline')
+    if ($missing.Count -gt 0) {
+      Write-Warn "Streamline setup incomplete: $($missing -join ', ')"
+      exit 1
+    }
+  }
+  return
+}
+
+Import-HelperModule
 # Ensure Windows SDK / fxc.exe (needed early for fxc.exe copy)
 [void](Test-WindowsSdk)
 
