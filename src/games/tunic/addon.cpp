@@ -218,6 +218,7 @@ bool UpgradeRTVShader(reshade::api::command_list* cmd_list) {
 }
 
 const renodx::mods::shader::CustomShaders custom_shaders = {
+    CustomShaderEntry(0x16EA43C2),
     {0x25693184, {.crc32 = 0x25693184, .on_draw = &OnBeforeDepthOfField}},
     {0x8BCBB918, {.crc32 = 0x8BCBB918, .code = __0x8BCBB918, .on_draw = &OnCameraMotionDraw, .on_drawn = &OnMotionDrawn}},
     {0x942C12D2, {.crc32 = 0x942C12D2, .on_draw = &OnObjectMotionDraw}},
@@ -538,6 +539,15 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.02f; },
     },
     new renodx::utils::settings::Setting{
+        .key = "FxBloom",
+        .binding = &shader_injection.bloom_reduction,
+        .default_value = 100.f,
+        .label = "Bloom",
+        .section = "Effects",
+        .max = 100.f,
+        .parse = [](float value) { return 1.f - value * 0.01f; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "FxScreenGlow",
         .binding = &CUSTOM_SCREEN_GLOW,
         .default_value = 100.f,
@@ -633,6 +643,7 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("ColorGradeLUTSampling", 0.f);
   renodx::utils::settings::UpdateSetting("FxNoise", 50.f);
   renodx::utils::settings::UpdateSetting("FxScreenGlow", 100.f);
+  renodx::utils::settings::UpdateSetting("FxBloom", 100.f);
   renodx::utils::settings::UpdateSetting("FxMotionBlur", 100.f);
 }
 

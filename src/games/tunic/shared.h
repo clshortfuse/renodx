@@ -59,6 +59,7 @@ struct ShaderInjectData {
   float camera_jitter_ndc_y;
   float camera_orthographic_motion_enabled;
   float camera_padding;
+  float bloom_reduction;
 };
 
 #ifndef __cplusplus
