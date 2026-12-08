@@ -271,6 +271,9 @@ This is the authoritative way to answer whether the upgraded path is actually pr
 
 - `.png`
   SDR preview only
+  Set `diagnosticDisplay: "depth"` to map the decoded red channel to opaque grayscale.
+  `displayMinimum` and `displayMaximum` select the black and white endpoints (default `0` and `1`)
+  before preview encoding. This does not linearize device depth, infer reversed Z, or change the reported statistics.
 - `.exr`
   HDR-preserving `RGBA16F` dump
 

@@ -54,6 +54,11 @@ enum class OutputFormat : std::uint8_t {
   BIN = 2,
 };
 
+struct DepthDisplayRange {
+  double minimum = 0.;
+  double maximum = 1.;
+};
+
 struct PendingRequest {
   reshade::api::resource_view resource_view = {0u};
   std::optional<std::filesystem::path> output_path = std::nullopt;
@@ -62,6 +67,7 @@ struct PendingRequest {
   PreviewMode preview_mode = PreviewMode::CLAMPED;
   std::string preview_mode_name = "clamped";
   bool prefer_clone = false;
+  std::optional<DepthDisplayRange> depth_display;
   std::mutex mutex;
   std::condition_variable cv;
   bool started = false;
@@ -628,7 +634,8 @@ inline void EncodePreviewPixel(
     const std::optional<std::string>& name_prefix,
     PreviewMode preview_mode,
     std::string_view preview_mode_name,
-    bool prefer_clone) {
+    bool prefer_clone,
+    const std::optional<DepthDisplayRange>& depth_display) {
   AnalysisTarget target = {};
   try {
     target = ResolveAnalysisTarget(context, resource_view, device, prefer_clone);
@@ -856,8 +863,15 @@ inline void EncodePreviewPixel(
             break;
           }
           if (!preview_pixels.empty()) {
+            float display_rgba[4];
+            if (depth_display.has_value()) {
+              const double normalized = (rgba[0] - depth_display->minimum) / (depth_display->maximum - depth_display->minimum);
+              const float depth_value = (std::isfinite(rgba[0]) ? static_cast<float>(std::clamp(normalized, 0., 1.)) : rgba[0]);
+              display_rgba[0] = display_rgba[1] = display_rgba[2] = depth_value;
+              display_rgba[3] = 1.f;
+            }
             EncodePreviewPixel(
-                rgba,
+                depth_display.has_value() ? display_rgba : rgba,
                 preview_mode,
                 preview_pixels.data() + ((static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u));
           }
@@ -1227,6 +1241,11 @@ inline void EncodePreviewPixel(
       }
       if (!output_json.is_null()) {
         if (output_format == OutputFormat::PNG) {
+          if (depth_display.has_value()) {
+            output_json["diagnosticDisplay"] = "depth";
+            output_json["displayMinimum"] = depth_display->minimum;
+            output_json["displayMaximum"] = depth_display->maximum;
+          }
           result["preview"] = output_json;
         } else {
           result["dump"] = output_json;
@@ -1339,6 +1358,25 @@ inline void EncodePreviewPixel(
   }
 
   auto request = std::make_shared<PendingRequest>();
+  const auto display = mcp_arguments::GetOptional<std::string>(arguments, "diagnosticDisplay").value_or("color");
+  if (display == "depth") {
+    if (!output_path.has_value() || output_path->extension() != L".png") {
+      throw std::runtime_error("Depth display requires a PNG outputPath.");
+    }
+    const auto read_endpoint = [&](std::string_view key, double fallback) {
+      const auto* value = mcp_arguments::FindValue(arguments, key);
+      if (value == nullptr) return fallback;
+      if (!value->is_number()) throw std::runtime_error(std::format("{} must be a number.", key));
+      return value->get<double>();
+    };
+    const DepthDisplayRange range{.minimum = read_endpoint("displayMinimum", 0.), .maximum = read_endpoint("displayMaximum", 1.)};
+    if (!(range.maximum > range.minimum) || !std::isfinite(range.maximum - range.minimum)) {
+      throw std::runtime_error("Depth display requires a finite positive range.");
+    }
+    request->depth_display = range;
+  } else if (display != "color") {
+    throw std::runtime_error("diagnosticDisplay must be color or depth.");
+  }
   request->resource_view = reshade::api::resource_view{resource_view_handle};
   request->output_path = std::move(output_path);
   request->output_directory = std::nullopt;
@@ -1490,7 +1528,8 @@ inline void ProcessPendingRequests(
           request->name_prefix,
           request->preview_mode,
           request->preview_mode_name,
-          request->prefer_clone);
+          request->prefer_clone,
+          request->depth_display);
     } catch (const std::exception& exception) {
       result = ToolResult{
           .text = exception.what(),
