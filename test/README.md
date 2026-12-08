@@ -27,6 +27,9 @@ package is downloaded and extracted when the test suite is built.
   Vulkan SPIR-V and both remain available through `__ALL_CUSTOM_SHADERS`.
 - `render_pass_behavior` verifies automatic, legacy mutable, and caller-owned
   descriptor-table paths with deterministic GPU readback.
+- `bound_table_view_d3d12` rebinds a compute descriptor table between dispatches.
+  GPU readback and the addon's `GetBoundResourceView` lookup must both report
+  texture widths 13 then 29 for `t2, space3`; the lookup in space 4 must stay empty.
 - `resource_upgrade_transfer` verifies RGBA8 and RGB10A2 upload/readback through
   cloned RGBA16F resources. Vulkan controls first verify native packed transfer
   behavior, then independently validate application-visible readback and the
