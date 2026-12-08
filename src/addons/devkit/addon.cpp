@@ -7966,31 +7966,6 @@ void DrawSettingUint32Textbox(const char* label, const char* key, T* value) {
   ImGui::PopID();
 }
 
-template <typename T = float>
-void DrawSettingDecimalTextbox(const char* label, const char* key, T* value) {
-  char temp[32] = "";
-  T temp_value = *value;
-  std::format("{}", temp_value).copy(temp, 32);
-
-  ImGui::PushID(key);
-  if (ImGui::InputText(label, temp, 32, ImGuiInputTextFlags_CharsDecimal)) {
-    std::string temp_string = temp;
-    auto pos = temp_string.find_last_not_of("\t\n\v\f\r ");
-    if (pos != std::string_view::npos) {
-      temp_string = {temp_string.data(), temp_string.data() + pos + 1};
-    }
-
-    if (temp_string.empty()) {
-      temp_value = 0;
-    } else {
-      std::from_chars(temp_string.data(), temp_string.data() + temp_string.size(), temp_value);
-    }
-    *value = temp_value;
-    reshade::set_config_value(nullptr, "renodx-dev", key, temp_value);
-  }
-  ImGui::PopID();
-}
-
 [[nodiscard]] bool BeginSettingsSection(const char* label, bool default_open = true) {
   ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanFullWidth;
   if (default_open) {
@@ -8123,7 +8098,12 @@ struct SettingsDeviceOption {
   }
 
   if (BeginSettingsSection("Other")) {
-    DrawSettingDecimalTextbox("FPS Limit", "FPSLimit", &renodx::utils::swapchain::fps_limit);
+    std::atomic_ref fps_limit(renodx::utils::swapchain::fps_limit);
+    float target_fps = fps_limit.load(std::memory_order_relaxed);
+    if (ImGui::InputFloat("FPS Limit", &target_fps, 0.f, 0.f, "%.3f")) {
+      fps_limit.store(target_fps, std::memory_order_relaxed);
+      reshade::set_config_value(nullptr, "renodx-dev", "FPSLimit", target_fps);
+    }
 
     EndSettingsSection();
   }
@@ -9041,6 +9021,10 @@ void RenderConstantBufferView(reshade::api::device* device, DeviceData* data, Se
 }
 
 void InitializeUserSettings() {
+  float target_fps;
+  if (reshade::get_config_value(nullptr, "renodx-dev", "FPSLimit", target_fps)) {
+    std::atomic_ref(renodx::utils::swapchain::fps_limit).store(target_fps, std::memory_order_relaxed);
+  }
   {
     char temp[256] = "";
     size_t size = 256;

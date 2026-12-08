@@ -9,11 +9,13 @@
 #include <dxgi1_6.h>
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <deque>
 #include <functional>
 #include <ios>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -574,13 +576,6 @@ static void ResizeBuffer(
 
 namespace internal {
 static bool attached = false;
-static std::chrono::high_resolution_clock::time_point last_time_point;
-static float last_fps_limit;
-static auto busy_spin_duration = std::chrono::nanoseconds(0);
-static std::uint32_t busy_spin_failures = 0;
-
-static std::deque<std::chrono::nanoseconds> wait_latency_history;
-static const size_t MAX_LATENCY_HISTORY_SIZE = 1000;
 
 struct __declspec(uuid("852928f5-3c73-4c9d-9d1a-f572b35fbf80")) SharedData {};
 
@@ -754,14 +749,22 @@ static void OnPresent(
     const reshade::api::rect* dest_rect,
     uint32_t dirty_rect_count,
     const reshade::api::rect* dirty_rects) {
-  if (last_fps_limit != fps_limit) {
+  // Host and generated-frame presents can run concurrently on different threads.
+  static thread_local std::chrono::high_resolution_clock::time_point last_time_point;
+  static thread_local float last_fps_limit = 0.f;
+  static thread_local std::chrono::nanoseconds busy_spin_duration{0};
+  static thread_local std::uint32_t busy_spin_failures = 0;
+  static thread_local std::deque<std::chrono::nanoseconds> wait_latency_history;
+  constexpr size_t max_latency_history_size = 1000;
+  const float target_fps = std::atomic_ref(fps_limit).load(std::memory_order_relaxed);
+  if (last_fps_limit != target_fps) {
     busy_spin_duration = std::chrono::nanoseconds(0);
     wait_latency_history.clear();
-    last_fps_limit = fps_limit;
+    last_fps_limit = target_fps;
   }
-  if (fps_limit <= 0.f) return;
+  if (target_fps <= 0.f) return;
 
-  const auto time_per_frame = std::chrono::high_resolution_clock::duration(std::chrono::milliseconds(1000)) / static_cast<double>(fps_limit);
+  const auto time_per_frame = std::chrono::high_resolution_clock::duration(std::chrono::milliseconds(1000)) / static_cast<double>(target_fps);
   const auto next_time_point = last_time_point + time_per_frame;
 
   auto now = std::chrono::high_resolution_clock::now();
@@ -773,20 +776,19 @@ static void OnPresent(
 
   // Use sleep/timer for as much as reliably possible
   auto wait_duration = time_till_next_frame - busy_spin_duration;
-  bool changed_busy_spin_duration = false;
   if (wait_duration.count() > 0) {
 #if defined(RENODX_FPS_LIMIT_HR_TIMER)
-    static const HANDLE WAITABLE_TIMER = CreateWaitableTimerExW(
+    static thread_local const std::unique_ptr<void, decltype(&CloseHandle)> waitable_timer(CreateWaitableTimerExW(
         nullptr, nullptr,
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-        TIMER_ALL_ACCESS);
+        TIMER_ALL_ACCESS), &CloseHandle);
     auto remaining = wait_duration;
     auto ticks = remaining.count() / 100;  // 100ns ticks
     while (remaining.count() > 0) {
       LARGE_INTEGER due;
       due.QuadPart = -ticks;
-      SetWaitableTimerEx(WAITABLE_TIMER, &due, 0, nullptr, nullptr, nullptr, 0);
-      WaitForSingleObject(WAITABLE_TIMER, INFINITE);
+      SetWaitableTimerEx(waitable_timer.get(), &due, 0, nullptr, nullptr, nullptr, 0);
+      WaitForSingleObject(waitable_timer.get(), INFINITE);
       remaining = next_time_point - busy_spin_duration - std::chrono::high_resolution_clock::now();
     }
 #else
@@ -799,17 +801,15 @@ static void OnPresent(
 
     // Record the wait latency
     wait_latency_history.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(wait_latency));
-    auto current_size = wait_latency_history.size() + 1;
-    if (current_size > MAX_LATENCY_HISTORY_SIZE) {
+    if (wait_latency_history.size() > max_latency_history_size) {
       wait_latency_history.pop_front();
-      --current_size;
     }
 
     // Calculate the worst 1% latency
-    if (current_size >= MAX_LATENCY_HISTORY_SIZE * 0.10f) {  // Ensure enough data points
+    if (wait_latency_history.size() >= max_latency_history_size / 10) {
       auto sorted_latencies = wait_latency_history;
       std::ranges::sort(sorted_latencies, std::greater<>());
-      auto worst_1_percent = sorted_latencies[current_size * 0.01];
+      auto worst_1_percent = sorted_latencies[sorted_latencies.size() / 100];
       busy_spin_duration = std::chrono::duration_cast<std::chrono::nanoseconds>(worst_1_percent * 1.5);
     }
 
@@ -818,7 +818,7 @@ static void OnPresent(
   } else {
     ++busy_spin_failures;
 
-    if (busy_spin_failures > fps_limit) {
+    if (busy_spin_failures > target_fps) {
       // Full second of failures, try increasing
       busy_spin_failures = 0;
 
