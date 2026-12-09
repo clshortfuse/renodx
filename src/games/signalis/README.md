@@ -1,7 +1,6 @@
 # SIGNALIS
 
-This WIP addon was recovered from an older local stash and updated against
-`main` at `374d07bf`. The resource upgrade now covers both captured UNORM chains.
+This addon is rebased against `main` (`bfdb52d3`). The resource upgrade covers both captured UNORM chains.
 
 ## Shader findings
 
@@ -21,7 +20,10 @@ A swapchain-only upgrade cannot recover values lost in the 640x360 scene target.
 
 The shader dumps also contain explicit destructive operations:
 
-- `0x3C58524F`: scene/bloom/vignette composite, then RGB `saturate` and sRGB encoding.
+- `0x3C58524F`: Post FX v1 uber shader (scene/bloom/vignette composite, then RGB
+  `saturate` and sRGB encoding). Replaced to keep the hard clip only for Vanilla
+  while flooring at `0` for non-Vanilla modes so `log2` stays finite on signed
+  float-target input.
 - `0x8C89A7D0`: bounded log-shaped SDR LUT coordinates and a clipped LUT result.
 - `0xFE6C02F9`: bounded LUT generation; its output clamps are not evidence of a scene tonemap.
 - `0x92600160`: smooth blend weights are saturated; the sampled color is not clipped by those statements.
@@ -42,10 +44,9 @@ The shader dumps also contain explicit destructive operations:
   now bounds sampled opacity before tinting and premultiplication, matching
   the original UNORM alpha while keeping sampled RGB unclipped.
 
-The first two shaders are absent from the newly captured menu and gameplay
-routes, confirming the recovered notes for those frames. They remain
-unmodified: a dumped shader alone does not prove it is active. Other routes,
-particularly cutscenes and alternative graphics settings, still need captures.
+`0x8C89A7D0` was absent from the captured menu and gameplay routes and remains
+unmodified. Other routes, particularly cutscenes and alternative graphics
+settings, still need captures.
 
 The final blit's input is treated as sRGB-encoded, relative display RGB with
 BT.709 primaries and D65 white. It is not calibrated scene radiance. Float
@@ -59,8 +60,10 @@ The recovered final shader decoded sRGB and called `ToneMapPass`, but omitted
 an encoded intermediate. The added intermediate pass supplies the matching
 encoding and the game/reference-white scaling before the proxy decodes it.
 
-Gamma correction and SDR hue-shift emulation default to zero. Existing saved
-grading preferences remain effective. Auto intermediate/output decoding is refreshed
+SDR EOTF Emulation defaults to 2.2, as in the generic template: the HDR output
+then matches vanilla SDR on a gamma 2.2 monitor, near-black included (sRGB
+lifts it). SDR hue-shift emulation defaults to zero. Existing saved settings
+remain effective. Auto intermediate/output decoding is refreshed
 each present, including after gamma changes. Preset Off now resets custom
 grading and emulates the final vanilla UNORM clip. It cannot reproduce every
 earlier UNORM write while the float resource upgrades remain enabled.
@@ -78,6 +81,76 @@ The grain overlay uses the original blend formula with an unclipped scene
 input. Hardware tests against the dumped original shader match for bounded
 SDR inputs and Vanilla/Off. Removing its scene clamp is necessary even after
 the render targets are upgraded. It does not expand already-clipped textures.
+
+## PsychoV35 tone mapper
+
+The Tone Mapper list is Vanilla, None, PsychoV35 and Neutwo, and PsychoV35 is
+the default for new or reset settings. ACES and Reinhard were removed on
+2026-11-10; one RenoDRT curve is enough next to PsychoV35, and Neutwo is the
+newer one. Saved choices are label indices, so the order keeps old saves
+sensible: Vanilla and None keep theirs, ACES (2) becomes PsychoV35, Reinhard (3)
+becomes Neutwo, and Neutwo (4) clamps to the last entry, Neutwo. Neutwo's index
+3 is `ToneMapPass`'s own RenoDRT type. The final blit `0x20133A8B` calls ShortFuse's
+`psychotm_test35` (`src/shaders/tonemap/psychov/test35.hlsl`, upstream
+`43d58747`) in place of `ToneMapPass`. Its input and output match the other
+modes: sRGB-decoded BT.709 relative to Game Brightness in, then
+`RenderIntermediatePass` and the output proxy.
+
+- Vanilla is linear up to its UNORM clip, so its cone response x·V′(x)/V(x) is
+  1 at any anchor. Both adaptation anchors are 0.18, and the Cone Response
+  slider (50 = 1.0) sets the slope p directly. Response compression is
+  automatic, the fit to BT.2020 is exact, and human-gamut conditioning is off
+  (the v35 defaults).
+- Peak is Peak Brightness / Game Brightness, floored at 0.36, one stop above
+  the anchor. The response is singular when the peak reaches the anchor, which
+  Peak 48 with Game Brightness above about 270 would do. SDR EOTF Emulation is
+  pre-inverted on the peak, as `ToneMapPass` does for RenoDRT.
+- Exposure, Highlights, Shadows, Contrast and Saturation use test35's own
+  grading. Contrast multiplies p and divides purity by the same factor, so it
+  changes tone without changing chroma; Cone Response above 50 also raises
+  purity. Contrast is floored at 0.02 (slider 1): at 0, the purity division
+  turned float rounding in neutral pixels into random hues.
+- CRT/NTSC ringing leaves small negative channels, and a negative cone has no
+  logarithm, so the input is floored at 0 per channel, as UNORM stored it.
+  Shadows below 50 can still drive the deepest blacks negative; a NaN/inf bit
+  test (fxc removes `isnan`) returns black for them.
+- The RenoDRT controls (Scaling, Working Color Space, Hue Processor, Hue
+  Correction, Hue Shift, both Clamp settings, Highlights Saturation, Blowout,
+  Flare, Clipping) are enabled only for Neutwo. Flare, previously limited to
+  Reinhard, applies to Neutwo in RenoDRT too.
+
+At Peak 1000 and Game Brightness 203 with default sliders, mid gray stays at
+36.5 nits and encoded white lands at 190.7 nits instead of 203, so white UI
+and text in the composite are 6% dimmer than in the other modes; 0.5 maps to
+99.9 nits (vanilla 101.5). Over-range values that vanilla clipped at 203 nits
+roll off: 2, 4 and 8 reach 340, 539 and 733 nits. This does not create
+highlights that the 8-bit source never had.
+
+A GPU validation harness runs the compiled final blit on
+the GPU across 2,205 renders and 22.0 million channels: ramps from 2⁻¹² to 16 in neutral,
+primaries, secondaries and a skin tone, CRT-ringing rows and mid-gray probes,
+over 35 grading configurations (each slider at five points from 0 to its
+maximum, plus combinations), peaks 48 to 10,000 nits, Game Brightness
+80/203/500, and all three EOTF settings. Results on an RTX 5090:
+
+- No NaN or inf. BT.2020 channels stay within [0, peak] (overshoot at most
+  4.5e-7). Neutral ramps are monotonic (largest reversal 1.2e-6) and never
+  exceed the peak. No lit input renders black, including the ringing rows.
+- Mid gray maps to 0.18 within 2.1e-6. The log-log slope there equals
+  Contrast × Cone Response within 0.07%.
+- test35 does not guarantee monotonic exposure for colors. Between ramp steps,
+  tinted luminance drops at most 0.03% at default settings, and under 5% at
+  every slider extreme except the Contrast slider at 0 or 1, where the curve
+  is nearly flat (37%).
+- Vanilla, None and Neutwo match the pre-PsychoV35 shader
+  (where Neutwo was mode 4) bit
+  for bit over 2.2 million channels. The tone, tone-parameter, pipeline,
+  effects and grain suites still pass.
+- One full-screen blit takes about 0.10 ms at 3840×2160 and 0.18–0.19 ms at
+  5120×2880, against 0.08 and 0.14–0.15 ms for Neutwo.
+
+Not yet checked in game: the overall look against Neutwo, saturated lights,
+the in-game CRT mode, menus and the inventory.
 
 ## Mirror, glass and water surfaces
 
@@ -108,10 +181,10 @@ Verified in the RES floor 8 lift lobby (Bücherei door) with the same camera in
 three runs. A vanilla DevKit frame draws the floor with `0x30E8FFF3` (draw 854
 of 1023), after 35 opaque draws and 190 additive light draws that also add
 alpha. Against vanilla at 203 nits, the floor measured 24–35× with the previous
-build (`tmp/signalis/pre-mirror-dstalpha-fix.addon64`) and 0.98× with the fix.
+build and 0.98× with the fix.
 The walls measured 1.01× and 0.98×. The log line appeared once. DevKit and this
 addon crash when loaded together, so the addon runs were compared through
-ReShade HDR10 screenshots (`tmp/signalis/mirror-dstalpha/live-2026-10-18/`).
+ReShade HDR10 screenshots.
 The PEN_Wreck mirrors and Talos's shower room are not checked yet.
 
 ## Code-room face melt
@@ -142,8 +215,7 @@ PinLight) guard or avoid division.
 
 Runtime check: play the PEN_Hole code-room event. The skull should dissolve in
 with a dark red edge instead of a black patch. Not verified in-game yet; found
-offline from `data.unity3d` and the IL2CPP metadata
-(`tmp/signalis/face-melt/`).
+offline from `data.unity3d` and the IL2CPP metadata.
 
 ## Deferred lighting decode
 
@@ -195,8 +267,7 @@ the 4K frame. The box face itself stays black, which is what UNORM stored.
 
 fxc removes `isnan()` tests at every optimization level, `/Od` and `/Gis`
 included. `renodx::math::ZeroNaN` relied on it and compiled to nothing in SM4/SM5
-shaders in the library at `374d07bf`, which this addon builds against. The
-replacement tests the exponent and mantissa bits itself, and the compiled
+shaders. The replacement tests the exponent and mantissa bits itself, and the compiled
 `build/signalis.include/embed/0xD937B2A2.cso` keeps the `and`/`ult`/`movc`. Its
 inputs stay in `v1` and `v2` as in the original; with a two-component
 `TEXCOORD0`, fxc packs `TEXCOORD1` into `v1.zw`.
@@ -208,6 +279,40 @@ glitch trash had no NaN or inf. The 344 box and table pixels around the face
 matched the failing capture within 0.012. The 30 former NaN pixels held only
 the damage vignette's own red (R/G 6.5, B 0, at most 0.004), following its
 weight from snapshot to snapshot, so the scene sample under them was zeroed.
+
+## NTSC filter negatives
+
+The CRT look's NTSC pass converts 22 horizontal taps to YIQ, low-passes luma
+and chroma with separate kernels and converts back. Both kernels have negative
+lobes, and chroma is filtered wider than luma. Edges ring below zero, and color
+spills into dark neighbours with negative channels: next to red, R > 0 while G
+and B < 0. The 8-bit UNORM targets stored those as 0, so vanilla shows a red
+glow. Float targets keep them, and the screen blend, grab, blurs and the final
+tone map turn them into darker patches instead. The single-tap YIQ passes
+(`0x08023141` and siblings) use the transposed matrix both ways, which cancels
+to identity, so they create no negatives.
+
+`0x1618B498`, `0x2328FE3C` and `0x377C0C39` (wider chroma kernel) and
+`0xD61403B9`, `0xEF0C93EF` and `0xF2A78431` (narrower) are the six variants;
+some add a barrel warp and vignette. The October gameplay capture runs
+`0xF2A78431` on the scene and `0x1618B498` on `TinyPCScreen`. Each replacement
+is the unmodified decompile plus `max(0, rgb)` on its output, so values above 1
+still pass.
+
+Evidence (2026-11-19). In a vanilla SDR and SDR-2.2-emulated HDR screenshot
+pair of the item-box room, the mod matched vanilla within a few percent except
+where vanilla had clamped green to 0 around red light, where it was 0.64×.
+A GPU validation harness renders each variant's game DXBC, its
+recompiled decompile and the patched shader on the GPU. On that vanilla frame,
+34–42% of pixels leave the original with a negative channel, and 4–13% end at
+least 5% darker than what UNORM stored (median 0.53–0.68×). On saturated edges,
+luma goes below 0. The recompiled decompiles match the game's DXBC bit for bit.
+The patched shaders equal `max(0, original)` exactly, and a UNORM render of the
+original matches them within one 8-bit step.
+
+Runtime check: in rooms with red light on dark floors (the item-box room by the
+red TV), compare against vanilla at the default SDR EOTF Emulation (2.2); the
+red glows around lit objects should match instead of falling off darker.
 
 ## Incinerator hatch glass
 
@@ -236,6 +341,13 @@ Found offline in `data.unity3d` (level12 `MED_Medical`; shader `resources.assets
 tested the 2026-11-02 Release build and said the window now looks identical to
 SDR. Runtime check: play the incinerator event before and after lighting it. The
 soot should shade the fire smoothly, with no black blotches on flat yellow.
+
+The replacement's source was never committed and was lost with its build
+worktree. On 2026-11-10 it was recovered from the 2026-11-02 Release build: that
+addon registers `0x7A4743CB` and embeds a 1,056-byte ps_4_0 blob in its hash
+slot. `0x7A4743CB.ps_4_0.hlsl` is the 3Dmigoto decompile of that blob, with the
+`Load` coordinate written as a direct integer conversion. Compiled with the
+addon's FXC flags, it reproduces the blob byte for byte (SHA-256 `6a85bd8f…`).
 
 ## Earlier Talos addon
 
@@ -298,8 +410,10 @@ upgrades.
 The menu follows the current [Unity generic settings](https://github.com/NotVoosh/renodx-unity/blob/b2e938b622e2dd23fc5654af34329f84e8017a1a/src/games/unityengine/addon.cpp)
 layout and section colors, with logarithmic peak brightness up to 10,000 nits,
 Neutwo, max-channel scaling, clipping, and a neutral color-grading template.
-Existing settings keys/mode values and the tested Reinhard/sRGB defaults are
-preserved. Neutwo is appended as mode 4 and dispatched through RenoDRT in HLSL.
+Existing settings keys are preserved; SDR EOTF Emulation now defaults to 2.2
+(see Changes). The tone
+mapper list was reduced to Vanilla, None, PsychoV35 and Neutwo, with PsychoV35
+as the default (see above).
 
 The Effects section controls native chromatic aberration (`0xEEE589B3`),
 vignette and peripheral blur (`0x35E7772D`), and grain (`0x4EBF0EA3`). The
@@ -320,7 +434,7 @@ two required all-size RGBA16F upgrades.
 The Clang debug target and compiled D3D11 checks pass. Default CA/vignette
 outputs match the dumped originals exactly; zero-strength checks pass. Native
 and perceptual grain endpoint sweeps remain finite. The tone parameter sweep
-covers Reinhard/Neutwo, all three scaling modes, clipping 0/25/100, peaks
+covers Neutwo (and covered Reinhard before its removal), all three scaling modes, clipping 0/25/100, peaks
 48/1000/10000, whites 48/203/500, and sRGB/2.2/BT.1886 with HDR10/scRGB output.
 Small rounding fluctuations at flat/clipped neutral output are bounded by
 5e-4 absolute and 5e-5 relative tolerance. New settings/effect visual checks in
@@ -392,9 +506,7 @@ The later native output sample peaks at about 416.40 nits with the user's
 prevent using these sequential readbacks as a controlled white or visual A/B
 measurement. Shader transfer/white scaling is verified by the hardware harness.
 
-The tested addon is installed as `renodx-signalis.addon64`. A matching packaged
-copy remains at `renodx-signalis.candidate.addon64.disabled` in the game
-directory. The original disabled addon is preserved. scRGB runtime, preset
+The tested addon is installed as `renodx-signalis.addon64`. scRGB runtime, preset
 reset, dynamic gamma Auto, cutscenes, and matched visual/performance checks
 remain pending.
 
@@ -413,11 +525,9 @@ replacements active with no disk override. The inventory image has no band,
 and all nine sampled CRT current/history views, MainScreen, final input,
 intermediate output and native HDR10 output contain zero NaN/Inf pixels.
 The final input still reaches encoded RGB 1.43945, so the repair does not
-restore a scene highlight clamp. The rebuilt addon is installed; the preceding
-build is saved at `tmp/signalis/pre-inventory-fix.addon64` for rollback.
+restore a scene highlight clamp. The rebuilt addon is installed.
 These are sequential live reads; the separate gamma/output/art-direction and
-performance checks above remain pending. See `tmp/signalis/inventory-regression.json`
-for scoped evidence. To check for recurrence, close/reopen inventory, switch
+performance checks above remain pending. To check for recurrence, close/reopen inventory, switch
 items and pages, then check map/diagnostics with CRT enabled and disabled.
 
 Stun prod regression: its 246x184 model preview is finite, with RGB above 2.0
@@ -437,8 +547,7 @@ The live model target remains finite with alpha 6.0 and RGB up to 1.99121.
 The pre-CRT inventory buffer now has nonnegative RGB, reaching 2.15234, and
 sampled history/final HDR10 buffers contain zero NaN/Inf pixels. The cached
 snapshot starts before the selection changes; these are live readbacks while
-the preview rotates, not matched frozen A/B frames. The prior addon is saved
-at `tmp/signalis/pre-stun-prod-fix.addon64`. See `tmp/signalis/stun-prod-regression.json`.
+the preview rotates, not matched frozen A/B frames.
 
 The in-game CRT mode (`0xADFFB914`) was checked in HDR10 on 2026-10-19 with
 on/off screenshots of the same room. Highlights still peak near 500 nits, and
@@ -452,5 +561,4 @@ For remaining verification, compare vanilla, Off, None and RenoDRT at
 the same bright gameplay scene; vary peak/reference white and check gamma Auto
 after changing gamma correction. Check darkness, saturated lights,
 menus, subtitles, UI, video and fades. Verify HDR10/scRGB color space after a
-restart and measure GPU cost. See `psychovisual-validation.json` for pending
-evidence and declared assumptions.
+restart and measure GPU cost.

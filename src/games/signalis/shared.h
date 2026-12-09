@@ -34,6 +34,10 @@
 // #define RENODX_SWAP_CHAIN_ENCODING             ENCODING_SCRGB
 // #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE color::convert::COLOR_SPACE_BT709
 
+// Tone mappers: 0 Vanilla, 1 None, 2 PsychoV35, 3 Neutwo. Neutwo is ToneMapPass's RenoDRT type;
+// PsychoV35 runs in the final blit instead of ToneMapPass.
+static const float TONE_MAP_TYPE_PSYCHOV35 = 2.f;
+
 // Must be 32bit aligned
 // Should be 4x32
 struct ShaderInjectData {
@@ -72,6 +76,7 @@ struct ShaderInjectData {
   float swap_chain_encoding_color_space;
   float custom_flip_uv_y;
   float tone_map_white_clip;
+  float tone_map_cone_response;
   float fx_chromatic_aberration;
   float fx_vignette;
   float fx_vignette_blur;
@@ -79,7 +84,6 @@ struct ShaderInjectData {
   float fx_film_grain_type;
   float random;
   float padding0;
-  float padding1;
 };
 
 #ifndef __cplusplus
@@ -91,7 +95,7 @@ cbuffer shader_injection : register(b13) {
   ShaderInjectData shader_injection : packoffset(c0);
 }
 
-#define RENODX_TONE_MAP_TYPE                 min(shader_injection.tone_map_type, 3.f)
+#define RENODX_TONE_MAP_TYPE                 shader_injection.tone_map_type
 #define RENODX_PEAK_WHITE_NITS               shader_injection.peak_white_nits
 #define RENODX_DIFFUSE_WHITE_NITS            shader_injection.diffuse_white_nits
 #define RENODX_GRAPHICS_WHITE_NITS           shader_injection.graphics_white_nits
@@ -111,6 +115,7 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_TONE_MAP_HIGHLIGHT_SATURATION shader_injection.tone_map_highlight_saturation
 #define RENODX_TONE_MAP_BLOWOUT              shader_injection.tone_map_blowout
 #define RENODX_TONE_MAP_FLARE                shader_injection.tone_map_flare
+#define RENODX_TONE_MAP_CONE_RESPONSE        shader_injection.tone_map_cone_response
 #define RENODX_COLOR_GRADE_STRENGTH          shader_injection.color_grade_strength
 #define RENODX_INTERMEDIATE_ENCODING         shader_injection.intermediate_encoding
 #define RENODX_SWAP_CHAIN_DECODING           shader_injection.swap_chain_decoding
@@ -122,7 +127,7 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_SWAP_CHAIN_CLAMP_COLOR_SPACE    shader_injection.swap_chain_clamp_color_space
 #define RENODX_SWAP_CHAIN_ENCODING             shader_injection.swap_chain_encoding
 #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE shader_injection.swap_chain_encoding_color_space
-#define RENODX_RENO_DRT_TONE_MAP_METHOD        (shader_injection.tone_map_type == 4.f ? renodx::tonemap::renodrt::config::tone_map_method::NEUTWO : renodx::tonemap::renodrt::config::tone_map_method::REINHARD)
+#define RENODX_RENO_DRT_TONE_MAP_METHOD        renodx::tonemap::renodrt::config::tone_map_method::NEUTWO
 #define RENODX_RENO_DRT_SCALING_METHOD         shader_injection.tone_map_per_channel
 #define RENODX_RENO_DRT_WHITE_CLIP             shader_injection.tone_map_white_clip
 

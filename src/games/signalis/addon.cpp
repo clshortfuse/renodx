@@ -50,6 +50,12 @@ float active_swap_chain_encoding = 4.f;
 
 float current_settings_mode = 0;
 
+// Only Neutwo runs RenoDRT through ToneMapPass. None skips RenoDRT and PsychoV35 replaces
+// ToneMapPass, so the RenoDRT controls do not apply to them.
+bool UsesRenoDRT() {
+  return shader_injection.tone_map_type == 3.f;
+}
+
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "SettingsMode",
@@ -66,13 +72,16 @@ renodx::utils::settings::Settings settings = {
         .key = "ToneMapType",
         .binding = &shader_injection.tone_map_type,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 3.f,
+        .default_value = TONE_MAP_TYPE_PSYCHOV35,
         .can_reset = true,
         .label = "Tone Mapper",
         .section = "Tone Mapping",
-        .tooltip = "Sets the tone mapper type",
-        // Preserve existing saved mode values; Neutwo uses RenoDRT mode 3 in HLSL.
-        .labels = {"Vanilla", "None", "ACES", "Reinhard", "Neutwo"},
+        .tooltip = "Sets the tone mapper type"
+                   "\nPsychoV35 maps each cone response toward peak and fits color to BT.2020."
+                   "\nNeutwo is RenoDRT's Neutwo curve.",
+        // Saved values from the earlier Vanilla/None/ACES/Reinhard/Neutwo/PsychoV35 list stay sensible:
+        // ACES (2) becomes PsychoV35, Reinhard (3) becomes Neutwo, and higher values clamp to Neutwo.
+        .labels = {"Vanilla", "None", "PsychoV35", "Neutwo"},
         .tint = 0x38F6FC,
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -105,7 +114,7 @@ renodx::utils::settings::Settings settings = {
         .key = "GammaCorrection",
         .binding = &shader_injection.gamma_correction,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
+        .default_value = 1.f,
         .label = "SDR EOTF Emulation",
         .section = "Tone Mapping",
         .tooltip = "Emulates a display EOTF.",
@@ -123,7 +132,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Luminance scales colors consistently while per-channel saturates and blows out sooner",
         .labels = {"Luminance", "Per Channel", "Max Channel"},
         .tint = 0x38F6FC,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 3.f; },
+        .is_enabled = UsesRenoDRT,
         .is_visible = []() { return current_settings_mode >= 2; },
     },
     new renodx::utils::settings::Setting{
@@ -135,7 +144,7 @@ renodx::utils::settings::Settings settings = {
         .section = "Tone Mapping",
         .labels = {"BT709", "BT2020", "AP1"},
         .tint = 0x38F6FC,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = UsesRenoDRT,
         .is_visible = []() { return current_settings_mode >= 2; },
     },
     new renodx::utils::settings::Setting{
@@ -148,7 +157,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Selects hue processor",
         .labels = {"OKLab", "ICtCp", "darkTable UCS"},
         .tint = 0x38F6FC,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = UsesRenoDRT,
         .is_visible = []() { return current_settings_mode >= 2; },
     },
     new renodx::utils::settings::Setting{
@@ -161,7 +170,7 @@ renodx::utils::settings::Settings settings = {
         .tint = 0x38F6FC,
         .min = 0.f,
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = UsesRenoDRT,
         .parse = [](float value) { return value * 0.01f; },
         .is_visible = []() { return current_settings_mode >= 2; },
     },
@@ -175,7 +184,7 @@ renodx::utils::settings::Settings settings = {
         .tint = 0x38F6FC,
         .min = 0.f,
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = UsesRenoDRT,
         .parse = [](float value) { return value * 0.01f; },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -186,10 +195,10 @@ renodx::utils::settings::Settings settings = {
         .default_value = 0.f,
         .label = "Clamp Color Space",
         .section = "Tone Mapping",
-        .tooltip = "Hue-shift emulation strength.",
+        .tooltip = "Clamps color space during tone mapping.",
         .labels = {"None", "BT709", "BT2020", "AP1"},
         .tint = 0x38F6FC,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = UsesRenoDRT,
         .parse = [](float value) { return value - 1.f; },
         .is_visible = []() { return current_settings_mode >= 2; },
     },
@@ -200,10 +209,10 @@ renodx::utils::settings::Settings settings = {
         .default_value = 0.f,
         .label = "Clamp Peak",
         .section = "Tone Mapping",
-        .tooltip = "Hue-shift emulation strength.",
+        .tooltip = "Clamps peak brightness to the selected color space.",
         .labels = {"None", "BT709", "BT2020", "AP1"},
         .tint = 0x38F6FC,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = UsesRenoDRT,
         .parse = [](float value) { return value - 1.f; },
         .is_visible = []() { return current_settings_mode >= 2; },
     },
@@ -251,6 +260,21 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.02f; },
     },
     new renodx::utils::settings::Setting{
+        .key = "ColorGradeConeResponse",
+        .binding = &shader_injection.tone_map_cone_response,
+        .default_value = 50.f,
+        .label = "Cone Response",
+        .section = "Color Grading",
+        .tooltip = "Scales the slope of the PsychoV35 cone response at mid gray."
+                   "\n50 matches vanilla, which is linear up to its clip."
+                   "\nAbove 50 also raises color purity; Contrast adds punch without it.",
+        .tint = 0x452F7A,
+        .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type == TONE_MAP_TYPE_PSYCHOV35; },
+        .parse = [](float value) { return value * 0.02f; },
+        .is_visible = []() { return current_settings_mode >= 1; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "ColorGradeSaturation",
         .binding = &shader_injection.tone_map_saturation,
         .default_value = 50.f,
@@ -269,7 +293,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Adds or removes highlight color.",
         .tint = 0x452F7A,
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = UsesRenoDRT,
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -282,6 +306,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Controls highlight desaturation due to overexposure.",
         .tint = 0x452F7A,
         .max = 100.f,
+        .is_enabled = UsesRenoDRT,
         .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
@@ -293,7 +318,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Flare/Glare Compensation",
         .tint = 0x452F7A,
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type == 3; },
+        .is_enabled = UsesRenoDRT,
         .parse = [](float value) { return value * 0.01f; },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -303,10 +328,10 @@ renodx::utils::settings::Settings settings = {
         .default_value = 100.f,
         .label = "Clipping",
         .section = "Color Grading",
-        .tooltip = "Controls the Neutwo/Reinhard shoulder. 100 preserves the tested SIGNALIS default.",
+        .tooltip = "Controls the Neutwo shoulder.",
         .tint = 0x452F7A,
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 3.f; },
+        .is_enabled = UsesRenoDRT,
     },
     new renodx::utils::settings::Setting{
         .key = "SwapChainCustomColorSpace",
@@ -328,7 +353,7 @@ renodx::utils::settings::Settings settings = {
             "JPN CRT",
         },
         .tint = 0x452F7A,
-        .is_visible = []() { return settings[0]->GetValue() >= 1; },
+        .is_visible = []() { return current_settings_mode >= 1; },
     },
     new renodx::utils::settings::Setting{
         .key = "fxCA",
@@ -468,6 +493,7 @@ void OnPresetOff() {
       {"ColorGradeHighlights", 50.f},
       {"ColorGradeShadows", 50.f},
       {"ColorGradeContrast", 50.f},
+      {"ColorGradeConeResponse", 50.f},
       {"ColorGradeSaturation", 50.f},
       {"ColorGradeHighlightSaturation", 50.f},
       {"ColorGradeBlowout", 0.f},
@@ -638,7 +664,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               .is_global = true,
               .is_visible = []() { return current_settings_mode >= 2; },
           };
-          renodx::utils::settings::LoadSetting(renodx::utils::settings::global_name, setting);
+          setting->ReadFromConfig(renodx::utils::settings::global_name);
           renodx::mods::swapchain::force_borderless = (setting->GetValue() == 1.f);
           settings.push_back(setting);
         }
@@ -659,7 +685,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               .is_global = true,
               .is_visible = []() { return current_settings_mode >= 2; },
           };
-          renodx::utils::settings::LoadSetting(renodx::utils::settings::global_name, setting);
+          setting->ReadFromConfig(renodx::utils::settings::global_name);
           renodx::mods::swapchain::prevent_full_screen = (setting->GetValue() == 1.f);
           settings.push_back(setting);
         }
@@ -676,13 +702,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               .is_global = true,
               .is_visible = []() { return current_settings_mode >= 2; },
           };
-          renodx::utils::settings::LoadSetting(renodx::utils::settings::global_name, swap_chain_encoding_setting);
+          swap_chain_encoding_setting->ReadFromConfig(renodx::utils::settings::global_name);
           active_swap_chain_encoding = swap_chain_encoding_setting->GetValue() + 4.f;
           shader_injection.swap_chain_encoding = active_swap_chain_encoding;
           const bool is_hdr10 = active_swap_chain_encoding == 4.f;
           renodx::mods::swapchain::SetUseHDR10(is_hdr10);
           renodx::mods::swapchain::use_resize_buffer = false;
-          shader_injection.swap_chain_encoding_color_space = is_hdr10 ? 1.f : 0.f;
+          shader_injection.swap_chain_encoding_color_space = (is_hdr10 ? 1.f : 0.f);
           settings.push_back(swap_chain_encoding_setting);
           settings.push_back(new renodx::utils::settings::Setting{
               .value_type = renodx::utils::settings::SettingValueType::TEXT,
@@ -703,7 +729,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               .is_global = true,
               .is_visible = []() { return current_settings_mode >= 2; },
           };
-          renodx::utils::settings::LoadSetting(renodx::utils::settings::global_name, setting);
+          setting->ReadFromConfig(renodx::utils::settings::global_name);
           bool use_device_proxy = setting->GetValue() == 1.f;
           renodx::mods::swapchain::use_device_proxy = use_device_proxy;
           renodx::mods::swapchain::set_color_space = !use_device_proxy;
@@ -721,9 +747,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               .is_global = true,
               .is_visible = []() { return current_settings_mode >= 2; },
           };
-          renodx::utils::settings::LoadSetting(renodx::utils::settings::global_name, setting);
-          bool use_device_proxy =
-              renodx::mods::swapchain::device_proxy_wait_idle_source = (setting->GetValue() == 1.f);
+          setting->ReadFromConfig(renodx::utils::settings::global_name);
+          renodx::mods::swapchain::device_proxy_wait_idle_source = (setting->GetValue() == 1.f);
           settings.push_back(setting);
         }
 
@@ -738,9 +763,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               .is_global = true,
               .is_visible = []() { return current_settings_mode >= 2; },
           };
-          renodx::utils::settings::LoadSetting(renodx::utils::settings::global_name, setting);
-          bool use_device_proxy =
-              renodx::mods::swapchain::device_proxy_wait_idle_destination = (setting->GetValue() == 1.f);
+          setting->ReadFromConfig(renodx::utils::settings::global_name);
+          renodx::mods::swapchain::device_proxy_wait_idle_destination = (setting->GetValue() == 1.f);
           settings.push_back(setting);
         }
 
@@ -750,7 +774,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         // UNORM views to float. The swapchain uses its own output proxy.
         for (const auto format : {reshade::api::format::r8g8b8a8_typeless,
                                   reshade::api::format::r16g16b16a16_typeless}) {
-          renodx::mods::swapchain::swap_chain_upgrade_targets.push_back({
+          renodx::mods::swapchain::resource_upgrade_infos.push_back({
               .old_format = format,
               .new_format = reshade::api::format::r16g16b16a16_float,
               .ignore_size = true,
@@ -759,7 +783,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         }
 
         initialized = true;
-        renodx::utils::random::binds.push_back(&shader_injection.random);
         reshade::register_event<reshade::addon_event::present>(OnPresent);
         reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
@@ -779,7 +802,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
-  renodx::utils::random::Use(fdw_reason);
+  renodx::utils::random::Use(fdw_reason, {&shader_injection.random});
 
   return TRUE;
 }
