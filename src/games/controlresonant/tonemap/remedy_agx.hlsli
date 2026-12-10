@@ -83,12 +83,7 @@ struct RemedyAgXParameters {
   RemedyAgXToneScale tone_scale;
   RemedyAgXGamutTransforms gamut;
 
-  // Remedy's separate HDR expansion.
   float hdr_ratio;
-  float hdr_mid_gray;
-  float hdr_toe_scale;
-  float hdr_shoulder_scale;
-  float hdr_saturation;
 
   // Linear-domain tangent continuation used by Vanilla+/Customized.
   float input_pivot_linear;
@@ -110,11 +105,7 @@ RemedyAgXParameters CreateRemedyAgXParameters(
     float3 outset_row_0,
     float3 outset_row_1,
     float3 outset_row_2,
-    float hdr_ratio,
-    float hdr_mid_gray,
-    float hdr_toe_scale,
-    float hdr_shoulder_scale,
-    float hdr_saturation) {
+    float hdr_ratio) {
   RemedyAgXParameters params;
 
   const float mid_gray_log2 = log2(REMEDY_AGX_MID_GRAY);
@@ -140,10 +131,6 @@ RemedyAgXParameters CreateRemedyAgXParameters(
   params.gamut.outset = float3x3(outset_row_0, outset_row_1, outset_row_2);
 
   params.hdr_ratio = hdr_ratio;
-  params.hdr_mid_gray = hdr_mid_gray;
-  params.hdr_toe_scale = hdr_toe_scale;
-  params.hdr_shoulder_scale = hdr_shoulder_scale;
-  params.hdr_saturation = hdr_saturation;
 
   // Linear-light input value at Remedy's fixed normalized-log pivot.
   // This evaluates to 18% for the game's standard log bounds.
@@ -161,22 +148,6 @@ RemedyAgXParameters CreateRemedyAgXParameters(
       / (log(2.f) * params.input_pivot_linear);
 
   return params;
-}
-
-// Remedy's HDR expansion uses the same AgX sigmoid form with a separate
-// CPU-precomputed toe/shoulder pair.
-float3 ApplyRemedyAgXSigmoid(
-    float3 shoulder,
-    float3 toe,
-    bool3 use_shoulder,
-    float shoulder_power,
-    float toe_power,
-    float shoulder_scale,
-    float toe_scale) {
-  return select(
-      use_shoulder,
-      (shoulder / pow(renodx::math::SignPow(shoulder, shoulder_power) + 1.f, 1.f / shoulder_power)) * shoulder_scale,
-      (toe / pow(renodx::math::SignPow(toe, toe_power) + 1.f, 1.f / toe_power)) * -toe_scale);
 }
 
 static const float3x3 REMEDY_BT2020_TO_BT709 = float3x3(
@@ -199,12 +170,145 @@ float3 ApplyVanillaSDRAgX(float3 color, RemedyAgXParameters params) {
   return pow(max(color, 0.f), params.tone_scale.parameters.output_power);
 }
 
-float3 ApplyVanillaHDRExpansion(float3 color, RemedyAgXParameters params) {
-  if (params.hdr_ratio <= 1.f) {
+// -----------------------------------------------------------------------------
+// Current cbuffer layout
+// -----------------------------------------------------------------------------
+
+// shared_tonemap_general AgX fields, as the game sets them.
+struct RemedyAgXConstants {
+  float min_ev;
+  float ev_range;
+  float rcp_ev_range;
+  float toe_power;
+  float shoulder_power;
+  float toe_scale;
+  float shoulder_scale;
+  float rcp_toe_power;
+  float rcp_shoulder_power;
+  float slope_over_toe_scale;
+  float slope_over_shoulder_scale;
+  float3x3 inset;
+  float3x3 outset;
+  float hdr_ratio;
+  float hdr_highlight_contrast;
+  float hdr_contrast_ease;
+  float hdr_shoulder_power;
+  float hdr_rcp_shoulder_power;
+  float hdr_shoulder_range;
+  float hdr_mid_grey_over_shoulder_range;
+};
+
+static const float REMEDY_AGX_OUTPUT_PIVOT = 0.4894371032714844f;  // 0.18^(1/2.4)
+
+RemedyAgXParameters CreateRemedyAgXParameters(RemedyAgXConstants constants, float hdr_ratio) {
+  return CreateRemedyAgXParameters(
+      constants.min_ev,
+      constants.min_ev + constants.ev_range,
+      constants.toe_power,
+      constants.shoulder_power,
+      constants.slope_over_toe_scale * constants.toe_scale,
+      constants.toe_scale,
+      constants.shoulder_scale,
+      constants.inset[0], constants.inset[1], constants.inset[2],
+      constants.outset[0], constants.outset[1], constants.outset[2],
+      hdr_ratio);
+}
+
+float ApplyRemedyAgXSDRSigmoid(float log_value, RemedyAgXConstants constants) {
+  const bool use_shoulder = log_value >= REMEDY_AGX_LOG_PIVOT;
+  const float mapped = abs(log_value - REMEDY_AGX_LOG_PIVOT)
+                       * select(use_shoulder, constants.slope_over_shoulder_scale, constants.slope_over_toe_scale);
+  const float shaped =
+      mapped
+      / pow(pow(mapped, select(use_shoulder, constants.shoulder_power, constants.toe_power)) + 1.f,
+            select(use_shoulder, constants.rcp_shoulder_power, constants.rcp_toe_power));
+  const float scale = select(use_shoulder, constants.shoulder_scale, constants.toe_scale);
+  return shaped * select(use_shoulder, scale, -scale) + REMEDY_AGX_OUTPUT_PIVOT;
+}
+
+// HDR keeps the SDR toe. Above mid gray, the shoulder adds contrast that eases off over the
+// first stops, then rolls off toward 0.18 + hdr_shoulder_range in linear light without clipping.
+float ApplyRemedyAgXHDRCurve(float log_value, RemedyAgXConstants constants) {
+  log_value = max(log_value, 0.f);
+  const bool use_shoulder = log_value >= REMEDY_AGX_LOG_PIVOT;
+  const float stops = (log_value - REMEDY_AGX_LOG_PIVOT) * constants.ev_range;
+
+  float mapped;
+  if (use_shoulder) {
+    mapped = constants.hdr_mid_grey_over_shoulder_range
+             * (exp2((1.f - exp2(-stops)) * constants.hdr_contrast_ease + constants.hdr_highlight_contrast * stops) - 1.f);
+  } else {
+    mapped = (REMEDY_AGX_LOG_PIVOT - log_value) * constants.slope_over_toe_scale;
+  }
+
+  const float shaped =
+      mapped
+      / pow(pow(mapped, select(use_shoulder, constants.hdr_shoulder_power, constants.toe_power)) + 1.f,
+            select(use_shoulder, constants.hdr_rcp_shoulder_power, constants.rcp_toe_power));
+
+  if (use_shoulder) {
+    return pow(constants.hdr_shoulder_range * shaped + REMEDY_AGX_MID_GRAY, 1.f / REMEDY_AGX_OUTPUT_GAMMA);
+  }
+  return REMEDY_AGX_OUTPUT_PIVOT - shaped * constants.toe_scale;
+}
+
+// Returns linear BT.709 relative to paper white.
+float3 ApplyVanillaAgX(float3 color, RemedyAgXConstants constants) {
+  color = (log2(max(mul(constants.inset, max(color, 0.f)), 1e-10f)) - constants.min_ev) * constants.rcp_ev_range;
+
+  if (constants.hdr_ratio > 1.f) {
+    color = float3(
+        ApplyRemedyAgXHDRCurve(color.r, constants),
+        ApplyRemedyAgXHDRCurve(color.g, constants),
+        ApplyRemedyAgXHDRCurve(color.b, constants));
+  } else {
+    color = saturate(color);
+    color = float3(
+        ApplyRemedyAgXSDRSigmoid(color.r, constants),
+        ApplyRemedyAgXSDRSigmoid(color.g, constants),
+        ApplyRemedyAgXSDRSigmoid(color.b, constants));
+  }
+
+  color = pow(max(mul(constants.outset, color), 0.f), REMEDY_AGX_OUTPUT_GAMMA);
+  return mul(REMEDY_BT2020_TO_BT709, color);
+}
+
+// -----------------------------------------------------------------------------
+// Pre-patch cbuffer layout (shaders in old/ and old 2/)
+// -----------------------------------------------------------------------------
+
+// The old HDR expansion uses the same AgX sigmoid form with a separate
+// CPU-precomputed toe/shoulder pair.
+float3 ApplyRemedyAgXSigmoid(
+    float3 shoulder,
+    float3 toe,
+    bool3 use_shoulder,
+    float shoulder_power,
+    float toe_power,
+    float shoulder_scale,
+    float toe_scale) {
+  return select(
+      use_shoulder,
+      (shoulder / pow(renodx::math::SignPow(shoulder, shoulder_power) + 1.f, 1.f / shoulder_power)) * shoulder_scale,
+      (toe / pow(renodx::math::SignPow(toe, toe_power) + 1.f, 1.f / toe_power)) * -toe_scale);
+}
+
+// Re-expands the SDR result, then clips at hdr_ratio. The original release (old/) expands each
+// channel on its own; the previous patch (old 2/) expands the max channel and rebuilds the
+// others with hdr_saturation.
+float3 ApplyLegacyVanillaHDRExpansion(
+    float3 color,
+    float hdr_ratio,
+    float hdr_mid_gray,
+    float hdr_toe_scale,
+    float hdr_shoulder_scale,
+    float hdr_saturation,
+    bool per_channel) {
+  if (hdr_ratio <= 1.f) {
     return color;
   }
 
-  if (renodx::math::Max(color) < params.hdr_mid_gray) {
+  if (renodx::math::Max(color) < hdr_mid_gray) {
     return color;
   }
 
@@ -215,37 +319,40 @@ float3 ApplyVanillaHDRExpansion(float3 color, RemedyAgXParameters params) {
   // Slightly above 1 to avoid the sigmoid degenerating when hdr_ratio == 1.
   static const float HDR_SLOPE = 1.000001f;
 
-  const float max_ev = log2(1.f / params.hdr_mid_gray);
+  const float max_ev = log2(1.f / hdr_mid_gray);
   const float ev_range = max_ev + HDR_TOE_STOPS;
-  const float log_hdr_ratio = log2(params.hdr_ratio);
-  const float3 relative_ev = min(max(log2(max(color, 1e-12f) / params.hdr_mid_gray), -HDR_TOE_STOPS), max_ev);
+  const float log_hdr_ratio = log2(hdr_ratio);
+  const float3 relative_ev = min(max(log2(max(color, 1e-12f) / hdr_mid_gray), -HDR_TOE_STOPS), max_ev);
   const float3 log_color = (relative_ev + HDR_TOE_STOPS) / ev_range;
   const float max_log_color = renodx::math::Max(log_color);
+  const float3 expansion_input = select(per_channel, log_color, max_log_color.xxx);
 
   const float hdr_input_pivot = HDR_TOE_STOPS / ev_range;
   const float hdr_output_pivot = (HDR_TOE_STOPS - log_hdr_ratio) / ev_range;
 
-  const float hdr_shoulder = ((max_log_color - hdr_input_pivot) * HDR_SLOPE) / params.hdr_shoulder_scale;
-  const float hdr_toe = (HDR_SLOPE / params.hdr_toe_scale) * (hdr_input_pivot - max_log_color);
+  const float3 hdr_shoulder = ((expansion_input - hdr_input_pivot) * HDR_SLOPE) / hdr_shoulder_scale;
+  const float3 hdr_toe = (HDR_SLOPE / hdr_toe_scale) * (hdr_input_pivot - expansion_input);
 
-  const float mapped_max =
+  const float3 mapped =
       ApplyRemedyAgXSigmoid(
-          hdr_shoulder.xxx,
-          hdr_toe.xxx,
-          max_log_color >= hdr_input_pivot,
+          hdr_shoulder,
+          hdr_toe,
+          expansion_input >= hdr_input_pivot,
           HDR_SHOULDER_POWER,
           HDR_TOE_POWER,
-          params.hdr_shoulder_scale,
-          params.hdr_toe_scale)
-          .x
+          hdr_shoulder_scale,
+          hdr_toe_scale)
       + hdr_output_pivot;
 
-  const float saturation_scale = exp2(((mapped_max - max_log_color) * ev_range + log_hdr_ratio) * params.hdr_saturation);
+  if (per_channel) {
+    color = exp2(mapped * ev_range - HDR_TOE_STOPS) * hdr_mid_gray;
+  } else {
+    const float saturation_scale = exp2(((mapped.x - max_log_color) * ev_range + log_hdr_ratio) * hdr_saturation);
+    color = exp2((mapped.x + saturation_scale * (log_color - max_log_color)) * ev_range - HDR_TOE_STOPS)
+            * hdr_mid_gray;
+  }
 
-  color = exp2((mapped_max + saturation_scale * (log_color - max_log_color)) * ev_range - HDR_TOE_STOPS)
-          * params.hdr_mid_gray;
-
-  return saturate(color) * params.hdr_ratio;
+  return saturate(color) * hdr_ratio;
 }
 
 #endif  // RENODX_GAMES_CONTROLRESONANT_REMEDY_AGX_HLSLI_

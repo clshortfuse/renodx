@@ -179,14 +179,6 @@ float3 RejectNonPositiveBT709Luminance(float3 color) {
 // 4: SDR
 // -----------------------------------------------------------------------------
 
-float3 ApplyVanillaToneMap(float3 untonemapped, RemedyAgXParameters params) {
-  float3 color = ApplyVanillaSDRAgX(untonemapped, params);
-
-  color = ApplyVanillaHDRExpansion(color, params);
-
-  return mul(REMEDY_BT2020_TO_BT709, color);
-}
-
 static const float REMEDY_AGX_WHITE_CLIP = 72.f;  // untonemapped typically doesn't get brighter than this
 
 struct RemedyAgXCurveParameters {
@@ -208,40 +200,6 @@ RemedyAgXCurveParameters GetRemedyAgXCurveParameters(RemedyAgXParameters params)
   curve.input_pivot_linear = params.input_pivot_linear;
   curve.output_pivot_linear = params.output_pivot_linear;
   curve.linear_tangent_slope = params.linear_tangent_slope;
-  return curve;
-}
-
-RemedyAgXCurveParameters CreateRemedyAgXCurveParameters(
-    float min_log2_linear,
-    float max_log2_linear,
-    float toe_power,
-    float shoulder_power,
-    float contrast_slope,
-    float toe_scale,
-    float shoulder_scale) {
-  RemedyAgXCurveParameters curve;
-
-  const float mid_gray_log2 = log2(REMEDY_AGX_MID_GRAY);
-
-  RemedyAgXToneScaleParameters tone_scale_parameters;
-  tone_scale_parameters.min_ev = min_log2_linear - mid_gray_log2;
-  tone_scale_parameters.max_ev = max_log2_linear - mid_gray_log2;
-  tone_scale_parameters.input_mid_gray = REMEDY_AGX_MID_GRAY;
-  tone_scale_parameters.output_pivot = pow(REMEDY_AGX_MID_GRAY, 1.f / REMEDY_AGX_OUTPUT_GAMMA);
-  tone_scale_parameters.toe_power = toe_power;
-  tone_scale_parameters.shoulder_power = shoulder_power;
-  tone_scale_parameters.slope = contrast_slope;
-  tone_scale_parameters.output_power = REMEDY_AGX_OUTPUT_GAMMA;
-
-  curve.tone_scale = BuildRemedyAgXToneScale(tone_scale_parameters, toe_scale, shoulder_scale);
-  curve.tone_scale.input_pivot = REMEDY_AGX_LOG_PIVOT;
-
-  curve.input_pivot_linear = DecodeRemedyAgXLog2(curve.tone_scale.input_pivot, curve.tone_scale);
-  curve.output_pivot_linear = REMEDY_AGX_MID_GRAY;
-  curve.linear_tangent_slope =
-      tone_scale_parameters.output_power * pow(tone_scale_parameters.output_pivot, tone_scale_parameters.output_power - 1.f)
-      * tone_scale_parameters.slope * curve.tone_scale.inverse_ev_range / (log(2.f) * curve.input_pivot_linear);
-
   return curve;
 }
 
@@ -616,6 +574,19 @@ float3 ApplySDRToneMap(float3 untonemapped, RemedyAgXParameters params) {
 // Entry
 // -----------------------------------------------------------------------------
 
+// Modes 1-4 share the same SDR curve constants on both cbuffer layouts.
+float3 ApplyRenoDXAgX(float3 untonemapped, RemedyAgXParameters params) {
+  [branch]
+  if (TONE_MAP_TYPE == 1.f) {  // RenoDX (Vanilla+)
+    return ApplyRenoDXVanillaPlusToneMap(untonemapped, params);
+  } else if (TONE_MAP_TYPE == 2.f) {  // RenoDX (Customized)
+    return ApplyRenoDXCustomizedToneMap(untonemapped, params);
+  } else if (TONE_MAP_TYPE == 3.f) {  // RenoDX (PsychoV)
+    return ApplyRenoDXPsychoVToneMap(untonemapped, GetRemedyAgXCurveParameters(params), params.hdr_ratio);
+  }
+  return ApplySDRToneMap(untonemapped, params);  // SDR
+}
+
 // Callers select paper white upstream so post-tonemap effects use the same brightness.
 float3 ApplyRemedyAgX(
     float input_r,
@@ -624,12 +595,16 @@ float3 ApplyRemedyAgX(
     float paper_white,
     int g_bHDR,
     float g_fAgxMinEV,
-    float g_fAgxMaxEV,
+    float g_fAgxEVRange,
+    float g_fAgxRcpEVRange,
     float g_fAgxToePower,
     float g_fAgxShoulderPower,
-    float g_fAgxContrastSlope,
-    float g_fAgxToePrecalcConstant,
-    float g_fAgxShoulderPrecalcConstant,
+    float g_fAgxToeScale,
+    float g_fAgxShoulderScale,
+    float g_fAgxRcpToePower,
+    float g_fAgxRcpShoulderPower,
+    float g_fAgxSlopeOverToeScale,
+    float g_fAgxSlopeOverShoulderScale,
     float3 g_vAgxInsetRow0,
     float3 g_vAgxInsetRow1,
     float3 g_vAgxInsetRow2,
@@ -637,64 +612,44 @@ float3 ApplyRemedyAgX(
     float3 g_vAgxOutsetRow1,
     float3 g_vAgxOutsetRow2,
     float g_fAgxHDRRatio,
-    float g_fAgxHDRMidGrey,
-    float g_fAgxHDRToePrecalcConstant,
-    float g_fAgxHDRShoulderPrecalcConstant,
-    float2 texcoord,
-    float g_fAgxHDRSaturation = 0.f) {
-  [branch]
-  if (g_bHDR != 0 && TONE_MAP_TYPE != 0.f) {
-    g_fAgxHDRRatio = RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS;
-  }
+    float g_fAgxHDRHighlightContrast,
+    float g_fAgxHDRContrastEase,
+    float g_fAgxHDRShoulderPower,
+    float g_fAgxHDRRcpShoulderPower,
+    float g_fAgxHDRShoulderRange,
+    float g_fAgxHDRMidGreyOverShoulderRange,
+    float2 texcoord) {
+  RemedyAgXConstants constants;
+  constants.min_ev = g_fAgxMinEV;
+  constants.ev_range = g_fAgxEVRange;
+  constants.rcp_ev_range = g_fAgxRcpEVRange;
+  constants.toe_power = g_fAgxToePower;
+  constants.shoulder_power = g_fAgxShoulderPower;
+  constants.toe_scale = g_fAgxToeScale;
+  constants.shoulder_scale = g_fAgxShoulderScale;
+  constants.rcp_toe_power = g_fAgxRcpToePower;
+  constants.rcp_shoulder_power = g_fAgxRcpShoulderPower;
+  constants.slope_over_toe_scale = g_fAgxSlopeOverToeScale;
+  constants.slope_over_shoulder_scale = g_fAgxSlopeOverShoulderScale;
+  constants.inset = float3x3(g_vAgxInsetRow0, g_vAgxInsetRow1, g_vAgxInsetRow2);
+  constants.outset = float3x3(g_vAgxOutsetRow0, g_vAgxOutsetRow1, g_vAgxOutsetRow2);
+  constants.hdr_ratio = g_fAgxHDRRatio;
+  constants.hdr_highlight_contrast = g_fAgxHDRHighlightContrast;
+  constants.hdr_contrast_ease = g_fAgxHDRContrastEase;
+  constants.hdr_shoulder_power = g_fAgxHDRShoulderPower;
+  constants.hdr_rcp_shoulder_power = g_fAgxHDRRcpShoulderPower;
+  constants.hdr_shoulder_range = g_fAgxHDRShoulderRange;
+  constants.hdr_mid_grey_over_shoulder_range = g_fAgxHDRMidGreyOverShoulderRange;
 
   const float3 untonemapped = float3(input_r, input_g, input_b);
 
   float3 output_color;
-
   [branch]
-  if (TONE_MAP_TYPE == 3.f) {  // RenoDX (PsychoV)
-    const RemedyAgXCurveParameters curve_params =
-        CreateRemedyAgXCurveParameters(
-            g_fAgxMinEV,
-            g_fAgxMaxEV,
-            g_fAgxToePower,
-            g_fAgxShoulderPower,
-            g_fAgxContrastSlope,
-            g_fAgxToePrecalcConstant,
-            g_fAgxShoulderPrecalcConstant);
-    output_color = ApplyRenoDXPsychoVToneMap(untonemapped, curve_params, g_fAgxHDRRatio);
+  if (TONE_MAP_TYPE == 0.f) {  // Vanilla
+    output_color = ApplyVanillaAgX(untonemapped, constants);
   } else {
-    const RemedyAgXParameters params =
-        CreateRemedyAgXParameters(
-            g_fAgxMinEV,
-            g_fAgxMaxEV,
-            g_fAgxToePower,
-            g_fAgxShoulderPower,
-            g_fAgxContrastSlope,
-            g_fAgxToePrecalcConstant,
-            g_fAgxShoulderPrecalcConstant,
-            g_vAgxInsetRow0,
-            g_vAgxInsetRow1,
-            g_vAgxInsetRow2,
-            g_vAgxOutsetRow0,
-            g_vAgxOutsetRow1,
-            g_vAgxOutsetRow2,
-            g_fAgxHDRRatio,
-            g_fAgxHDRMidGrey,
-            g_fAgxHDRToePrecalcConstant,
-            g_fAgxHDRShoulderPrecalcConstant,
-            g_fAgxHDRSaturation);
-
-    [branch]
-    if (TONE_MAP_TYPE == 0.f) {  // Vanilla
-      output_color = ApplyVanillaToneMap(untonemapped, params);
-    } else if (TONE_MAP_TYPE == 1.f) {  // RenoDX (Vanilla+)
-      output_color = ApplyRenoDXVanillaPlusToneMap(untonemapped, params);
-    } else if (TONE_MAP_TYPE == 2.f) {  // RenoDX (Customized)
-      output_color = ApplyRenoDXCustomizedToneMap(untonemapped, params);
-    } else {  // SDR
-      output_color = ApplySDRToneMap(untonemapped, params);
-    }
+    const float hdr_ratio = select(g_bHDR != 0, RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS, g_fAgxHDRRatio);
+    output_color = ApplyRenoDXAgX(untonemapped, CreateRemedyAgXParameters(constants, hdr_ratio));
   }
 
 #if 0
@@ -726,12 +681,13 @@ float3 ApplyRemedyAgX(
 
   AGX_PRINT_SCALAR(paper_white, 'P', 'a', 'p', 'e', 'r', 'W', 'h', 'i', 't', 'e', ':', ' ')
   AGX_PRINT_SCALAR(g_fAgxMinEV, 'M', 'i', 'n', 'E', 'V', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxMaxEV, 'M', 'a', 'x', 'E', 'V', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxEVRange, 'E', 'V', 'R', 'a', 'n', 'g', 'e', ':', ' ')
   AGX_PRINT_SCALAR(g_fAgxToePower, 'T', 'o', 'e', 'P', 'o', 'w', 'e', 'r', ':', ' ')
   AGX_PRINT_SCALAR(g_fAgxShoulderPower, 'S', 'h', 'o', 'u', 'l', 'd', 'e', 'r', 'P', 'o', 'w', 'e', 'r', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxContrastSlope, 'C', 'o', 'n', 't', 'r', 'a', 's', 't', 'S', 'l', 'o', 'p', 'e', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxToePrecalcConstant, 'T', 'o', 'e', 'P', 'r', 'e', 'c', 'a', 'l', 'c', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxShoulderPrecalcConstant, 'S', 'h', 'o', 'u', 'l', 'd', 'e', 'r', 'P', 'r', 'e', 'c', 'a', 'l', 'c', ':')
+  AGX_PRINT_SCALAR(g_fAgxToeScale, 'T', 'o', 'e', 'S', 'c', 'a', 'l', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxShoulderScale, 'S', 'h', 'o', 'u', 'l', 'd', 'e', 'r', 'S', 'c', 'a', 'l', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxSlopeOverToeScale, 'S', 'l', 'o', 'p', 'e', '/', 'T', 'o', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxSlopeOverShoulderScale, 'S', 'l', 'o', 'p', 'e', '/', 'S', 'h', 'o', 'u', 'l', 'd', 'e', 'r', ':', ' ')
   AGX_PRINT_ROW(g_vAgxInsetRow0, 'I', 'n', 's', 'e', 't', 'R', 'o', 'w', '0', ':', ' ')
   AGX_PRINT_ROW(g_vAgxInsetRow1, 'I', 'n', 's', 'e', 't', 'R', 'o', 'w', '1', ':', ' ')
   AGX_PRINT_ROW(g_vAgxInsetRow2, 'I', 'n', 's', 'e', 't', 'R', 'o', 'w', '2', ':', ' ')
@@ -739,15 +695,85 @@ float3 ApplyRemedyAgX(
   AGX_PRINT_ROW(g_vAgxOutsetRow1, 'O', 'u', 't', 's', 'e', 't', 'R', 'o', 'w', '1', ':', ' ')
   AGX_PRINT_ROW(g_vAgxOutsetRow2, 'O', 'u', 't', 's', 'e', 't', 'R', 'o', 'w', '2', ':', ' ')
   AGX_PRINT_SCALAR(g_fAgxHDRRatio, 'H', 'D', 'R', 'R', 'a', 't', 'i', 'o', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxHDRMidGrey, 'H', 'D', 'R', 'M', 'i', 'd', 'G', 'r', 'e', 'y', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxHDRToePrecalcConstant, 'H', 'D', 'R', 'T', 'o', 'e', 'P', 'r', 'e', 'c', 'a', 'l', 'c', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxHDRShoulderPrecalcConstant, 'H', 'D', 'R', 'S', 'h', 'P', 'r', 'e', 'c', 'a', 'l', 'c', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxHDRHighlightContrast, 'H', 'D', 'R', 'C', 'o', 'n', 't', 'r', 'a', 's', 't', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxHDRContrastEase, 'H', 'D', 'R', 'E', 'a', 's', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxHDRShoulderPower, 'H', 'D', 'R', 'S', 'h', 'P', 'o', 'w', 'e', 'r', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxHDRShoulderRange, 'H', 'D', 'R', 'S', 'h', 'R', 'a', 'n', 'g', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxHDRMidGreyOverShoulderRange, 'H', 'D', 'R', 'M', 'i', 'd', '/', 'R', 'a', 'n', 'g', 'e', ':', ' ')
 
 #undef AGX_PRINT_ROW
 #undef AGX_PRINT_SCALAR
 
   output_color = renodx::canvas::GetOutput(debug_canvas).rgb;
 #endif
+
+  return output_color * paper_white;
+}
+
+// old/ shaders define this before the include to get the original per-channel HDR expansion.
+#ifndef REMEDY_AGX_LEGACY_PER_CHANNEL_HDR_EXPANSION
+#define REMEDY_AGX_LEGACY_PER_CHANNEL_HDR_EXPANSION 0
+#endif
+
+// Pre-patch cbuffer layout, used by the shaders in old/ and old 2/.
+float3 ApplyRemedyAgX(
+    float input_r,
+    float input_g,
+    float input_b,
+    float paper_white,
+    int g_bHDR,
+    float g_fAgxMinEV,
+    float g_fAgxMaxEV,
+    float g_fAgxToePower,
+    float g_fAgxShoulderPower,
+    float g_fAgxContrastSlope,
+    float g_fAgxToePrecalcConstant,
+    float g_fAgxShoulderPrecalcConstant,
+    float3 g_vAgxInsetRow0,
+    float3 g_vAgxInsetRow1,
+    float3 g_vAgxInsetRow2,
+    float3 g_vAgxOutsetRow0,
+    float3 g_vAgxOutsetRow1,
+    float3 g_vAgxOutsetRow2,
+    float g_fAgxHDRRatio,
+    float g_fAgxHDRMidGrey,
+    float g_fAgxHDRToePrecalcConstant,
+    float g_fAgxHDRShoulderPrecalcConstant,
+    float2 texcoord,
+    float g_fAgxHDRSaturation = 0.f) {
+  const float3 untonemapped = float3(input_r, input_g, input_b);
+  const RemedyAgXParameters params =
+      CreateRemedyAgXParameters(
+          g_fAgxMinEV,
+          g_fAgxMaxEV,
+          g_fAgxToePower,
+          g_fAgxShoulderPower,
+          g_fAgxContrastSlope,
+          g_fAgxToePrecalcConstant,
+          g_fAgxShoulderPrecalcConstant,
+          g_vAgxInsetRow0,
+          g_vAgxInsetRow1,
+          g_vAgxInsetRow2,
+          g_vAgxOutsetRow0,
+          g_vAgxOutsetRow1,
+          g_vAgxOutsetRow2,
+          select(g_bHDR != 0 && TONE_MAP_TYPE != 0.f, RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS, g_fAgxHDRRatio));
+
+  float3 output_color;
+  [branch]
+  if (TONE_MAP_TYPE == 0.f) {  // Vanilla
+    output_color = ApplyLegacyVanillaHDRExpansion(
+        ApplyVanillaSDRAgX(untonemapped, params),
+        g_fAgxHDRRatio,
+        g_fAgxHDRMidGrey,
+        g_fAgxHDRToePrecalcConstant,
+        g_fAgxHDRShoulderPrecalcConstant,
+        g_fAgxHDRSaturation,
+        REMEDY_AGX_LEGACY_PER_CHANNEL_HDR_EXPANSION != 0);
+    output_color = mul(REMEDY_BT2020_TO_BT709, output_color);
+  } else {
+    output_color = ApplyRenoDXAgX(untonemapped, params);
+  }
 
   return output_color * paper_white;
 }

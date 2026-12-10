@@ -1,4 +1,4 @@
-#include "./tonemap.hlsli"
+#include "../tonemap.hlsli"
 
 StructuredBuffer<float> g_bBrightness : register(t0);
 

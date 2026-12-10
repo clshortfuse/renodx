@@ -1,3 +1,4 @@
+#define REMEDY_AGX_LEGACY_PER_CHANNEL_HDR_EXPANSION 1
 #include "../tonemap.hlsli"
 #include "../../UI/UI.hlsli"
 

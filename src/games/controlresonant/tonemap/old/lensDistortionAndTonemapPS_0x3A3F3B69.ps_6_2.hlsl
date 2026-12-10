@@ -1,3 +1,4 @@
+#define REMEDY_AGX_LEGACY_PER_CHANNEL_HDR_EXPANSION 1
 #include "../tonemap.hlsli"
 
 StructuredBuffer<float> g_bBrightness : register(t0);

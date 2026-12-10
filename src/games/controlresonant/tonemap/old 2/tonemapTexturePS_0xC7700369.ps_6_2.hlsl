@@ -1,5 +1,5 @@
-#include "./tonemap.hlsli"
-#include "../UI/UI.hlsli"
+#include "../tonemap.hlsli"
+#include "../../UI/UI.hlsli"
 
 Texture2D<float4> txBuffer : register(t0);
 
