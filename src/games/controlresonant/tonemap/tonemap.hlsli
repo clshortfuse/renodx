@@ -188,12 +188,6 @@ struct RemedyAgXCurveParameters {
   float linear_tangent_slope;
 };
 
-float ApplyVanillaSDRAgXAsymptote(RemedyAgXCurveParameters params) {
-  return pow(
-      params.tone_scale.parameters.output_pivot + params.tone_scale.shoulder_scale,
-      params.tone_scale.parameters.output_power);
-}
-
 RemedyAgXCurveParameters GetRemedyAgXCurveParameters(RemedyAgXParameters params) {
   RemedyAgXCurveParameters curve;
   curve.tone_scale = params.tone_scale;
@@ -261,20 +255,6 @@ RemedyAgXBlendParameters CreateRemedyAgXBlendParameters(
   return blend;
 }
 
-float ApplyRemedyAgXBlend(float sdr, float extended, RemedyAgXBlendParameters blend) {
-  if (blend.valid == 0u || blend.extended_weight == 0.f || sdr == extended) return sdr;
-  if (blend.sdr_weight == 0.f) return extended;
-
-  const bool sdr_is_lower = sdr <= extended;
-  const float lower = min(sdr, extended);
-  const float upper = max(sdr, extended);
-  const float lower_weight = sdr_is_lower ? blend.sdr_weight : blend.extended_weight;
-  const float upper_weight = sdr_is_lower ? blend.extended_weight : blend.sdr_weight;
-  const float denominator = lower_weight + upper_weight * (lower / upper);
-
-  return lower / denominator;
-}
-
 float3 ApplyRemedyAgXBlend(float3 sdr, float3 extended, RemedyAgXBlendParameters blend) {
   if (blend.valid == 0u) return sdr;
 
@@ -288,90 +268,15 @@ float3 ApplyRemedyAgXBlend(float3 sdr, float3 extended, RemedyAgXBlendParameters
   return lower / denominator;
 }
 
-float2 ApplyOpponentContrastResponse(float2 opponent_contrast, float response_gain) {
-  const float2 magnitude = abs(opponent_contrast);
-  return opponent_contrast * response_gain * (1.f + magnitude) / mad(response_gain, magnitude, 1.f);
-}
-
-float3 ApplyVanillaPlusOpponentResponseLMS(
-    float3 sdr_lms,
-    float sdr_yf,
-    float hdr_yf,
-    RemedyAgXCurveParameters params) {
-  const float3 d65_lms = renodx::tonemap::psychov::PSYCHO30_D65_WHITE_LMS;
-  const float alpha_l = renodx::tonemap::psychov::PSYCHO30_D65_ALPHA_L;
-  const float alpha_m = renodx::tonemap::psychov::PSYCHO30_D65_ALPHA_M;
-
-  if (!(sdr_yf > 0.f) || !(hdr_yf > 0.f)) {
-    return sdr_lms;
-  }
-
-  const float luminance_gain = renodx::math::DivideSafe(hdr_yf, sdr_yf, 1.f);
-  const float3 luminance_lms = sdr_lms * luminance_gain;
-
-  if (luminance_gain == 1.f || any(sdr_lms <= 0.f)) {
-    return luminance_lms;
-  }
-
-  const float adaptation_yf = params.output_pivot_linear;
-  const float sdr_asymptote = ApplyVanillaSDRAgXAsymptote(params);
-  const float highlight_range_stops =
-      log2(renodx::math::DivideSafe(sdr_asymptote, adaptation_yf, 1.f));
-
-  if (!(highlight_range_stops > 0.f)) {
-    return luminance_lms;
-  }
-
-  // Yf-normalized adaptation-relative cone responses.
-  const float3 normalized_lms =
-      renodx::math::DivideSafe(sdr_lms, d65_lms * sdr_yf, 0.f);
-
-  const float2 source_opponent_contrast = float2(
-      normalized_lms.x - normalized_lms.y,
-      normalized_lms.z - 1.f);
-
-  const float luminance_gain_stops = log2(luminance_gain);
-  const float response_gain =
-      exp2(luminance_gain_stops * rcp(highlight_range_stops));
-
-  float2 response_contrast =
-      ApplyOpponentContrastResponse(source_opponent_contrast, response_gain);
-
-  // Keep reconstructed cone responses nonnegative.
-  response_contrast.x = clamp(
-      response_contrast.x,
-      -rcp(alpha_m),
-      rcp(alpha_l));
-  response_contrast.y = max(response_contrast.y, -1.f);
-
-  const float3 response_normalized_lms = float3(
-      1.f + alpha_m * response_contrast.x,
-      1.f - alpha_l * response_contrast.x,
-      1.f + response_contrast.y);
-
-  const float3 response_lms =
-      response_normalized_lms * d65_lms * hdr_yf;
-
-  return !any(isnan(response_lms)) && !any(isinf(response_lms))
-             ? response_lms
-             : luminance_lms;
-}
-
-float3 ApplyVanillaPlusAgXWithOpponentExpansion(
-    float3 untonemapped,
-    RemedyAgXParameters params,
-    float hdr_clip_input = 100.f) {
-  const float d65_yf = renodx::tonemap::psychov::PSYCHO30_D65_WHITE_YF;
-
+float3 ApplyRenoDXVanillaPlusToneMap(float3 untonemapped, RemedyAgXParameters params) {
   const RemedyAgXCurveParameters curve_params = GetRemedyAgXCurveParameters(params);
   const float output_power = curve_params.tone_scale.parameters.output_power;
-  const float inverse_output_power = rcp(output_power);
 
-  float3 curve_input = lerp(untonemapped, max(untonemapped, 0.f), TONE_MAP_GAMUT_CLIP);
-  curve_input = max(mul(params.gamut.inset, curve_input), 0.f);
+  float3 color = lerp(untonemapped, max(untonemapped, 0.f), TONE_MAP_GAMUT_CLIP);
+  color = max(mul(params.gamut.inset, color), 0.f);
 
-  curve_input = ApplyAnchoredTonalGrading(
-      curve_input,
+  color = ApplyAnchoredTonalGrading(
+      color,
       curve_params.input_pivot_linear,
       curve_params.input_pivot_linear,
       RENODX_TONE_MAP_CONTRAST,
@@ -384,43 +289,19 @@ float3 ApplyVanillaPlusAgXWithOpponentExpansion(
   float3 sdr_gamma;
   float3 sdr_linear;
   float3 extended_linear;
-  ApplyRemedyAgXCurve(curve_input, curve_params, sdr_gamma, sdr_linear, extended_linear);
+  ApplyRemedyAgXCurve(color, curve_params, sdr_gamma, sdr_linear, extended_linear);
 
-  // Preserve Remedy's original outset ordering for both curves.
-  const float3 sdr_color = pow(max(mul(params.gamut.outset, sdr_gamma), 0.f), output_power);
-  const float3 extended_gamma = pow(max(extended_linear, 0.f), inverse_output_power);
-  const float3 extended_color = pow(max(mul(params.gamut.outset, extended_gamma), 0.f), output_power);
+  color = ApplyRemedyAgXBlend(sdr_linear, extended_linear, CreateRemedyAgXBlendParameters(curve_params, params.hdr_ratio));
 
-  const float3 sdr_lms = renodx::color::lms::from::BT2020(sdr_color);
-  const float sdr_yf = renodx::color::yf::from::LMS(sdr_lms) / d65_yf;
-  const float extended_yf = renodx::color::yf::from::BT2020(extended_color) / d65_yf;
+  // Move hue and saturation toward the SDR result, keeping the blended luminance.
+  // Luminance weights for the inset space, from the BT.709 input.
+  const float3 inset_y_weights = mul(renodx::color::BT709_TO_XYZ_MAT[1], renodx::math::Invert3x3(params.gamut.inset));
+  const float blended_y = dot(color, inset_y_weights);
+  color = lerp(color, sdr_linear, TONE_MAP_BLOWOUT);
+  color = renodx::color::correct::Luminance(color, dot(color, inset_y_weights), blended_y);
 
-  if (!(sdr_yf > 0.f) || !(extended_yf > 0.f) || !(params.hdr_ratio > 0.f)) {
-    return sdr_color;
-  }
-
-  const RemedyAgXBlendParameters blend_params =
-      CreateRemedyAgXBlendParameters(curve_params, params.hdr_ratio, hdr_clip_input);
-
-  if (blend_params.valid == 0u) {
-    return sdr_color;
-  }
-
-  const float hdr_yf = ApplyRemedyAgXBlend(sdr_yf, extended_yf, blend_params);
-
-  // Numerical failure fallback only. Signed extrapolation itself remains enabled.
-  if (!(hdr_yf > 0.f) || isinf(hdr_yf)) {
-    return sdr_color;
-  }
-
-  const float3 output_lms =
-      ApplyVanillaPlusOpponentResponseLMS(sdr_lms, sdr_yf, hdr_yf, curve_params);
-
-  return renodx::color::bt2020::from::LMS(output_lms);
-}
-
-float3 ApplyRenoDXVanillaPlusToneMap(float3 untonemapped, RemedyAgXParameters params) {
-  float3 color = ApplyVanillaPlusAgXWithOpponentExpansion(untonemapped, params, 72.f);
+  // Outset in the gamma domain, as Vanilla does.
+  color = pow(max(mul(params.gamut.outset, pow(color, rcp(output_power))), 0.f), output_power);
 
   color = ApplyAnchoredSaturationGrading(
       color,
@@ -431,9 +312,7 @@ float3 ApplyRenoDXVanillaPlusToneMap(float3 untonemapped, RemedyAgXParameters pa
       RENODX_TONE_MAP_DECHROMA);
 
   color = min(color, params.hdr_ratio);
-  color = mul(REMEDY_BT2020_TO_BT709, color);
-
-  return color;
+  return mul(REMEDY_BT2020_TO_BT709, color);
 }
 
 float3 ApplyRenoDXCustomizedToneMap(float3 untonemapped, RemedyAgXParameters params) {
@@ -463,7 +342,6 @@ float3 ApplyRenoDXCustomizedToneMap(float3 untonemapped, RemedyAgXParameters par
   ApplyRemedyAgXCurve(color, curve_params, sdr_gamma, sdr_linear, extended_linear);
 
   color = ApplyRemedyAgXBlend(sdr_linear, extended_linear, blend_params);
-  if (any(isnan(color)) || any(isinf(color))) color = sdr_linear;
 
   color = mul(CUSTOM_PRIMARIES_TO_BT2020_MAT, color);
 

@@ -10,6 +10,7 @@ struct ShaderInjectData {
 
   float tone_map_type;
   float tone_map_gamut_clip;
+  float tone_map_blowout;
   float tone_map_highlights;
   float tone_map_contrast_highlights;
 
@@ -40,6 +41,7 @@ cbuffer shader_injection : register(b0, space50) {
 
 #define TONE_MAP_TYPE       shader_injection.tone_map_type
 #define TONE_MAP_GAMUT_CLIP shader_injection.tone_map_gamut_clip
+#define TONE_MAP_BLOWOUT    shader_injection.tone_map_blowout
 
 #define RENODX_TONE_MAP_HIGHLIGHTS           shader_injection.tone_map_highlights
 #define RENODX_TONE_MAP_CONTRAST_HIGHLIGHTS  shader_injection.tone_map_contrast_highlights

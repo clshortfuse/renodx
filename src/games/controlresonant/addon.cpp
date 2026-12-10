@@ -95,6 +95,17 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.01f; },
         .is_visible = []() { return shader_injection.tone_map_type != 0.f && shader_injection.tone_map_type != 4.f; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapBlowout",
+        .binding = &shader_injection.tone_map_blowout,
+        .default_value = 50.f,
+        .label = "Blowout",
+        .section = "Tone Mapping",
+        .tooltip = "Moves highlight hue and saturation toward SDR, so bright colors blow out to white sooner.",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.01f; },
+        .is_visible = []() { return shader_injection.tone_map_type == 1.f; },
+    },
     // new renodx::utils::settings::Setting{
     //     .key = "UIVisibility",
     //     .binding = &shader_injection.custom_ui_visibility,
@@ -332,6 +343,7 @@ void OnPresetOff() {
       {"ToneMapUINits", 203.f},
       {"ToneMapType", 0.f},
       {"ToneMapGamutClip", 100.f},
+      {"ToneMapBlowout", 50.f},
       {"ColorGradeHighlights", 50.f},
       {"ColorGradeHighlightContrast", 50.f},
       {"ColorGradeShadows", 50.f},
@@ -398,6 +410,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         renodx::mods::shader::expected_constant_buffer_index = 0;
         renodx::mods::shader::allow_multiple_push_constants = true;
         renodx::mods::shader::expected_constant_buffer_space = 50;
+        renodx::mods::shader::use_root_signature_cbv = true;
 
         initialized = true;
       }
