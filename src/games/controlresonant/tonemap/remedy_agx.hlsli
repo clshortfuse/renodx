@@ -175,6 +175,8 @@ float3 ApplyVanillaSDRAgX(float3 color, RemedyAgXParameters params) {
 // -----------------------------------------------------------------------------
 
 // shared_tonemap_general AgX fields, as the game sets them.
+// The inset and outset rows stay the same throughout the game. They are AgX gamut transforms on a
+// BT.2020 base with attenuation 0.05, purity 0.2 and no hue flight; the inset also folds in BT.709 to BT.2020.
 struct RemedyAgXConstants {
   float min_ev;
   float ev_range;

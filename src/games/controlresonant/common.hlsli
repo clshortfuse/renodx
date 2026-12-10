@@ -22,30 +22,30 @@ float3 ClampBT2020ToLMS(float3 color) {
   return renodx::color::bt2020::from::LMS(lms);
 }
 
-// D65-normalized custom working gamut enclosing BT.2020.
-// R: -22.00° from D65 at the original radius, between the -26° and -20° tests.
-// G: +102.99° from D65, unchanged.
-// B: -121.17° from D65, unchanged near the zero-Y boundary.
-// Luminance weights are the XYZ Y row.
-static const float3x3 CUSTOM_PRIMARIES_TO_XYZ_MAT = float3x3(
-    0.612967501f, 0.182980916f, 0.154481636f,
-    0.045506479f, 0.954404231f, 0.000089290f,
-    -0.014696686f, -0.100010531f, 1.203513710f);
+// Custom working gamut enclosing BT.2020, as each primary's hue angle in degrees and reach,
+// both measured from D65 in CIE xy.
+static const float3 CUSTOM_PRIMARIES_ANGLE = float3(-12.f, 102.99f, -121.1672f);
+static const float3 CUSTOM_PRIMARIES_REACH = float3(0.453698f, 0.606510f, 0.353036f);
 
-static const float3x3 BT2020_TO_CUSTOM_PRIMARIES_MAT = float3x3(
-    0.962911598f, 0.003151046f, 0.033926831f,
-    0.229335471f, 0.710230844f, 0.060434168f,
-    0.030816078f, 0.082383413f, 0.887009192f);
+#ifdef __SLANG__
+[__readNone]
+#endif
+float3x3 CustomPrimariesToXYZMatrix(float3 angle_degrees, float3 reach) {
+  const float2 white_xy = renodx::color::WHITE_POINT_D65;
+  const float3 angle = radians(angle_degrees);
+  const float3 x = white_xy.x + reach * cos(angle);
+  const float3 y = white_xy.y + reach * sin(angle);
 
-static const float3x3 CUSTOM_PRIMARIES_TO_BT2020_MAT = float3x3(
-    1.039789708f, 0.000000002f, -0.039770468f,
-    -0.335327217f, 1.419208998f, -0.083868493f,
-    -0.004979475f, -0.131812931f, 1.136555237f);
+  // Columns are the primaries' XYZ at Y = 1, then scaled so RGB white maps to D65.
+  const float3x3 primaries = float3x3(x / y, 1.f.xxx, (1.f - x - y) / y);
+  const float3 white = float3(white_xy.x / white_xy.y, 1.f, (1.f - white_xy.x - white_xy.y) / white_xy.y);
+  const float3 scale = mul(renodx::math::Invert3x3(primaries), white);
+  return primaries * float3x3(scale, scale, scale);
+}
 
-static const float3 CUSTOM_PRIMARIES_LUMINANCE_WEIGHTS = float3(
-    0.045506479f,
-    0.954404231f,
-    0.000089290f);
+static const float3x3 CUSTOM_PRIMARIES_TO_XYZ_MAT = CustomPrimariesToXYZMatrix(CUSTOM_PRIMARIES_ANGLE, CUSTOM_PRIMARIES_REACH);
+static const float3x3 BT2020_TO_CUSTOM_PRIMARIES_MAT = mul(renodx::math::Invert3x3(CUSTOM_PRIMARIES_TO_XYZ_MAT), renodx::color::BT2020_TO_XYZ_MAT);
+static const float3x3 CUSTOM_PRIMARIES_TO_BT2020_MAT = mul(renodx::color::XYZ_TO_BT2020_MAT, CUSTOM_PRIMARIES_TO_XYZ_MAT);
 
 float3 CompressCustomPrimariesRadial(float3 color, float fit_strength = 1.f) {
   const float3 lower_rgb = max(-color, 0.f);
