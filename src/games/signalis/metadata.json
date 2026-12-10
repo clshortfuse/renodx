@@ -1,0 +1,16 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "signalis",
+  "title": "SIGNALIS",
+  "status": "stable",
+  "summary": "Removes render-target and grain-composite clipping and correctly encodes the CRT-styled scene for HDR output.",
+  "deploy": {
+    "steam_appid": 1262350,
+    "game_exe": "SIGNALIS.exe",
+    "process_name": "SIGNALIS.exe",
+    "api": "d3d11",
+    "architecture": [
+      "x64"
+    ]
+  }
+}
