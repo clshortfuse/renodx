@@ -353,9 +353,13 @@ inline reshade::api::resource CloneResource(
     new_desc.heap = reshade::api::memory_heap::gpu_only;
   }
 
-  // New: Force Texture2D if surface
-  if (new_desc.type == reshade::api::resource_type::surface) {
+  // New: Force Texture2D if surface. D3D9 can't create multisampled textures, so a multisampled surface
+  // (e.g. an MSAA back buffer) stays a render-target surface; StretchRect resolves it when copied.
+  if (new_desc.type == reshade::api::resource_type::surface && new_desc.texture.samples <= 1) {
     new_desc.type = reshade::api::resource_type::texture_2d;
+  } else if (new_desc.type == reshade::api::resource_type::surface) {
+    // D3D9 surfaces can't be bound as shader resources
+    new_desc.usage = renodx::utils::bitwise::UnsetFlag(new_desc.usage, reshade::api::resource_usage::shader_resource);
   }
 
 #ifdef DEBUG_LEVEL_1
@@ -399,6 +403,13 @@ inline reshade::api::resource CloneResource(
     std::stringstream s;
     s << "utils::resource::cloning::CloneResource(Failed to clone: ";
     s << PRINT_PTR(resource.handle);
+    if (!is_buffer) {
+      s << ", type: " << new_desc.type;
+      s << ", format: " << new_desc.texture.format;
+      s << ", " << new_desc.texture.width << "x" << new_desc.texture.height;
+      s << ", samples: " << new_desc.texture.samples;
+      s << ", usage: 0x" << std::hex << static_cast<uint32_t>(new_desc.usage) << std::dec;
+    }
     s << ")";
     reshade::log::message(reshade::log::level::error, s.str().c_str());
     return {0u};
