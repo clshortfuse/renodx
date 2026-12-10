@@ -64,6 +64,27 @@ ShaderInjectData shader_injection;
       },                                     \
   }
 
+#define FC4TonemapShader(value)              \
+  {                                          \
+      value,                                 \
+      {                                      \
+          .crc32 = value,                    \
+          .code = __##value,                 \
+          .on_draw = [](auto* cmd_list) {                                                             \
+            game = 4;                                                                                 \
+            auto rtvs = renodx::utils::swapchain::GetRenderTargets(cmd_list);                         \
+            bool changed = false;                                                                     \
+            for (auto rtv : rtvs) {                                                                   \
+              changed = renodx::mods::swapchain::ActivateCloneHotSwap(cmd_list->get_device(), rtv);   \
+            }                                                                                         \
+            if (changed) {                                                                            \
+              renodx::mods::swapchain::FlushDescriptors(cmd_list);                                    \
+              renodx::mods::swapchain::RewriteRenderTargets(cmd_list, rtvs.size(), rtvs.data(), {0}); \
+            }                                                                                         \
+            return true; }, \
+      },                                     \
+  }
+
 int game = 0;  // 1 = Avatar/FC2, 2 = FC3, 3 = FC BD, 4 = FC4, 5 = FC P,
 renodx::mods::shader::CustomShaders custom_shaders = {
     // James Cameron's Avatar The Game
@@ -148,7 +169,49 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0xA6A9C3BD),        // blast
     CustomShaderEntry(0x94CF318C),        // blast
     // Far Cry 4
-    // UpgradeRTVReplaceShader(0x45A69747),  // tonemap
+    FC4TonemapShader(0x0F57EA23),  // tonemap
+    FC4TonemapShader(0x147B1001),  // tonemap
+    FC4TonemapShader(0x18B5510C),  // tonemap
+    FC4TonemapShader(0x1AF3CE3B),  // tonemap
+    FC4TonemapShader(0x3AD93E75),  // tonemap
+    FC4TonemapShader(0x3B10D0C6),  // tonemap
+    FC4TonemapShader(0x3FD12735),  // tonemap
+    FC4TonemapShader(0x45A69747),  // tonemap
+    FC4TonemapShader(0x4C31F124),  // tonemap
+    FC4TonemapShader(0x4D933CD3),  // tonemap
+    FC4TonemapShader(0x54463271),  // tonemap
+    FC4TonemapShader(0x5C22B575),  // tonemap
+    FC4TonemapShader(0x5D6912E9),  // tonemap
+    FC4TonemapShader(0x5EBC4D4C),  // tonemap
+    FC4TonemapShader(0x616D307E),  // tonemap
+    FC4TonemapShader(0x656E6CDB),  // tonemap
+    FC4TonemapShader(0x6590674A),  // tonemap
+    FC4TonemapShader(0x676D4DAD),  // tonemap
+    FC4TonemapShader(0x6CE7CE31),  // tonemap
+    FC4TonemapShader(0x71A09DD4),  // tonemap
+    FC4TonemapShader(0x7506487B),  // tonemap
+    FC4TonemapShader(0x84B03EF4),  // tonemap
+    FC4TonemapShader(0x98D3B506),  // tonemap
+    FC4TonemapShader(0xA183C6FC),  // tonemap
+    FC4TonemapShader(0xB64A4D42),  // tonemap
+    FC4TonemapShader(0xB99B6181),  // tonemap
+    FC4TonemapShader(0xCE6C5DC1),  // tonemap
+    FC4TonemapShader(0xCEE188F4),  // tonemap
+    FC4TonemapShader(0xD369DFDA),  // tonemap
+    FC4TonemapShader(0xD3D15A30),  // tonemap
+    FC4TonemapShader(0xD77B72FE),  // tonemap
+    FC4TonemapShader(0xE216438D),  // tonemap
+    FC4TonemapShader(0xF26A9398),  // tonemap
+    FC4TonemapShader(0xFC0763AC),  // tonemap
+    // adaptive bloom (ps_4_0) tonemaps
+    FC4TonemapShader(0x36ECBEF2),
+    FC4TonemapShader(0x495B992D),
+    FC4TonemapShader(0x782F232D),
+    FC4TonemapShader(0xA3365A73),
+    FC4TonemapShader(0xB509210A),
+    FC4TonemapShader(0xBF308E89),
+    FC4TonemapShader(0xCC4F694A),
+    UpgradeRTVShader(0x65B21E25),  // MSAA/TXAA resolve into the swapchain
     // UpgradeRTVShader(0x4F35D53E),  // SMAA
     // UpgradeRTVShader(0x8E13E570),  // Temporal smthing
     // Far Cry Primal
@@ -742,6 +805,15 @@ void OnPresent(
       settings[31]->is_visible = []() { return true ; };
       settings[33]->label = "Game's Calibration settings only apply to UI and videos.";
       settings[33]->is_visible = []() { return true ; };
+    }
+    if(game == 4){
+      settings[1]->labels = {"Vanilla", "None", "ACES", "RenoDRT (Reinhard)", "RenoDRT (Daniele)"};
+      settings[7]->is_visible = []() { return current_settings_mode >= 2; };
+      settings[20]->is_enabled = []() { return shader_injection.toneMapType == 3.f; };
+      settings[25]->is_visible = []() { return false; };
+      settings[28]->is_visible = []() { return false; };
+      settings[33]->label = "Game's Brightness setting only applies to UI and videos.";
+      settings[33]->is_visible = []() { return true; };
     }
     if(game == 5){
       settings[1]->labels = {"Vanilla", "None", "ACES", "RenoDRT (Reinhard)", "RenoDRT (Daniele)"},

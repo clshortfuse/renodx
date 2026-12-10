@@ -386,3 +386,106 @@ float3 applyUserTonemapFCP(float3 untonemapped, Texture3D lutTexture, SamplerSta
   }
   return renodx::tonemap::config::Apply(outputColor, config, lut_config, lutTexture);
 }
+
+// Far Cry 4: x(10x + 1.3) / (x(9.78x + 4.8) + 1.5), saturated by the game
+float3 vanillaTonemapFC4(float3 color) {
+  return (color * (color * 10.f + 1.3f)) / (color * (color * 9.78f + 4.8f) + 1.5f);
+}
+
+renodx::tonemap::Config createConfigFC4(float3 untonemapped) {
+  float midGray = vanillaTonemapFC4(float3(0.18f, 0.18f, 0.18f)).x;
+  float3 hueCorrectionColor = vanillaTonemapFC4(untonemapped);
+  renodx::tonemap::Config config = renodx::tonemap::config::Create();
+  config.type = min(3, injectedData.toneMapType);
+  config.peak_nits = injectedData.toneMapPeakNits;
+  config.game_nits = injectedData.toneMapGameNits;
+  config.gamma_correction = injectedData.toneMapGammaCorrection;
+  config.exposure = injectedData.colorGradeExposure;
+  config.highlights = injectedData.colorGradeHighlights;
+  config.shadows = injectedData.colorGradeShadows;
+  config.contrast = injectedData.colorGradeContrast;
+  config.saturation = injectedData.colorGradeSaturation;
+  config.mid_gray_value = midGray;
+  config.mid_gray_nits = midGray * 100;
+  config.reno_drt_shadows = 1.f;
+  config.reno_drt_contrast = 1.1f;  // matches the vanilla curve within ~4% from 2 to 70 nits
+  config.reno_drt_dechroma = injectedData.colorGradeDechroma;
+  config.reno_drt_flare = 0.10f * pow(injectedData.colorGradeFlare, 10.f);
+  config.hue_correction_type = injectedData.toneMapPerChannel != 0.f
+                                   ? renodx::tonemap::config::hue_correction_type::INPUT
+                                   : renodx::tonemap::config::hue_correction_type::CUSTOM;
+  config.hue_correction_strength = injectedData.toneMapHueCorrection;
+  config.hue_correction_color = lerp(untonemapped, hueCorrectionColor, injectedData.toneMapHueShift);
+  config.reno_drt_tone_map_method = injectedData.toneMapType == 3.f ? renodx::tonemap::renodrt::config::tone_map_method::REINHARD
+                                                                    : renodx::tonemap::renodrt::config::tone_map_method::DANIELE;
+  config.reno_drt_hue_correction_method = (int)injectedData.toneMapHueProcessor;
+  config.reno_drt_working_color_space = (int)injectedData.toneMapColorSpace;
+  config.reno_drt_per_channel = injectedData.toneMapPerChannel != 0.f;
+  config.reno_drt_blowout = 1.f - injectedData.colorGradeBlowout;
+  config.reno_drt_white_clip = injectedData.colorGradeClip == 0.f ? 27.f : injectedData.colorGradeClip;
+  return config;
+}
+
+renodx::lut::Config createLutConfigFC4(SamplerState lutSampler) {
+  renodx::lut::Config lut_config = renodx::lut::config::Create();
+  lut_config.lut_sampler = lutSampler;
+  lut_config.strength = injectedData.colorGradeLUTStrength;
+  lut_config.scaling = injectedData.colorGradeLUTScaling;
+  lut_config.type_input = renodx::lut::config::type::SRGB;
+  lut_config.type_output = renodx::lut::config::type::SRGB;
+  lut_config.size = 32;
+  lut_config.tetrahedral = injectedData.colorGradeLUTSampling != 0.f;
+  return lut_config;
+}
+
+// Vanilla mode feeds the game's curve output, the others the untonemapped color
+float3 toneMapInputFC4(float3 untonemapped) {
+  return injectedData.toneMapType == 0.f ? saturate(vanillaTonemapFC4(untonemapped)) : untonemapped;
+}
+
+// saturation = _OverlayColor.w; the game blends toward BT.601 luma after its curve
+float3 applyUserTonemapFC4(float3 untonemapped, float saturation, Texture3D lutTexture, SamplerState lutSampler) {
+  untonemapped = lerp(dot(float3(0.2989f, 0.587f, 0.114f), untonemapped), untonemapped, saturation);
+  renodx::tonemap::Config config = createConfigFC4(untonemapped);
+  return renodx::tonemap::config::Apply(toneMapInputFC4(untonemapped), config, createLutConfigFC4(lutSampler), lutTexture);
+}
+
+// Adaptive-bloom (ps_4_0) variants: optional _Saturation toward (0.3086, 0.6094, 0.082) luma after the curve,
+// then no LUT, one LUT, or two LUTs blended by _ColorRemapBlend
+float3 desaturateFC4Adaptive(float3 color, float saturation) {
+  return lerp(dot(float3(0.3086f, 0.6094f, 0.082f), color), color, saturation);
+}
+
+float3 applyUserTonemapFC4Adaptive(float3 untonemapped, float saturation) {
+  untonemapped = desaturateFC4Adaptive(untonemapped, saturation);
+  return renodx::tonemap::config::Apply(toneMapInputFC4(untonemapped), createConfigFC4(untonemapped));
+}
+
+float3 applyUserTonemapFC4Adaptive(float3 untonemapped, float saturation, Texture3D lutTexture, SamplerState lutSampler) {
+  untonemapped = desaturateFC4Adaptive(untonemapped, saturation);
+  renodx::tonemap::Config config = createConfigFC4(untonemapped);
+  return renodx::tonemap::config::Apply(toneMapInputFC4(untonemapped), config, createLutConfigFC4(lutSampler), lutTexture);
+}
+
+float3 applyUserTonemapFC4Adaptive(float3 untonemapped, float saturation,
+                                   Texture3D lut0, SamplerState sampler0, Texture3D lut1, SamplerState sampler1, float blend) {
+  untonemapped = desaturateFC4Adaptive(untonemapped, saturation);
+  renodx::tonemap::Config config = createConfigFC4(untonemapped);
+  float3 color_input = toneMapInputFC4(untonemapped);
+  renodx::lut::Config lut_config = createLutConfigFC4(sampler0);
+  if (lut_config.strength == 0.f || config.type == 1.f) {
+    return renodx::tonemap::config::Apply(color_input, config);
+  }
+  // same as config::Apply with a LUT, but the LUT result is the game's blend of two LUTs
+  renodx::tonemap::config::DualToneMap tone_maps = renodx::tonemap::config::ApplyToneMaps(color_input, config);
+  float strength = lut_config.strength;
+  lut_config.strength = 1.f;
+  float3 color_lut0 = renodx::lut::Sample(lut0, lut_config, tone_maps.color_sdr);
+  lut_config.lut_sampler = sampler1;
+  float3 color_lut1 = renodx::lut::Sample(lut1, lut_config, tone_maps.color_sdr);
+  float3 color_lut = lerp(color_lut0, color_lut1, blend);
+  if (config.type == 0.f) {
+    return lerp(color_input, color_lut, strength);
+  }
+  return renodx::tonemap::UpgradeToneMap(tone_maps.color_hdr, tone_maps.color_sdr, color_lut, strength);
+}
