@@ -1,4 +1,5 @@
 #include "../common.hlsli"
+#include "../film_grain.hlsli"
 #include "remedy_agx.hlsli"
 
 float ConditionalOverrideGameBrightness(float original_paper_white, int hdr_enabled) {
@@ -26,7 +27,8 @@ float3 ApplyAnchoredTonalGrading(
     return color;
   }
 
-  float3 normalized = color / anchor_in;
+  const float3 signed_normalized = color / anchor_in;
+  const float3 normalized = abs(signed_normalized);
   float3 graded_normalized = normalized;
 
   [branch]
@@ -35,19 +37,21 @@ float3 ApplyAnchoredTonalGrading(
 
     [branch]
     if (flare > 0.f) {
-      float3 shadow_distance = saturate(1.f - normalized);
-      float3 flat_shadow_weight = exp2(-normalized / shadow_distance);
+      const float3 shadow_distance = saturate(1.f - normalized);
+      const float3 flat_shadow_weight = exp2(-normalized / shadow_distance);
+
       exponent *= mad(flat_shadow_weight, flare / (normalized + flare), 1.f);
     }
 
-    float3 input_stops = log2(normalized);
-    float3 highlight_stops = max(input_stops, 0.f);
+    const float3 input_stops = log2(normalized);
+    const float3 highlight_stops = max(input_stops, 0.f);
     float3 output_highlight_stops = highlight_stops;
 
     [branch]
     if (contrast != 1.f) {
-      float3 displacement = (contrast - 1.f) * highlight_stops;
-      float3 displacement_magnitude = abs(displacement);
+      const float3 displacement = (contrast - 1.f) * highlight_stops;
+      const float3 displacement_magnitude = abs(displacement);
+
       output_highlight_stops += displacement / mad(displacement_magnitude, exp2(-1.f / displacement_magnitude), 1.f);
     }
 
@@ -56,18 +60,18 @@ float3 ApplyAnchoredTonalGrading(
 
   [branch]
   if (highlight_contrast != 1.f) {
-    float3 distance = max(graded_normalized - 1.f, 0.f);
-    float3 distance_squared = distance * distance;
-    float3 flat_distance = (1.f + distance_squared) * exp2(-1.f / distance_squared);
+    const float3 distance = max(graded_normalized - 1.f, 0.f);
+    const float3 distance_squared = distance * distance;
+    const float3 flat_distance = (1.f + distance_squared) * exp2(-1.f / distance_squared);
 
     graded_normalized += distance * (pow(1.f + flat_distance, 0.5f * (highlight_contrast - 1.f)) - 1.f);
   }
 
   [branch]
   if (shadow_contrast != 1.f) {
-    float3 distance = saturate(1.f - graded_normalized);
-    float3 distance_squared = distance * distance;
-    float3 flat_distance = distance_squared * distance * exp2(1.f - 1.f / distance_squared);
+    const float3 distance = saturate(1.f - graded_normalized);
+    const float3 distance_squared = distance * distance;
+    const float3 flat_distance = distance_squared * distance * exp2(1.f - 1.f / distance_squared);
 
     graded_normalized *= pow(1.f + flat_distance, 1.f - shadow_contrast);
   }
@@ -78,23 +82,23 @@ float3 ApplyAnchoredTonalGrading(
     static const float TONAL_OFFSET_END_STOPS = 8.f;
     static const float TONAL_OFFSET_INVERSE_RANGE_STOPS = 1.f / (TONAL_OFFSET_END_STOPS - TONAL_OFFSET_START_STOPS);
 
-    float3 tonal_stops = log2(graded_normalized);
+    const float3 tonal_stops = log2(graded_normalized);
     float3 tonal_displacement = 0.f;
 
     [branch]
     if (highlights != 1.f) {
-      float adjustment = highlights - 1.f;
-      float displacement = adjustment * mad(1.5f, abs(adjustment), 0.5f);
-      float3 weight = CInfinityTransition((tonal_stops - TONAL_OFFSET_START_STOPS) * TONAL_OFFSET_INVERSE_RANGE_STOPS);
+      const float adjustment = highlights - 1.f;
+      const float displacement = adjustment * mad(1.5f, abs(adjustment), 0.5f);
+      const float3 weight = CInfinityTransition((tonal_stops - TONAL_OFFSET_START_STOPS) * TONAL_OFFSET_INVERSE_RANGE_STOPS);
 
       tonal_displacement = mad(displacement, weight, tonal_displacement);
     }
 
     [branch]
     if (shadows != 1.f) {
-      float adjustment = shadows - 1.f;
-      float displacement = adjustment * mad(1.5f, abs(adjustment), 0.5f);
-      float3 weight = CInfinityTransition((-TONAL_OFFSET_START_STOPS - tonal_stops) * TONAL_OFFSET_INVERSE_RANGE_STOPS);
+      const float adjustment = shadows - 1.f;
+      const float displacement = adjustment * mad(1.5f, abs(adjustment), 0.5f);
+      const float3 weight = CInfinityTransition((-TONAL_OFFSET_START_STOPS - tonal_stops) * TONAL_OFFSET_INVERSE_RANGE_STOPS);
 
       tonal_displacement = mad(displacement, weight, tonal_displacement);
     }
@@ -102,23 +106,23 @@ float3 ApplyAnchoredTonalGrading(
     graded_normalized *= exp2(tonal_displacement);
   }
 
-  return graded_normalized * anchor_out;
+  return renodx::math::CopySign(graded_normalized, signed_normalized) * anchor_out;
 }
 
-// Linear RGB grading: weights must match the RGB space and sum to 1; anchor_y must be positive.
+// Linear BT.2020 grading; anchor_y must be positive.
 // grading_source drives highlight detection independently of the color being adjusted.
 // anchor_y is the input luminance anchor of grading_source, not the output color's anchor.
 float3 ApplyAnchoredSaturationGrading(
     float3 color, float3 grading_source,
     float anchor_y,
-    float3 luminance_weights,
     float saturation, float highlight_saturation, float dechroma) {
   [branch]
   if (saturation == 1.f && highlight_saturation == 1.f && dechroma == 0.f) {
     return color;
   }
 
-  float effective_saturation = saturation;
+  const float3 anchor_lms = renodx::color::lms::from::BT2020(anchor_y.xxx);
+  float effective_purity_scale = saturation;
 
   [branch]
   if (dechroma != 0.f || highlight_saturation != 1.f) {
@@ -126,145 +130,43 @@ float3 ApplyAnchoredSaturationGrading(
     static const float HIGHLIGHT_ROLLOFF_CUBIC_BLEND = 0.5f;
     static const float HIGHLIGHT_PURITY_STRENGTH = 2.f / 3.f;
 
-    float source_relative_y = max(dot(grading_source, luminance_weights) / anchor_y, 0.f);
-    float rolloff_position = saturate(log2(max(source_relative_y, 1.f)) * INVERSE_HIGHLIGHT_RANGE_STOPS);
+    float source_relative_yf = max(
+        renodx::color::yf::from::LMS(renodx::color::lms::from::BT2020(grading_source) / anchor_lms)
+            / renodx::color::yf::from::LMS(1.f.xxx),
+        0.f);
+    float rolloff_position = saturate(log2(max(source_relative_yf, 1.f)) * INVERSE_HIGHLIGHT_RANGE_STOPS);
     float rolloff_position_squared = rolloff_position * rolloff_position;
 
     float rolloff = rolloff_position_squared * rolloff_position * mad(rolloff_position, mad(6.f, rolloff_position, -15.f), 10.f);
 
     [branch]
     if (dechroma != 0.f) {
-      effective_saturation *= mad(-dechroma, rolloff, 1.f);
+      effective_purity_scale *= mad(-dechroma, rolloff, 1.f);
     }
 
     [branch]
     if (highlight_saturation != 1.f) {
       float highlight_rolloff = rolloff * rolloff * mad(HIGHLIGHT_ROLLOFF_CUBIC_BLEND, rolloff, 1.f - HIGHLIGHT_ROLLOFF_CUBIC_BLEND);
 
-      effective_saturation *= mad(highlight_saturation - 1.f, highlight_rolloff * HIGHLIGHT_PURITY_STRENGTH, 1.f);
+      effective_purity_scale *= mad(highlight_saturation - 1.f, highlight_rolloff * HIGHLIGHT_PURITY_STRENGTH, 1.f);
     }
   }
 
-  // Do not clamp Y or RGB: retain signed colors and HDR headroom.
-  return lerp(dot(color, luminance_weights).xxx, color, effective_saturation);
-}
-
-// Vanilla 48-cube packed LUT: PQ-shaped input coordinates, sampled output used directly.
-float3 SampleVanillaPQLUT(float3 color, Texture2D<float4> g_tBaseColorCorrectionMap, SamplerState g_sLinearClamp_internal) {
-  color = renodx::color::pq::EncodeSafe(color, 80.f);
-  return renodx::lut::Sample(g_tBaseColorCorrectionMap, g_sLinearClamp_internal, color, 48.f);
-}
-
-float3 ApplyVanillaPQLUT(float3 color, Texture2D<float4> g_tBaseColorCorrectionMap, SamplerState g_sLinearClamp_internal, float g_fTonemapSaturation) {
   [branch]
-  if (COLOR_GRADE_LUT_STRENGTH == 0.f) {
-    return color;
-  }
+  if (effective_purity_scale == 1.f) return color;
 
-  float3 lutted = SampleVanillaPQLUT(color, g_tBaseColorCorrectionMap, g_sLinearClamp_internal);
-  float grayscale = renodx::color::y::from::BT709(lutted);
-  lutted = lerp(grayscale, lutted, g_fTonemapSaturation);
-
-  return lerp(color, lutted, COLOR_GRADE_LUT_STRENGTH);
+  // Fixed-Yf MB chromaticity interpolation toward the anchor, evaluated in LMS
+  // without dividing by pixel Yf. This also retains signed and zero-Yf states.
+  return renodx::color::bt2020::from::LMS(
+      renodx::tonemap::psychov::psycho30_ApplyAdaptiveRelativePurity(
+          renodx::color::lms::from::BT2020(color), anchor_lms, effective_purity_scale)
+      * anchor_lms);
 }
 
 float3 RejectNonPositiveBT709Luminance(float3 color) {
   return renodx::color::yf::from::BT709(color) <= 0.f
              ? 0.f
              : color;
-}
-
-// Shared Remedy AgX toe + tangent formation used by Vanilla+, Customized, and PsychoV.
-struct RemedyExtendedAgXParameters {
-  float min_log2_linear;
-  float inverse_ev_range;
-  float input_pivot_linear;
-  float output_pivot;
-  float output_pivot_linear;
-  float linear_tangent_slope;
-  float toe_power;
-  float contrast_slope;
-  float toe_scale;
-};
-
-RemedyExtendedAgXParameters CreateRemedyExtendedAgXParameters(
-    float min_log2_linear,
-    float max_log2_linear,
-    float toe_power,
-    float contrast_slope,
-    float toe_scale) {
-  RemedyExtendedAgXParameters params;
-  const float ev_range = max_log2_linear - min_log2_linear;
-
-  params.min_log2_linear = min_log2_linear;
-  params.inverse_ev_range = rcp(ev_range);
-  params.input_pivot_linear = exp2(min_log2_linear + REMEDY_AGX_LOG_PIVOT * ev_range);
-  params.output_pivot = pow(REMEDY_AGX_MID_GRAY, 1.f / REMEDY_AGX_OUTPUT_GAMMA);
-  params.output_pivot_linear = REMEDY_AGX_MID_GRAY;
-  params.linear_tangent_slope = REMEDY_AGX_OUTPUT_GAMMA * pow(params.output_pivot, REMEDY_AGX_OUTPUT_GAMMA - 1.f) * contrast_slope
-                                * params.inverse_ev_range / (log(2.f) * params.input_pivot_linear);
-  params.toe_power = toe_power;
-  params.contrast_slope = contrast_slope;
-  params.toe_scale = toe_scale;
-
-  return params;
-}
-
-RemedyExtendedAgXParameters CreateRemedyExtendedAgXParameters(RemedyAgXParameters params) {
-  RemedyExtendedAgXParameters extended_params;
-  const renodx::tonemap::agx::ToneScale tone_scale = params.tone_scale;
-  const renodx::tonemap::agx::ToneScaleParameters parameters = tone_scale.parameters;
-
-  extended_params.min_log2_linear = parameters.min_ev + log2(parameters.input_mid_gray);
-  extended_params.inverse_ev_range = tone_scale.inverse_ev_range;
-  extended_params.input_pivot_linear = params.input_pivot_linear;
-  extended_params.output_pivot = parameters.output_pivot;
-  extended_params.output_pivot_linear = params.output_pivot_linear;
-  extended_params.linear_tangent_slope = params.linear_tangent_slope;
-  extended_params.toe_power = parameters.toe_power;
-  extended_params.contrast_slope = parameters.slope;
-  extended_params.toe_scale = tone_scale.toe_scale;
-
-  return extended_params;
-}
-
-// Preserve Remedy's AgX toe, then extend the upper range without the original finite shoulder.
-// linear_input must contain positive magnitudes.
-float3 ApplyRemedyExtendedAgXCurve(float3 linear_input, RemedyExtendedAgXParameters params, float shoulder_blend_strength) {
-  const float3 log_color = (log2(max(linear_input, 1e-10f)) - params.min_log2_linear) * params.inverse_ev_range;
-
-  const float3 toe = (params.contrast_slope / params.toe_scale) * max(REMEDY_AGX_LOG_PIVOT - log_color, 0.f);
-
-  float3 color =
-      select(
-          log_color >= REMEDY_AGX_LOG_PIVOT,
-          params.contrast_slope * (log_color - REMEDY_AGX_LOG_PIVOT),
-          (toe / pow(pow(toe, params.toe_power) + 1.f, 1.f / params.toe_power)) * -params.toe_scale)
-      + params.output_pivot;
-
-  const float3 shoulderless_agx_linear = pow(max(color, 0.f), REMEDY_AGX_OUTPUT_GAMMA);
-
-  color = select(
-      linear_input > params.input_pivot_linear,
-      params.output_pivot_linear + params.linear_tangent_slope * (linear_input - params.input_pivot_linear),
-      shoulderless_agx_linear);
-
-  return lerp(color, shoulderless_agx_linear, shoulder_blend_strength * 0.75f);
-}
-
-float3 ApplyShoulderlessAgXFormation(float3 linear_input, RemedyAgXParameters params, float shoulder_blend_strength) {
-  float3 color = ApplyRemedyExtendedAgXCurve(linear_input, CreateRemedyExtendedAgXParameters(params), shoulder_blend_strength);
-
-  return ApplyAnchoredTonalGrading(
-      color,
-      params.output_pivot_linear,
-      params.output_pivot_linear,
-      RENODX_TONE_MAP_CONTRAST,
-      0.1f * pow(RENODX_TONE_MAP_FLARE, 10.f),
-      RENODX_TONE_MAP_CONTRAST_HIGHLIGHTS,
-      RENODX_TONE_MAP_CONTRAST_SHADOWS,
-      RENODX_TONE_MAP_HIGHLIGHTS,
-      RENODX_TONE_MAP_SHADOWS);
 }
 
 // -----------------------------------------------------------------------------
@@ -277,138 +179,207 @@ float3 ApplyShoulderlessAgXFormation(float3 linear_input, RemedyAgXParameters pa
 // 4: SDR
 // -----------------------------------------------------------------------------
 
-float3 ApplyVanillaToneMap(float3 untonemapped, RemedyAgXParameters params) {
-  float3 color = ApplyVanillaSDRAgX(untonemapped, params);
+static const float REMEDY_AGX_WHITE_CLIP = 72.f;  // untonemapped typically doesn't get brighter than this
 
-  color = ApplyVanillaHDRExpansion(color, params);
+struct RemedyAgXCurveParameters {
+  RemedyAgXToneScale tone_scale;
+  float input_pivot_linear;
+  float output_pivot_linear;
+  float linear_tangent_slope;
+};
 
-  return mul(REMEDY_BT2020_TO_BT709, color);
+RemedyAgXCurveParameters GetRemedyAgXCurveParameters(RemedyAgXParameters params) {
+  RemedyAgXCurveParameters curve;
+  curve.tone_scale = params.tone_scale;
+  curve.input_pivot_linear = params.input_pivot_linear;
+  curve.output_pivot_linear = params.output_pivot_linear;
+  curve.linear_tangent_slope = params.linear_tangent_slope;
+  return curve;
+}
+
+#define APPLY_REMEDY_AGX_CURVE_GENERATOR(T)                                                                        \
+  void ApplyRemedyAgXCurve(                                                                                        \
+      T color, RemedyAgXCurveParameters params, out T sdr_gamma, out T sdr_linear, out T extended_linear) {        \
+    const float output_power = params.tone_scale.parameters.output_power;                                          \
+                                                                                                                   \
+    const T safe_color = max(color, params.tone_scale.minimum_linear);                                             \
+    const T ev = log2(safe_color / params.tone_scale.parameters.input_mid_gray);                                   \
+    const T log_color = max((ev - params.tone_scale.parameters.min_ev) * params.tone_scale.inverse_ev_range, 0.f); \
+                                                                                                                   \
+    sdr_gamma = ApplyRemedyAgXToneScaleSigmoid(log_color, params.tone_scale);                                      \
+    sdr_linear = pow(max(sdr_gamma, 0.f), output_power);                                                           \
+                                                                                                                   \
+    extended_linear = select(                                                                                      \
+        color > params.input_pivot_linear,                                                                         \
+        params.output_pivot_linear + params.linear_tangent_slope * (color - params.input_pivot_linear),            \
+        sdr_linear);                                                                                               \
+  }
+
+APPLY_REMEDY_AGX_CURVE_GENERATOR(float)
+APPLY_REMEDY_AGX_CURVE_GENERATOR(float3)
+
+#undef APPLY_REMEDY_AGX_CURVE_GENERATOR
+
+// Harmonic mean (power mean p = -1) between the finite AgX response and its
+// linear-light tangent extension. Inputs and output remain linear-light.
+struct RemedyAgXBlendParameters {
+  float sdr_weight;
+  float extended_weight;
+  uint valid;
+};
+
+RemedyAgXBlendParameters CreateRemedyAgXBlendParameters(
+    RemedyAgXCurveParameters params,
+    float hdr_ratio,
+    float white_clip = REMEDY_AGX_WHITE_CLIP) {
+  RemedyAgXBlendParameters blend;
+  blend.sdr_weight = 1.f;
+  blend.extended_weight = 0.f;
+  blend.valid = 0u;
+
+  float clip_sdr_gamma;
+  float clip_sdr_linear;
+  float clip_extended_linear;
+  ApplyRemedyAgXCurve(white_clip, params, clip_sdr_gamma, clip_sdr_linear, clip_extended_linear);
+
+  if (!(clip_sdr_linear > 0.f) || !(clip_extended_linear > 0.f) || !(hdr_ratio > 0.f)
+      || clip_sdr_linear == clip_extended_linear) {
+    return blend;
+  }
+
+  // Solve signed harmonic-mean weights so white_clip maps exactly to hdr_ratio.
+  const float weight_denominator = hdr_ratio * (clip_extended_linear - clip_sdr_linear);
+  blend.sdr_weight = clip_sdr_linear * (clip_extended_linear - hdr_ratio) / weight_denominator;
+  blend.extended_weight = clip_extended_linear * (hdr_ratio - clip_sdr_linear) / weight_denominator;
+  blend.valid = 1u;
+  return blend;
+}
+
+float3 ApplyRemedyAgXBlend(float3 sdr, float3 extended, RemedyAgXBlendParameters blend) {
+  if (blend.valid == 0u) return sdr;
+
+  const bool3 sdr_is_lower = sdr <= extended;
+  const float3 lower = min(sdr, extended);
+  const float3 upper = max(sdr, extended);
+  const float3 lower_weight = select(sdr_is_lower, blend.sdr_weight.xxx, blend.extended_weight.xxx);
+  const float3 upper_weight = select(sdr_is_lower, blend.extended_weight.xxx, blend.sdr_weight.xxx);
+  const float3 denominator = lower_weight + upper_weight * (lower / upper);
+
+  return lower / denominator;
 }
 
 float3 ApplyRenoDXVanillaPlusToneMap(float3 untonemapped, RemedyAgXParameters params) {
-  float3 color = RejectNonPositiveBT709Luminance(untonemapped);
+  const RemedyAgXCurveParameters curve_params = GetRemedyAgXCurveParameters(params);
+  const float output_power = curve_params.tone_scale.parameters.output_power;
 
-  // Preserve the current Vanilla+ behavior:
-  // clamp before and after the original inset,
-  // results in harsh gamut clipping.
-  color = lerp(color, max(color, 0.f), TONE_MAP_GAMUT_CLIP);
-  color = mul(params.gamut.inset, color);
-  color = max(color, 0.f);
+  float3 color = lerp(untonemapped, max(untonemapped, 0.f), TONE_MAP_GAMUT_CLIP);
+  color = max(mul(params.gamut.inset, color), 0.f);
 
-  color = ApplyShoulderlessAgXFormation(color, params, TONE_MAP_HIGHLIGHT_COMPRESSION);
+  color = ApplyAnchoredTonalGrading(
+      color,
+      curve_params.input_pivot_linear,
+      curve_params.input_pivot_linear,
+      RENODX_TONE_MAP_CONTRAST,
+      0.1f * pow(RENODX_TONE_MAP_FLARE, 10.f),
+      RENODX_TONE_MAP_CONTRAST_HIGHLIGHTS,
+      RENODX_TONE_MAP_CONTRAST_SHADOWS,
+      RENODX_TONE_MAP_HIGHLIGHTS,
+      RENODX_TONE_MAP_SHADOWS);
 
-  color = renodx::tonemap::CInfinityRollOff(color, params.hdr_ratio, params.output_pivot_linear, 1.f);
+  float3 sdr_gamma;
+  float3 sdr_linear;
+  float3 extended_linear;
+  ApplyRemedyAgXCurve(color, curve_params, sdr_gamma, sdr_linear, extended_linear);
 
-  // Preserve Vanilla+'s original outset ordering in the gamma-shaped domain.
-  color = renodx::math::SignPow(color, 1.f / params.tone_scale.parameters.output_power);
+  color = ApplyRemedyAgXBlend(sdr_linear, extended_linear, CreateRemedyAgXBlendParameters(curve_params, params.hdr_ratio));
 
-  color = mul(params.gamut.outset, color);
+  // Move hue and saturation toward the SDR result, keeping the blended luminance.
+  // Luminance weights for the inset space, from the BT.709 input.
+  const float3 inset_y_weights = mul(renodx::color::BT709_TO_XYZ_MAT[1], renodx::math::Invert3x3(params.gamut.inset));
+  const float blended_y = dot(color, inset_y_weights);
+  color = lerp(color, sdr_linear, TONE_MAP_BLOWOUT);
+  color = renodx::color::correct::Luminance(color, dot(color, inset_y_weights), blended_y);
 
-  color = renodx::math::SignPow(color, params.tone_scale.parameters.output_power);
+  // Outset in the gamma domain, as Vanilla does.
+  color = pow(max(mul(params.gamut.outset, pow(color, rcp(output_power))), 0.f), output_power);
 
   color = ApplyAnchoredSaturationGrading(
       color,
       renodx::color::bt2020::from::BT709(untonemapped),
       params.input_pivot_linear,
-      renodx::color::BT2020_TO_XYZ_MAT[1],
       RENODX_TONE_MAP_SATURATION,
       RENODX_TONE_MAP_HIGHLIGHT_SATURATION,
       RENODX_TONE_MAP_DECHROMA);
 
-  color = max(color, 0.f);
-
-  return renodx::color::bt709::from::BT2020(color);
+  color = min(color, params.hdr_ratio);
+  return mul(REMEDY_BT2020_TO_BT709, color);
 }
 
 float3 ApplyRenoDXCustomizedToneMap(float3 untonemapped, RemedyAgXParameters params) {
   untonemapped = RejectNonPositiveBT709Luminance(untonemapped);
+  untonemapped = ApplyXYZExpandedBT709GamutClip(untonemapped, TONE_MAP_GAMUT_CLIP);
+
   float3 color = renodx::color::bt2020::from::BT709(untonemapped);
+  color = max(mul(BT2020_TO_CUSTOM_PRIMARIES_MAT, color), 0.f);
 
-  renodx::tonemap::agx::GamutParameters agx_parameters;
+  color = ApplyAnchoredTonalGrading(
+      color,
+      params.output_pivot_linear,
+      params.output_pivot_linear,
+      RENODX_TONE_MAP_CONTRAST,
+      0.1f * pow(RENODX_TONE_MAP_FLARE, 10.f),
+      RENODX_TONE_MAP_CONTRAST_HIGHLIGHTS,
+      RENODX_TONE_MAP_CONTRAST_SHADOWS,
+      RENODX_TONE_MAP_HIGHLIGHTS,
+      RENODX_TONE_MAP_SHADOWS);
 
-  // Vanilla: float3(0.05f, 0.05f, 0.05f)
-  agx_parameters.attenuation = float3(
-      0.05f,
-      0.32f,
-      0.24f);
+  const RemedyAgXCurveParameters curve_params = GetRemedyAgXCurveParameters(params);
+  const RemedyAgXBlendParameters blend_params = CreateRemedyAgXBlendParameters(curve_params, params.hdr_ratio);
 
-  // Vanilla: float3(0.f, 0.f, 0.f)
-  agx_parameters.inset_hue_flight = float3(
-      5.5f,
-      -25.f,
-      -6.f);
+  float3 sdr_gamma;
+  float3 sdr_linear;
+  float3 extended_linear;
+  ApplyRemedyAgXCurve(color, curve_params, sdr_gamma, sdr_linear, extended_linear);
 
-  // Vanilla: float3(0.2f, 0.2f, 0.2f)
-  agx_parameters.purity = float3(
-      0.42f,
-      0.32f,
-      0.24f);
+  color = ApplyRemedyAgXBlend(sdr_linear, extended_linear, blend_params);
 
-  agx_parameters.outset_hue_flight = agx_parameters.inset_hue_flight;
+  color = mul(CUSTOM_PRIMARIES_TO_BT2020_MAT, color);
 
-  const renodx::tonemap::agx::GamutTransforms agx =
-      renodx::tonemap::agx::BuildGamutTransforms(renodx::color::BT2020_TO_XYZ_MAT, agx_parameters);
-
-  color = mul(agx.inset, color);
-  color = max(0.f, color);
-
-  color = ApplyShoulderlessAgXFormation(color, params, TONE_MAP_HIGHLIGHT_COMPRESSION);
-
-  color = renodx::tonemap::CInfinityRollOff(color, params.hdr_ratio, params.output_pivot_linear, 1.f);
-
-  color = mul(agx.outset, color);
-
+  static const float SATURATION = 1.1875f;
+  static const float DECHROMA = 50.f / 100.f;
   color = ApplyAnchoredSaturationGrading(
       color,
       renodx::color::bt2020::from::BT709(untonemapped),
       params.input_pivot_linear,
-      renodx::color::BT2020_TO_XYZ_MAT[1],
-      RENODX_TONE_MAP_SATURATION,
+      RENODX_TONE_MAP_SATURATION * SATURATION,
       RENODX_TONE_MAP_HIGHLIGHT_SATURATION,
-      RENODX_TONE_MAP_DECHROMA);
+      lerp(DECHROMA, 1.f, RENODX_TONE_MAP_DECHROMA));
 
   color = FixNegativeLuminanceBT2020(color);
-  color = CompressBT2020Radial(color);
-  color = max(color, 0.f);
+  color = CompressBT2020Radial(color, 0.8f, 8.f);
 
   return renodx::color::bt709::from::BT2020(color);
 }
 
-float3 ApplyRenoDXPsychoVToneMap(
-    float3 untonemapped,
-    float hdr_ratio,
-    float min_log2_linear,
-    float max_log2_linear,
-    float toe_power,
-    float contrast_slope,
-    float toe_scale) {
+float3 ApplyRenoDXPsychoVToneMap(float3 untonemapped, RemedyAgXCurveParameters params, float hdr_ratio) {
   untonemapped = RejectNonPositiveBT709Luminance(untonemapped);
+  untonemapped = ApplyXYZExpandedBT709GamutClip(untonemapped, TONE_MAP_GAMUT_CLIP);
 
-  const RemedyExtendedAgXParameters remedy_curve =
-      CreateRemedyExtendedAgXParameters(min_log2_linear, max_log2_linear, toe_power, contrast_slope, toe_scale);
-
+  const float3 d65_lms = renodx::tonemap::psychov::PSYCHO30_D65_WHITE_LMS;
   const float3 input_lms = mul(renodx::tonemap::psychov::PSYCHO30_BT709_TO_LMS_MAT, untonemapped);
-  const float3 source_anchor_lms = renodx::tonemap::psychov::PSYCHO30_D65_WHITE_LMS * remedy_curve.input_pivot_linear;
-  const float3 grade_anchor_lms = renodx::tonemap::psychov::PSYCHO30_D65_WHITE_LMS * remedy_curve.output_pivot_linear;
-  const float3 target_peak_lms = renodx::tonemap::psychov::PSYCHO30_D65_WHITE_LMS * hdr_ratio;
-
-  // Apply the live Remedy toe/tangent curve in D65-normalized LMS before PsychoV grading.
-  const float3 normalized_input_lms = input_lms / renodx::tonemap::psychov::PSYCHO30_D65_WHITE_LMS;
-  const float3 extended_lms = renodx::math::CopySign(
-                                  ApplyRemedyExtendedAgXCurve(
-                                      abs(normalized_input_lms), remedy_curve, TONE_MAP_HIGHLIGHT_COMPRESSION),
-                                  normalized_input_lms)
-                              * renodx::tonemap::psychov::PSYCHO30_D65_WHITE_LMS;
+  const float3 source_anchor_lms = d65_lms * params.input_pivot_linear;
+  const float3 target_peak_lms = d65_lms * hdr_ratio;
 
   static const float HIGHLIGHT_CONTRAST = 1.f;
   static const float SATURATION = 57.f / 50.f;
   static const float DECHROMA = 25.f / 100.f;
 
+  // MeanA2's source hue remains the original pre-grade LMS signal.
   float3 tonal_input_lms;
-  const float3 pre_shoulder_lms = renodx::tonemap::psychov::custom_psycho31_GradeLMS(
-      extended_lms,
-      grade_anchor_lms,
-      grade_anchor_lms,
+  const float3 graded_input_lms = renodx::tonemap::psychov::custom_psycho31_GradeLMS(
+      input_lms,
+      source_anchor_lms,
+      source_anchor_lms,
       RENODX_TONE_MAP_HIGHLIGHTS,
       RENODX_TONE_MAP_SHADOWS,
       RENODX_TONE_MAP_CONTRAST,
@@ -422,15 +393,25 @@ float3 ApplyRenoDXPsychoVToneMap(
       tonal_input_lms,
       true);
 
-  const float3 graded_lms = abs(pre_shoulder_lms);
-  const float3 response_lms = renodx::tonemap::psychov::custom_psycho31_ApplyAnchoredCInfinityShoulder(
-      graded_lms, target_peak_lms, grade_anchor_lms, 1.f);
+  const float3 normalized_graded_lms = graded_input_lms / d65_lms;
 
-  // Keep MeanA2's hue reference on the original source; tonal-region weighting follows the
-  // post-Remedy signal that actually enters PsychoV grading.
+  float3 sdr_gamma;
+  float3 sdr_linear;
+  float3 extended_linear;
+  ApplyRemedyAgXCurve(abs(normalized_graded_lms), params, sdr_gamma, sdr_linear, extended_linear);
+
+  // Tangent is the pre-shoulder response; the shared white-clip blend is the shoulder response.
+  const float3 graded_lms = extended_linear * d65_lms;
+  const RemedyAgXBlendParameters blend_params = CreateRemedyAgXBlendParameters(params, hdr_ratio);
+
+  float3 response_linear = ApplyRemedyAgXBlend(sdr_linear, extended_linear, blend_params);
+  if (any(isnan(response_linear)) || any(isinf(response_linear))) response_linear = sdr_linear;
+
+  const float3 response_lms = response_linear * d65_lms;
   const float3 source_q = input_lms / source_anchor_lms;
-  const float3 tonal_input_q = tonal_input_lms / grade_anchor_lms;
-  const float3 response_u = renodx::math::CopySign(response_lms, pre_shoulder_lms) / target_peak_lms;
+  const float3 tonal_input_q = tonal_input_lms / source_anchor_lms;
+  const float3 response_u = renodx::math::CopySign(response_lms, graded_input_lms) / target_peak_lms;
+
   const float mean_a2_weight = renodx::tonemap::psychov::custom_psycho31_ShoulderMeanA2Weight(
       abs(tonal_input_q), graded_lms, response_lms, 1.f, 0.5f, 0.f);
 
@@ -438,6 +419,7 @@ float3 ApplyRenoDXPsychoVToneMap(
   uint response_valid;
   float3 desired_coord = renodx::tonemap::psychov::custom_psycho31_MeanA2Response(
       source_q, response_u, mean_a2_weight, response_yf, response_valid);
+
   if (response_valid == 0u) return 0.f;
 
   float3 desired_lms = renodx::tonemap::psychov::psycho31_LMSFromTest30Coord(desired_coord, hdr_ratio);
@@ -448,13 +430,11 @@ float3 ApplyRenoDXPsychoVToneMap(
   static const int TARGET_GAMUT = renodx::tonemap::psychov::CUSTOM_PSYCHO31_TARGET_GAMUT_BT2020;
   const float normalized_demand = renodx::tonemap::psychov::custom_psycho31_NormalizedL8TargetDemand(
       desired_coord, response_yf, TARGET_GAMUT);
-
   const float3 mapped_coord = renodx::tonemap::psychov::custom_psycho31_MapL8TargetDemand(
       desired_coord, response_yf, TARGET_GAMUT, normalized_demand);
 
   const float3 output_lms = renodx::tonemap::psychov::psycho31_LMSFromTest30Coord(mapped_coord, hdr_ratio);
   const float3 output_bt709 = mul(renodx::tonemap::psychov::PSYCHO30_LMS_TO_BT709_MAT, output_lms);
-
   return !any(isnan(output_bt709)) && !any(isinf(output_bt709)) ? output_bt709 : 0.f;
 }
 
@@ -472,6 +452,148 @@ float3 ApplySDRToneMap(float3 untonemapped, RemedyAgXParameters params) {
 // Entry
 // -----------------------------------------------------------------------------
 
+// Modes 1-4 share the same SDR curve constants on both cbuffer layouts.
+float3 ApplyRenoDXAgX(float3 untonemapped, RemedyAgXParameters params) {
+  [branch]
+  if (TONE_MAP_TYPE == 1.f) {  // RenoDX (Vanilla+)
+    return ApplyRenoDXVanillaPlusToneMap(untonemapped, params);
+  } else if (TONE_MAP_TYPE == 2.f) {  // RenoDX (Customized)
+    return ApplyRenoDXCustomizedToneMap(untonemapped, params);
+  } else if (TONE_MAP_TYPE == 3.f) {  // RenoDX (PsychoV)
+    return ApplyRenoDXPsychoVToneMap(untonemapped, GetRemedyAgXCurveParameters(params), params.hdr_ratio);
+  }
+  return ApplySDRToneMap(untonemapped, params);  // SDR
+}
+
+// Callers select paper white upstream so post-tonemap effects use the same brightness.
+float3 ApplyRemedyAgX(
+    float input_r,
+    float input_g,
+    float input_b,
+    float paper_white,
+    int g_bHDR,
+    float g_fAgxMinEV,
+    float g_fAgxEVRange,
+    float g_fAgxRcpEVRange,
+    float g_fAgxToePower,
+    float g_fAgxShoulderPower,
+    float g_fAgxToeScale,
+    float g_fAgxShoulderScale,
+    float g_fAgxRcpToePower,
+    float g_fAgxRcpShoulderPower,
+    float g_fAgxSlopeOverToeScale,
+    float g_fAgxSlopeOverShoulderScale,
+    float3 g_vAgxInsetRow0,
+    float3 g_vAgxInsetRow1,
+    float3 g_vAgxInsetRow2,
+    float3 g_vAgxOutsetRow0,
+    float3 g_vAgxOutsetRow1,
+    float3 g_vAgxOutsetRow2,
+    float g_fAgxHDRRatio,
+    float g_fAgxHDRHighlightContrast,
+    float g_fAgxHDRContrastEase,
+    float g_fAgxHDRShoulderPower,
+    float g_fAgxHDRRcpShoulderPower,
+    float g_fAgxHDRShoulderRange,
+    float g_fAgxHDRMidGreyOverShoulderRange,
+    float2 texcoord) {
+  RemedyAgXConstants constants;
+  constants.min_ev = g_fAgxMinEV;
+  constants.ev_range = g_fAgxEVRange;
+  constants.rcp_ev_range = g_fAgxRcpEVRange;
+  constants.toe_power = g_fAgxToePower;
+  constants.shoulder_power = g_fAgxShoulderPower;
+  constants.toe_scale = g_fAgxToeScale;
+  constants.shoulder_scale = g_fAgxShoulderScale;
+  constants.rcp_toe_power = g_fAgxRcpToePower;
+  constants.rcp_shoulder_power = g_fAgxRcpShoulderPower;
+  constants.slope_over_toe_scale = g_fAgxSlopeOverToeScale;
+  constants.slope_over_shoulder_scale = g_fAgxSlopeOverShoulderScale;
+  constants.inset = float3x3(g_vAgxInsetRow0, g_vAgxInsetRow1, g_vAgxInsetRow2);
+  constants.outset = float3x3(g_vAgxOutsetRow0, g_vAgxOutsetRow1, g_vAgxOutsetRow2);
+  constants.hdr_ratio = g_fAgxHDRRatio;
+  constants.hdr_highlight_contrast = g_fAgxHDRHighlightContrast;
+  constants.hdr_contrast_ease = g_fAgxHDRContrastEase;
+  constants.hdr_shoulder_power = g_fAgxHDRShoulderPower;
+  constants.hdr_rcp_shoulder_power = g_fAgxHDRRcpShoulderPower;
+  constants.hdr_shoulder_range = g_fAgxHDRShoulderRange;
+  constants.hdr_mid_grey_over_shoulder_range = g_fAgxHDRMidGreyOverShoulderRange;
+
+  const float3 untonemapped = float3(input_r, input_g, input_b);
+
+  float3 output_color;
+  [branch]
+  if (TONE_MAP_TYPE == 0.f) {  // Vanilla
+    output_color = ApplyVanillaAgX(untonemapped, constants);
+  } else {
+    const float hdr_ratio = select(g_bHDR != 0, RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS, g_fAgxHDRRatio);
+    output_color = ApplyRenoDXAgX(untonemapped, CreateRemedyAgXParameters(constants, hdr_ratio));
+  }
+
+#if 0
+  // Normalized UV layout: white text is scaled by paper white along with the image below.
+  // Normalized coordinates: increase X to move right, Y to move down.
+  const float DEBUG_OFFSET_X = 0.02f;
+  const float DEBUG_OFFSET_Y = 0.20f;
+  renodx::canvas::Context debug_canvas =
+      renodx::canvas::CreateContext(
+          texcoord,
+          float2(DEBUG_OFFSET_X, DEBUG_OFFSET_Y),
+          float2(0.007f, 0.018f),
+          output_color,
+          1.f);
+
+#define AGX_PRINT_SCALAR(VALUE, ...)                                      \
+  renodx::canvas::DrawText(debug_canvas, __VA_ARGS__);                    \
+  renodx::canvas::DrawFloat(debug_canvas, VALUE, 6.f, 6.f, false, false); \
+  renodx::canvas::NewLine(debug_canvas);
+
+#define AGX_PRINT_ROW(VALUE, ...)                                           \
+  renodx::canvas::DrawText(debug_canvas, __VA_ARGS__);                      \
+  renodx::canvas::DrawFloat(debug_canvas, VALUE.x, 3.f, 9.f, false, false); \
+  renodx::canvas::DrawText(debug_canvas, ' ', ' ');                         \
+  renodx::canvas::DrawFloat(debug_canvas, VALUE.y, 3.f, 9.f, false, false); \
+  renodx::canvas::DrawText(debug_canvas, ' ', ' ');                         \
+  renodx::canvas::DrawFloat(debug_canvas, VALUE.z, 3.f, 9.f, false, false); \
+  renodx::canvas::NewLine(debug_canvas);
+
+  AGX_PRINT_SCALAR(paper_white, 'P', 'a', 'p', 'e', 'r', 'W', 'h', 'i', 't', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxMinEV, 'M', 'i', 'n', 'E', 'V', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxEVRange, 'E', 'V', 'R', 'a', 'n', 'g', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxToePower, 'T', 'o', 'e', 'P', 'o', 'w', 'e', 'r', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxShoulderPower, 'S', 'h', 'o', 'u', 'l', 'd', 'e', 'r', 'P', 'o', 'w', 'e', 'r', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxToeScale, 'T', 'o', 'e', 'S', 'c', 'a', 'l', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxShoulderScale, 'S', 'h', 'o', 'u', 'l', 'd', 'e', 'r', 'S', 'c', 'a', 'l', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxSlopeOverToeScale, 'S', 'l', 'o', 'p', 'e', '/', 'T', 'o', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxSlopeOverShoulderScale, 'S', 'l', 'o', 'p', 'e', '/', 'S', 'h', 'o', 'u', 'l', 'd', 'e', 'r', ':', ' ')
+  AGX_PRINT_ROW(g_vAgxInsetRow0, 'I', 'n', 's', 'e', 't', 'R', 'o', 'w', '0', ':', ' ')
+  AGX_PRINT_ROW(g_vAgxInsetRow1, 'I', 'n', 's', 'e', 't', 'R', 'o', 'w', '1', ':', ' ')
+  AGX_PRINT_ROW(g_vAgxInsetRow2, 'I', 'n', 's', 'e', 't', 'R', 'o', 'w', '2', ':', ' ')
+  AGX_PRINT_ROW(g_vAgxOutsetRow0, 'O', 'u', 't', 's', 'e', 't', 'R', 'o', 'w', '0', ':', ' ')
+  AGX_PRINT_ROW(g_vAgxOutsetRow1, 'O', 'u', 't', 's', 'e', 't', 'R', 'o', 'w', '1', ':', ' ')
+  AGX_PRINT_ROW(g_vAgxOutsetRow2, 'O', 'u', 't', 's', 'e', 't', 'R', 'o', 'w', '2', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxHDRRatio, 'H', 'D', 'R', 'R', 'a', 't', 'i', 'o', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxHDRHighlightContrast, 'H', 'D', 'R', 'C', 'o', 'n', 't', 'r', 'a', 's', 't', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxHDRContrastEase, 'H', 'D', 'R', 'E', 'a', 's', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxHDRShoulderPower, 'H', 'D', 'R', 'S', 'h', 'P', 'o', 'w', 'e', 'r', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxHDRShoulderRange, 'H', 'D', 'R', 'S', 'h', 'R', 'a', 'n', 'g', 'e', ':', ' ')
+  AGX_PRINT_SCALAR(g_fAgxHDRMidGreyOverShoulderRange, 'H', 'D', 'R', 'M', 'i', 'd', '/', 'R', 'a', 'n', 'g', 'e', ':', ' ')
+
+#undef AGX_PRINT_ROW
+#undef AGX_PRINT_SCALAR
+
+  output_color = renodx::canvas::GetOutput(debug_canvas).rgb;
+#endif
+
+  return output_color * paper_white;
+}
+
+// old/ shaders define this before the include to get the original per-channel HDR expansion.
+#ifndef REMEDY_AGX_LEGACY_PER_CHANNEL_HDR_EXPANSION
+#define REMEDY_AGX_LEGACY_PER_CHANNEL_HDR_EXPANSION 0
+#endif
+
+// Pre-patch cbuffer layout, used by the shaders in old/ and old 2/.
 float3 ApplyRemedyAgX(
     float input_r,
     float input_g,
@@ -495,111 +617,41 @@ float3 ApplyRemedyAgX(
     float g_fAgxHDRMidGrey,
     float g_fAgxHDRToePrecalcConstant,
     float g_fAgxHDRShoulderPrecalcConstant,
-    float2 texcoord) {
-  [branch]
-  if (g_bHDR != 0 && TONE_MAP_TYPE != 0.f) {
-    paper_white = RENODX_DIFFUSE_WHITE_NITS / 80.f;
-    g_fAgxHDRRatio = RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS;
-  }
-
+    float2 texcoord,
+    float g_fAgxHDRSaturation = 0.f) {
   const float3 untonemapped = float3(input_r, input_g, input_b);
+  const RemedyAgXParameters params =
+      CreateRemedyAgXParameters(
+          g_fAgxMinEV,
+          g_fAgxMaxEV,
+          g_fAgxToePower,
+          g_fAgxShoulderPower,
+          g_fAgxContrastSlope,
+          g_fAgxToePrecalcConstant,
+          g_fAgxShoulderPrecalcConstant,
+          g_vAgxInsetRow0,
+          g_vAgxInsetRow1,
+          g_vAgxInsetRow2,
+          g_vAgxOutsetRow0,
+          g_vAgxOutsetRow1,
+          g_vAgxOutsetRow2,
+          select(g_bHDR != 0 && TONE_MAP_TYPE != 0.f, RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS, g_fAgxHDRRatio));
 
   float3 output_color;
-
   [branch]
-  if (TONE_MAP_TYPE == 3.f) {  // RenoDX (PsychoV)
-    output_color = ApplyRenoDXPsychoVToneMap(
-        untonemapped,
+  if (TONE_MAP_TYPE == 0.f) {  // Vanilla
+    output_color = ApplyLegacyVanillaHDRExpansion(
+        ApplyVanillaSDRAgX(untonemapped, params),
         g_fAgxHDRRatio,
-        g_fAgxMinEV,
-        g_fAgxMaxEV,
-        g_fAgxToePower,
-        g_fAgxContrastSlope,
-        g_fAgxToePrecalcConstant);
+        g_fAgxHDRMidGrey,
+        g_fAgxHDRToePrecalcConstant,
+        g_fAgxHDRShoulderPrecalcConstant,
+        g_fAgxHDRSaturation,
+        REMEDY_AGX_LEGACY_PER_CHANNEL_HDR_EXPANSION != 0);
+    output_color = mul(REMEDY_BT2020_TO_BT709, output_color);
   } else {
-    const RemedyAgXParameters params =
-        CreateRemedyAgXParameters(
-            g_fAgxMinEV,
-            g_fAgxMaxEV,
-            g_fAgxToePower,
-            g_fAgxShoulderPower,
-            g_fAgxContrastSlope,
-            g_fAgxToePrecalcConstant,
-            g_fAgxShoulderPrecalcConstant,
-            g_vAgxInsetRow0,
-            g_vAgxInsetRow1,
-            g_vAgxInsetRow2,
-            g_vAgxOutsetRow0,
-            g_vAgxOutsetRow1,
-            g_vAgxOutsetRow2,
-            g_fAgxHDRRatio,
-            g_fAgxHDRMidGrey,
-            g_fAgxHDRToePrecalcConstant,
-            g_fAgxHDRShoulderPrecalcConstant);
-
-    [branch]
-    if (TONE_MAP_TYPE == 0.f) {  // Vanilla
-      output_color = ApplyVanillaToneMap(untonemapped, params);
-    } else if (TONE_MAP_TYPE == 1.f) {  // RenoDX (Vanilla+)
-      output_color = ApplyRenoDXVanillaPlusToneMap(untonemapped, params);
-    } else if (TONE_MAP_TYPE == 2.f) {  // RenoDX (Customized)
-      output_color = ApplyRenoDXCustomizedToneMap(untonemapped, params);
-    } else {  // SDR
-      output_color = ApplySDRToneMap(untonemapped, params);
-    }
+    output_color = ApplyRenoDXAgX(untonemapped, params);
   }
-
-#if 0
-  // Normalized UV layout: white text is scaled by paper white along with the image below.
-  // Normalized coordinates: increase X to move right, Y to move down.
-  const float DEBUG_OFFSET_X = 0.02f;
-  const float DEBUG_OFFSET_Y = 0.20f;
-  renodx::canvas::Context debug_canvas =
-      renodx::canvas::CreateContext(
-          texcoord,
-          float2(DEBUG_OFFSET_X, DEBUG_OFFSET_Y),
-          float2(0.007f, 0.018f),
-          output_color,
-          1.f);
-
-#define AGX_PRINT_SCALAR(VALUE, ...)                                      \
-  renodx::canvas::DrawText(debug_canvas, __VA_ARGS__);                    \
-  renodx::canvas::DrawFloat(debug_canvas, VALUE, 3.f, 6.f, false, false); \
-  renodx::canvas::NewLine(debug_canvas);
-
-#define AGX_PRINT_ROW(VALUE, ...)                                           \
-  renodx::canvas::DrawText(debug_canvas, __VA_ARGS__);                      \
-  renodx::canvas::DrawFloat(debug_canvas, VALUE.x, 3.f, 9.f, false, false); \
-  renodx::canvas::DrawText(debug_canvas, ' ', ' ');                         \
-  renodx::canvas::DrawFloat(debug_canvas, VALUE.y, 3.f, 9.f, false, false); \
-  renodx::canvas::DrawText(debug_canvas, ' ', ' ');                         \
-  renodx::canvas::DrawFloat(debug_canvas, VALUE.z, 3.f, 9.f, false, false); \
-  renodx::canvas::NewLine(debug_canvas);
-
-  AGX_PRINT_SCALAR(paper_white, 'P', 'a', 'p', 'e', 'r', 'W', 'h', 'i', 't', 'e', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxMinEV, 'M', 'i', 'n', 'E', 'V', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxMaxEV, 'M', 'a', 'x', 'E', 'V', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxToePower, 'T', 'o', 'e', 'P', 'o', 'w', 'e', 'r', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxShoulderPower, 'S', 'h', 'o', 'u', 'l', 'd', 'e', 'r', 'P', 'o', 'w', 'e', 'r', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxContrastSlope, 'C', 'o', 'n', 't', 'r', 'a', 's', 't', 'S', 'l', 'o', 'p', 'e', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxToePrecalcConstant, 'T', 'o', 'e', 'P', 'r', 'e', 'c', 'a', 'l', 'c', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxShoulderPrecalcConstant, 'S', 'h', 'o', 'u', 'l', 'd', 'e', 'r', 'P', 'r', 'e', 'c', 'a', 'l', 'c', ':')
-  AGX_PRINT_ROW(g_vAgxInsetRow0, 'I', 'n', 's', 'e', 't', 'R', 'o', 'w', '0', ':', ' ')
-  AGX_PRINT_ROW(g_vAgxInsetRow1, 'I', 'n', 's', 'e', 't', 'R', 'o', 'w', '1', ':', ' ')
-  AGX_PRINT_ROW(g_vAgxInsetRow2, 'I', 'n', 's', 'e', 't', 'R', 'o', 'w', '2', ':', ' ')
-  AGX_PRINT_ROW(g_vAgxOutsetRow0, 'O', 'u', 't', 's', 'e', 't', 'R', 'o', 'w', '0', ':', ' ')
-  AGX_PRINT_ROW(g_vAgxOutsetRow1, 'O', 'u', 't', 's', 'e', 't', 'R', 'o', 'w', '1', ':', ' ')
-  AGX_PRINT_ROW(g_vAgxOutsetRow2, 'O', 'u', 't', 's', 'e', 't', 'R', 'o', 'w', '2', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxHDRRatio, 'H', 'D', 'R', 'R', 'a', 't', 'i', 'o', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxHDRMidGrey, 'H', 'D', 'R', 'M', 'i', 'd', 'G', 'r', 'e', 'y', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxHDRToePrecalcConstant, 'H', 'D', 'R', 'T', 'o', 'e', 'P', 'r', 'e', 'c', 'a', 'l', 'c', ':', ' ')
-  AGX_PRINT_SCALAR(g_fAgxHDRShoulderPrecalcConstant, 'H', 'D', 'R', 'S', 'h', 'P', 'r', 'e', 'c', 'a', 'l', 'c', ':', ' ')
-
-#undef AGX_PRINT_ROW
-#undef AGX_PRINT_SCALAR
-
-  output_color = renodx::canvas::GetOutput(debug_canvas).rgb;
-#endif
 
   return output_color * paper_white;
 }
