@@ -109,22 +109,44 @@ SamplerState LutSampler : register(s1);
 #error Define a TONEMAPPER_LAYOUT_* permutation before including tonemapper.hlsl.
 #endif
 
-cbuffer global_viewport : register(b0) {
+// Game builds from December 2026 drop global_viewport from minimal permutations, which moves the other
+// cbuffers down one register.
+#ifndef TONEMAPPER_VIEWPORT_REGISTER
+#define TONEMAPPER_VIEWPORT_REGISTER b0
+#endif
+#ifndef TONEMAPPER_ENVIRONMENT_REGISTER
+#define TONEMAPPER_ENVIRONMENT_REGISTER b1
+#endif
+#ifndef TONEMAPPER_C0_REGISTER
+#define TONEMAPPER_C0_REGISTER b2
+#endif
+
+cbuffer global_viewport : register(TONEMAPPER_VIEWPORT_REGISTER) {
   float3 camera_pos : packoffset(c001.x);
   float4 camera_world[4] : packoffset(c010.x);
   float4 camera_view_projection[4][2] : packoffset(c074.x);
 };
 
-cbuffer global_environment_settings : register(b1) {
+cbuffer global_environment_settings : register(TONEMAPPER_ENVIRONMENT_REGISTER) {
+#if defined(TONEMAPPER_ENVIRONMENT_V2)
+  // Game builds from December 2026 insert one register before the tonemap settings.
+  float tonemap_use_custom : packoffset(c022.w);
+  float tonemap_slope : packoffset(c023.x);
+  float tonemap_toe : packoffset(c023.y);
+  float tonemap_shoulder : packoffset(c023.z);
+  float tonemap_black_clip : packoffset(c023.w);
+  float tonemap_white_clip : packoffset(c024.x);
+#else
   float tonemap_use_custom : packoffset(c021.w);
   float tonemap_slope : packoffset(c022.x);
   float tonemap_toe : packoffset(c022.y);
   float tonemap_shoulder : packoffset(c022.z);
   float tonemap_black_clip : packoffset(c022.w);
   float tonemap_white_clip : packoffset(c023.x);
+#endif
 };
 
-cbuffer c0 : register(b2) {
+cbuffer c0 : register(TONEMAPPER_C0_REGISTER) {
   float3 bloom_threshold_offset_falloff : packoffset(c004.x);
   float3 vignette_scale_falloff_opacity : packoffset(c005.x);
   float3 vignette_color : packoffset(c006.x);

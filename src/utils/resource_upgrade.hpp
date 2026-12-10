@@ -731,6 +731,57 @@ inline reshade::api::resource GetResourceClone(
   return GetResourceClone(resource_info->resource, options);
 }
 
+// D3D12 views are descriptors the application already holds, and OnInitResourceView only points newly created
+// views at a clone. When auto cloning activates a clone after the application created its views, rewrite those
+// descriptors the same way, or the application keeps writing the original and the clone stays empty.
+inline void RedirectExistingDx12ViewsToClone(const reshade::api::resource& resource) {
+  reshade::api::device* device = nullptr;
+  std::vector<uint64_t> view_handles;
+  utils::resource::GetResourceInfo(resource, [&](const utils::resource::ResourceInfo& info) {
+    if (info.destroyed || !info.clone_enabled || info.clone.handle == 0u) return;
+    device = info.device;
+    view_handles.assign(info.resource_view_handles.begin(), info.resource_view_handles.end());
+  });
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
+
+  auto* dx12_device = reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(device->get_native()));  // NOLINT(performance-no-int-to-ptr)
+  for (const auto view_handle : view_handles) {
+    auto usage = reshade::api::resource_usage::undefined;
+    utils::resource::GetResourceViewInfo({view_handle}, [&](const utils::resource::ResourceViewInfo& info) {
+      if (info.destroyed || info.is_clone) return;
+      usage = info.usage;
+    });
+    D3D12_DESCRIPTOR_HEAP_TYPE heap_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    switch (usage) {
+      case reshade::api::resource_usage::render_target:
+        heap_type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        break;
+      case reshade::api::resource_usage::shader_resource:
+      case reshade::api::resource_usage::unordered_access:
+        break;
+      default:
+        continue;
+    }
+    const auto clone = GetResourceViewClone({view_handle}, {.activate = true});
+    if (clone.handle == 0u) continue;
+    dx12_device->CopyDescriptorsSimple(
+        1u,
+        {static_cast<SIZE_T>(view_handle)},
+        {static_cast<SIZE_T>(clone.handle)},
+        heap_type);
+#ifdef DEBUG_LEVEL_0
+    std::stringstream s;
+    s << "utils::resource::upgrade::RedirectExistingDx12ViewsToClone(";
+    s << "resource: " << PRINT_PTR(resource.handle);
+    s << ", view: " << PRINT_PTR(view_handle);
+    s << " => clone: " << PRINT_PTR(clone.handle);
+    s << ", usage: " << usage;
+    s << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+  }
+}
+
 static reshade::api::resource_view* ApplyRenderTargetClones(
     const reshade::api::resource_view* rtvs,
     const uint32_t& count) {
@@ -2639,7 +2690,11 @@ inline bool OnCopyResource(
       dest_desc_new.texture.format);
 
   auto* shared_data = shared.data;
-  if (!can_be_copied && shared_data->use_auto_cloning) {
+  // A clone-enabled side is replaced by its clone below, so copying between a clone-enabled resource and one
+  // without a clone mismatches even when the original formats are compatible (e.g. a FidelityFX frame
+  // generation replacement buffer copied into a cloned back buffer, renodx#742).
+  const bool clone_states_differ = source_clone_enabled != destination_clone_enabled;
+  if ((!can_be_copied || clone_states_differ) && shared_data->use_auto_cloning) {
     if (!source_clone_enabled && source_desc.texture.format != shared_data->auto_upgrade_target.new_format) {
 #ifdef DEBUG_LEVEL_0
       std::stringstream s;
@@ -2672,6 +2727,7 @@ inline bool OnCopyResource(
                 .activate = true,
             });
         source_clone_attempted = true;
+        RedirectExistingDx12ViewsToClone(source);
         utils::resource::GetResourceInfo(source, [&](const utils::resource::ResourceInfo& info) {
           source_clone_desc = info.clone_desc;
         });
@@ -2709,6 +2765,7 @@ inline bool OnCopyResource(
                 .activate = true,
             });
         destination_clone_attempted = true;
+        RedirectExistingDx12ViewsToClone(dest);
         utils::resource::GetResourceInfo(dest, [&](const utils::resource::ResourceInfo& info) {
           dest_clone_desc = info.clone_desc;
         });
@@ -3528,7 +3585,11 @@ inline bool OnResolveTextureRegion(
       dest_desc_new.texture.format);
 
   auto* shared_data = shared.data;
-  if (!can_be_resolved && shared_data->use_auto_cloning) {
+  // A clone-enabled side is replaced by its clone below, so copying between a clone-enabled resource and one
+  // without a clone mismatches even when the original formats are compatible (e.g. a FidelityFX frame
+  // generation replacement buffer copied into a cloned back buffer, renodx#742).
+  const bool clone_states_differ = source_clone_enabled != destination_clone_enabled;
+  if ((!can_be_resolved || clone_states_differ) && shared_data->use_auto_cloning) {
     if (!source_clone_enabled && source_desc.texture.format != shared_data->auto_upgrade_target.new_format) {
 #ifdef DEBUG_LEVEL_0
       std::stringstream s;
@@ -3561,6 +3622,7 @@ inline bool OnResolveTextureRegion(
                 .activate = true,
             });
         source_clone_attempted = true;
+        RedirectExistingDx12ViewsToClone(source);
         utils::resource::GetResourceInfo(source, [&](const utils::resource::ResourceInfo& info) {
           source_clone_desc = info.clone_desc;
         });
@@ -3598,6 +3660,7 @@ inline bool OnResolveTextureRegion(
                 .activate = true,
             });
         destination_clone_attempted = true;
+        RedirectExistingDx12ViewsToClone(dest);
         utils::resource::GetResourceInfo(dest, [&](const utils::resource::ResourceInfo& info) {
           dest_clone_desc = info.clone_desc;
         });
@@ -3813,7 +3876,11 @@ inline bool OnCopyTextureRegion(
       dest_desc_new.texture.format);
 
   auto* shared_data = shared.data;
-  if (!can_be_copied && shared_data->use_auto_cloning) {
+  // A clone-enabled side is replaced by its clone below, so copying between a clone-enabled resource and one
+  // without a clone mismatches even when the original formats are compatible (e.g. a FidelityFX frame
+  // generation replacement buffer copied into a cloned back buffer, renodx#742).
+  const bool clone_states_differ = source_clone_enabled != destination_clone_enabled;
+  if ((!can_be_copied || clone_states_differ) && shared_data->use_auto_cloning) {
     if (!source_clone_enabled && source_desc.texture.format != shared_data->auto_upgrade_target.new_format) {
 #ifdef DEBUG_LEVEL_0
       std::stringstream s;
@@ -3846,6 +3913,7 @@ inline bool OnCopyTextureRegion(
                 .activate = true,
             });
         source_clone_attempted = true;
+        RedirectExistingDx12ViewsToClone(source);
         utils::resource::GetResourceInfo(source, [&](const utils::resource::ResourceInfo& info) {
           source_clone_desc = info.clone_desc;
         });
@@ -3883,6 +3951,7 @@ inline bool OnCopyTextureRegion(
                 .activate = true,
             });
         destination_clone_attempted = true;
+        RedirectExistingDx12ViewsToClone(dest);
         utils::resource::GetResourceInfo(dest, [&](const utils::resource::ResourceInfo& info) {
           dest_clone_desc = info.clone_desc;
         });
