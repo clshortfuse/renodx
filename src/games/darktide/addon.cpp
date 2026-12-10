@@ -497,6 +497,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       renodx::mods::shader::allow_multiple_push_constants = true;
       renodx::mods::swapchain::use_resource_cloning = true;
+      // FidelityFX frame generation swapchain (always used, even with frame generation off) copies its
+      // own r10g10b10a2 replacement buffers into the back buffer; clone them so the copy reaches the
+      // back buffer clone instead of being dropped as a format mismatch (black screen, renodx#742).
+      renodx::mods::swapchain::use_auto_cloning = true;
 
       // renodx::utils::descriptor::trace_descriptor_tables = true;
       renodx::utils::shader::use_shader_cache = true;
