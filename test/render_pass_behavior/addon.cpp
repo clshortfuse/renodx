@@ -20,6 +20,7 @@
 #include <include/reshade.hpp>
 
 #include "src/utils/render.hpp"
+#include "src/utils/swapchain.hpp"
 
 namespace {
 
@@ -35,6 +36,16 @@ struct Pixel {
 };
 
 bool ran = false;
+bool pass_targets_match = false;
+size_t tracked_target_count = 0;
+
+void OnBeginRenderPass(reshade::api::command_list* commands, uint32_t count,
+                       const reshade::api::render_pass_render_target_desc* targets,
+                       const reshade::api::render_pass_depth_stencil_desc*) {
+  const auto& tracked = renodx::utils::swapchain::GetRenderTargets(commands);
+  tracked_target_count = tracked.size();
+  pass_targets_match = count == 1u && tracked_target_count == count && tracked.front().handle == targets[0].view.handle;
+}
 
 constexpr char VERTEX_SHADER[] = R"(
 struct VertexOutput {
@@ -223,6 +234,7 @@ void WriteResult(
 
   std::ofstream output(path.data(), std::ios::binary);
   output << (passed ? "PASS\n" : "FAIL\n");
+  output << "tracked_target_count=" << tracked_target_count << "\n";
   output << "automatic=" << Describe(automatic) << "\n";
   output << "legacy_first=" << Describe(legacy_first) << "\n";
   output << "legacy_second=" << Describe(legacy_second) << "\n";
@@ -446,7 +458,8 @@ void OnPresent(
            && Near(legacy_first, expected_a)
            && Near(legacy_second, expected_b)
            && Near(caller_owned, expected_b);
-  WriteResult(passed, automatic, legacy_first, legacy_second, nullptr, caller_owned);
+  WriteResult(passed && pass_targets_match, automatic, legacy_first, legacy_second,
+              pass_targets_match ? nullptr : "render pass did not replace the previous RTV binding", caller_owned);
 
   queue->wait_idle();
   automatic_pass.DestroyAll(device);
@@ -475,16 +488,20 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
   switch (reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(module)) return FALSE;
+      renodx::utils::swapchain::Use(reason);
+      renodx::utils::state::Use(reason);
+      reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
       reshade::register_event<reshade::addon_event::present>(OnPresent);
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      reshade::unregister_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
+      renodx::utils::state::Use(reason);
+      renodx::utils::swapchain::Use(reason);
       reshade::unregister_addon(module);
       break;
     default:
       break;
   }
-  renodx::utils::resource::Use(reason);
-  renodx::utils::state::Use(reason);
   return TRUE;
 }

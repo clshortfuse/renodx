@@ -713,11 +713,11 @@ static void OnBeginRenderPass(
     const reshade::api::render_pass_depth_stencil_desc* ds) {
   auto* cmd_list_data = renodx::utils::data::Get<CommandListData>(cmd_list);
   if (cmd_list_data == nullptr) return;
-  const bool found_swapchain_rtv = false;
 
   // Ignore subpasses
   if (cmd_list_data->pass_count++ != 0) return;
 
+  cmd_list_data->current_render_targets.clear();
   cmd_list_data->current_render_targets.reserve(count);
   for (const auto& rt : std::span<const reshade::api::render_pass_render_target_desc>(rts, count)) {
     cmd_list_data->current_render_targets.push_back(rt.view);

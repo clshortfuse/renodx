@@ -144,6 +144,20 @@ int main() {
   constexpr float clear_color[4] = {0.f, 0.f, 0.f, 1.f};
   command_list->ClearRenderTargetView(current_rtv, clear_color, 0, nullptr);
 
+  ComPtr<ID3D12GraphicsCommandList4> pass_list;
+  if (FAILED(command_list.As(&pass_list))) {
+    DestroyWindow(window);
+    return 23;
+  }
+  command_list->OMSetRenderTargets(1, &current_rtv, FALSE, nullptr);
+  const D3D12_RENDER_PASS_RENDER_TARGET_DESC target = {
+      .cpuDescriptor = current_rtv,
+      .BeginningAccess = {.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE},
+      .EndingAccess = {.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE},
+  };
+  pass_list->BeginRenderPass(1, &target, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+  pass_list->EndRenderPass();
+
   std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
   command_list->ResourceBarrier(1, &barrier);
   if (FAILED(command_list->Close())) {
