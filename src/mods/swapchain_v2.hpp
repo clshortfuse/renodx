@@ -1665,7 +1665,7 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
       reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
-      reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      utils::resource::AddCallback(utils::resource::shared.data->on_init_swapchain_callbacks, &OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::register_event<reshade::addon_event::present>(OnPresentOutputColor);
       reshade::register_event<reshade::addon_event::init_effect_runtime>(OnInitOutputRuntime);
@@ -1711,7 +1711,7 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
 
       reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
-      reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      utils::resource::RemoveCallback(utils::resource::shared.data->on_init_swapchain_callbacks, &OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::present>(OnPresentOutputColor);
       reshade::unregister_event<reshade::addon_event::init_effect_runtime>(OnInitOutputRuntime);

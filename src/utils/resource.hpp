@@ -369,7 +369,7 @@ using CallbackList = cross_addon::vector<TypedCallback<T>>;
 using VoidCallback = void (*)();
 using VoidCallbackList = cross_addon::vector<VoidCallback>;
 
-struct __declspec(uuid("0c9b4933-715f-4292-a724-7beaf682843c")) SharedData {
+struct __declspec(uuid("ef814d58-88a1-41ca-a11d-aaf4d52f0a92")) SharedData {
   ResourceInfoMap resource_infos;
   ResourceViewInfoMap resource_view_infos;
 
@@ -379,6 +379,7 @@ struct __declspec(uuid("0c9b4933-715f-4292-a724-7beaf682843c")) SharedData {
   CallbackList<ResourceViewInfo> on_init_resource_view_info_callbacks;
   CallbackList<ResourceViewInfo> on_destroy_resource_view_info_callbacks;
   VoidCallbackList on_after_destroy_callbacks;
+  cross_addon::vector<reshade::addon_event_traits<reshade::addon_event::init_swapchain>::decl> on_init_swapchain_callbacks;
 
   bool use_resource_replace = false;
 };
@@ -863,6 +864,10 @@ inline std::invoke_result_t<F&&> RegisterSwapchainChange(reshade::api::swapchain
 
 static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   RegisterSwapchainInitialized(swapchain, resize);
+  // Tracker ownership can move between addons, changing ReShade event order.
+  for (auto callback : shared.data->on_init_swapchain_callbacks) {
+    callback(swapchain, resize);
+  }
 }
 
 static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
