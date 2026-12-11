@@ -390,7 +390,8 @@ static void OnInitDevice(reshade::api::device* device) {
               .type = reshade::api::descriptor_type::constant_buffer,
               .slot = static_cast<uint32_t>(expected_constant_buffer_index),
               .space = expected_constant_buffer_space,
-              .get_constants_range = [data, size](reshade::api::command_list* cmd_list) {
+              .get_constants_range = [size](reshade::api::command_list* cmd_list) {
+                auto* data = utils::data::Get<DeviceData>(cmd_list->get_device());
                 std::call_once(data->root_signature_buffer_state.init, [data, size, cmd_list]() {
                   // init_device runs inside ReShade's device-creation lock. Allocate only at first use.
                   auto* device = cmd_list->get_device();
