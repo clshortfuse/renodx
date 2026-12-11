@@ -151,21 +151,24 @@ void main(uint3 vThreadID : SV_DispatchThreadID)
   } else {
     r0.w = cmp(0 != cb1[6].w);
     if (r0.w != 0) {
-      r1.xyz = cb1[6].zzz * r0.xyz;
+      // Highlights: sample the LUT at the scene colour clamped to 1.0, then scale the
+      // graded result by the linear overshoot (brightest channel). The over-range part
+      // therefore keeps the LUT's chroma and grading direction instead of receiving a
+      // neutral additive boost, which keeps highlights consistent with the graded image.
+      r5.x = max(r0.x, r0.y);
+      r5.x = max(r5.x, r0.z);
+      r5.x = max(r5.x, 1.f);
+      r3.xyz = min(r0.xyz, float3(1.f, 1.f, 1.f));
+      r1.xyz = cb1[6].zzz * r3.xyz;
       r1.xyz = r1.xyz * float3(5.55555582,5.55555582,5.55555582) + float3(0.0479959995,0.0479959995,0.0479959995);
       r1.xyz = max(float3(0,0,0), r1.xyz);
       r1.xyz = log2(r1.xyz);
       r1.xyz = saturate(r1.xyz * float3(0.0734997839,0.0734997839,0.0734997839) + float3(0.386036009,0.386036009,0.386036009));
-      // Keep the game's LUT grading for the 0..1 range, then add the linear overshoot
-      // above 1.0 back on top instead of scaling the graded colour: highlights keep
-      // their original chroma instead of being pushed toward white.
-      r3.xyz = r0.xyz + float3(-1.f, -1.f, -1.f);
-      r3.xyz = max(r3.xyz, float3(0.f, 0.f, 0.f));
       r1.xyz = cb1[6].yyy * r1.xyz;
       r0.w = 0.5 * cb1[6].x;
       r1.xyz = r1.xyz * cb1[6].xxx + r0.www;
       r0.xyz = t3.SampleLevel(s1_s, r1.xyz, 0).xyz;
-      r0.xyz = r0.xyz + r3.xyz;
+      r0.xyz = r0.xyz * r5.x;
     }
   }
   u0[vThreadID.xyz] = r0.xyzw;
