@@ -47,6 +47,12 @@ void main(
   r0.xy = (uint2)r0.xy;
   r0.zw = float2(0,0);
   r1.xyz = t0.Load(r0.xyww).xyz;
+  // RenoDX tone mapper: applied to the graded scene while it is still linear and
+  // 1.0 = SDR white, before UI compositing and before the diffuse/graphics scaling
+  // below. Vanilla/None pass the color through unchanged; ACES/RenoDRT remap the
+  // highlights. Output keeps 1.0 = SDR white with headroom up to peak/diffuse,
+  // which the swapchain nits scaling then converts to display nits.
+  r1.xyz = renodx::draw::ToneMapPass(r1.xyz);
   // RenoDX intermediate scaling: scene white point is Game Brightness (diffuse),
   // while the swapchain scales by UI Brightness (graphics). Dividing here keeps
   // the scene independent from the UI brightness knob.

@@ -71,6 +71,13 @@ struct ShaderInjectData {
   float swap_chain_encoding;
   float swap_chain_encoding_color_space;
   float custom_flip_uv_y;
+  // RenoDRT fine-grained controls (exposed natively; defaults preserve prior behavior)
+  float reno_drt_tone_map_method;       // -1 none, 0 daniele, 1 reinhard, 2 hermite spline, 3 neutwo
+  float reno_drt_white_clip;            // 100 = reference white
+  float reno_drt_scaling_method;        // 0 luminance, 1 per channel, 2 max channel
+  float tone_map_hue_shift_method;      // 0 clip, 1 sdr modified, 2 ap1 roll-off, 3/4 aces fitted
+  float tone_map_hue_shift_modifier;    // saturation of the SDR_MODIFIED reference color
+  float swap_chain_output_dither_bits;  // 0 off, 8/10/12-bit output dither
 };
 
 #ifndef __cplusplus
@@ -113,7 +120,14 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_SWAP_CHAIN_CLAMP_COLOR_SPACE    shader_injection.swap_chain_clamp_color_space
 #define RENODX_SWAP_CHAIN_ENCODING             shader_injection.swap_chain_encoding
 #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE shader_injection.swap_chain_encoding_color_space
-#define RENODX_RENO_DRT_TONE_MAP_METHOD        renodx::tonemap::renodrt::config::tone_map_method::REINHARD
+#define RENODX_RENO_DRT_TONE_MAP_METHOD        shader_injection.reno_drt_tone_map_method
+// RenoDRT fine-grained: read from the injected settings so the panel can drive them.
+// Defaults (set in addon.cpp) preserve the previous hardcoded behavior.
+#define RENODX_RENO_DRT_WHITE_CLIP             shader_injection.reno_drt_white_clip
+#define RENODX_RENO_DRT_SCALING_METHOD         shader_injection.reno_drt_scaling_method
+#define RENODX_TONE_MAP_HUE_SHIFT_METHOD       shader_injection.tone_map_hue_shift_method
+#define RENODX_TONE_MAP_HUE_SHIFT_MODIFIER     shader_injection.tone_map_hue_shift_modifier
+#define RENODX_SWAP_CHAIN_OUTPUT_DITHER_BITS   shader_injection.swap_chain_output_dither_bits
 
 #include "../../shaders/renodx.hlsl"
 

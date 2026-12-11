@@ -44,6 +44,10 @@ void main(
   r1.zw = cb0[4].xy * r1.xy;
   r0.xy = (uint2)r1.zw;
   r0.xyz = t0.Load(r0.xyzw).xyz;
+  // RenoDX tone mapper: same insertion point as 0x73F01A45 — graded scene, still
+  // linear, 1.0 = SDR white, before UI compositing and before the white-point
+  // scaling. Vanilla/None pass through; ACES/RenoDRT remap the highlights.
+  r0.xyz = renodx::draw::ToneMapPass(r0.xyz);
   // RenoDX: scene white point follows Game Brightness; the swapchain uses UI Brightness.
   r0.xyz = r0.xyz * clamp(RENODX_DIFFUSE_WHITE_NITS / max(RENODX_GRAPHICS_WHITE_NITS, 1.f), 0.1f, 10.f);
   // VANILLA: r0.xyz = saturate(r0.xyz);

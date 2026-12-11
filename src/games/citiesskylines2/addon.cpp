@@ -105,11 +105,12 @@ renodx::utils::settings::Settings settings = {
         .key = "ToneMapType",
         .binding = &shader_injection.tone_map_type,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 3.f,
+        .default_value = 0.f,
         .can_reset = true,
         .label = "Tone Mapper",
         .section = "Tone Mapping",
-        .tooltip = "Sets the tone mapper type",
+        .tooltip = "Sets the tone mapper type applied to the scene before UI compositing."
+                   "\nVanilla/None keep the current look; ACES/RenoDRT remap the highlights.",
         .labels = {"Vanilla", "None", "ACES", "RenoDRT"},
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -192,13 +193,14 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapScaling",
-        .binding = &shader_injection.tone_map_per_channel,
+        .binding = &shader_injection.reno_drt_scaling_method,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 0.f,
         .label = "Scaling",
         .section = "Tone Mapping",
-        .tooltip = "Luminance scales colors consistently while per-channel saturates and blows out sooner",
-        .labels = {"Luminance", "Per Channel"},
+        .tooltip = "Luminance scales colors consistently; Max Channel uses the brightest channel;"
+                   " Per Channel maps each channel separately, saturating and blowing out sooner.",
+        .labels = {"Luminance", "Per Channel", "Max Channel"},
         .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
         .is_visible = []() { return current_settings_mode >= 2; },
     },
@@ -275,6 +277,59 @@ renodx::utils::settings::Settings settings = {
         .labels = {"None", "BT709", "BT2020", "AP1"},
         .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
         .parse = [](float value) { return value - 1.f; },
+        .is_visible = []() { return current_settings_mode >= 2; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapMethod",
+        .binding = &shader_injection.reno_drt_tone_map_method,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 2.f,
+        .label = "Tone Map Method",
+        .section = "Tone Mapping",
+        .tooltip = "Highlight rolloff curve used by RenoDRT. Reinhard is the RenoDX default;"
+                   " Daniele / Hermite Spline / Neutwo are alternative curve shapes.",
+        .labels = {"None", "Daniele", "Reinhard", "Hermite Spline", "Neutwo"},
+        .is_enabled = []() { return shader_injection.tone_map_type == 3; },
+        .parse = [](float value) { return value - 1.f; },
+        .is_visible = []() { return current_settings_mode >= 2; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapWhiteClip",
+        .binding = &shader_injection.reno_drt_white_clip,
+        .default_value = 100.f,
+        .label = "White Clip",
+        .section = "Tone Mapping",
+        .tooltip = "Brightness where RenoDRT starts rolling off / clipping highlights"
+                   " (100 = reference white). Lower = softer, earlier highlight compression.",
+        .min = 10.f,
+        .max = 500.f,
+        .format = "%.0f",
+        .is_enabled = []() { return shader_injection.tone_map_type == 3; },
+        .is_visible = []() { return current_settings_mode >= 2; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapHueShiftMethod",
+        .binding = &shader_injection.tone_map_hue_shift_method,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Hue Shift Method",
+        .section = "Tone Mapping",
+        .tooltip = "How the hue-shift reference color is produced (used when Hue Shift > 0).",
+        .labels = {"Clip", "SDR Modified", "AP1 Roll-Off", "ACES Fitted BT709", "ACES Fitted AP1"},
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_visible = []() { return current_settings_mode >= 2; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapHueShiftModifier",
+        .binding = &shader_injection.tone_map_hue_shift_modifier,
+        .default_value = 1.f,
+        .label = "Hue Shift Modifier",
+        .section = "Tone Mapping",
+        .tooltip = "Saturation of the SDR Modified reference color.",
+        .min = 0.f,
+        .max = 2.f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.tone_map_hue_shift_method == 1.f; },
         .is_visible = []() { return current_settings_mode >= 2; },
     },
     new renodx::utils::settings::Setting{
@@ -439,6 +494,22 @@ renodx::utils::settings::Settings settings = {
         .labels = {"None", "BT709", "BT2020", "AP1"},
         .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
         .parse = [](float value) { return value - 1.f; },
+        .is_visible = []() { return current_settings_mode >= 2; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SwapChainOutputDither",
+        .binding = &shader_injection.swap_chain_output_dither_bits,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Output Dither",
+        .section = "Display Output",
+        .tooltip = "Adds fine noise before quantization to hide banding in smooth gradients"
+                   " (sky, fog). Amplitude is derived from the bit depth.",
+        .labels = {"Off", "8-bit", "10-bit", "12-bit"},
+        .parse = [](float value) {
+            const int index = static_cast<int>(value);
+            return index <= 0 ? 0.f : (index == 1 ? 8.f : (index == 2 ? 10.f : 12.f));
+        },
         .is_visible = []() { return current_settings_mode >= 2; },
     },
 };
@@ -788,11 +859,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
         // Hide (but keep registered) the settings that can break the HDR path: erasing
         // them would stop their values from being applied to shader_injection.
+        // ColorGradeScene is hidden because it is dead in this addon: the game's scene
+        // grading is baked into the replaced compute shader (0xE363E5C8) and no separate
+        // ungraded input exists for the strength blend, so renodx::draw never reads it.
         for (auto* setting : settings) {
           const bool hide = setting->key == "SwapChainEncoding"
                             || setting->key == "SwapChainDeviceProxy"
                             || setting->key == "SwapChainDeviceProxyBaseWaitIdle"
                             || setting->key == "SwapChainDeviceProxyProxyWaitIdle"
+                            || setting->key == "ColorGradeScene"
                             || (setting->key.starts_with("Upgrade_")
                                 && setting->key != "Upgrade_R8G8B8A8_TYPELESS");
           if (hide) {
@@ -811,6 +886,20 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    // One-time migration: "Tone Mapper" used to be a dead setting - no shader read
+    // tone_map_type - and installs carry the old default RenoDRT (3) in ReShade.ini.
+    // Now that the tone mapper is actually applied in the scene encode shaders,
+    // reset legacy installs to Vanilla (0) so the look does not change under them.
+    // Runs once, tracked by a global ini key; afterwards user choices are kept.
+    if (renodx::utils::settings::ReadGlobalString("ToneMapperWired").empty()) {
+      renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
+      renodx::utils::settings::WriteGlobalString("ToneMapperWired", "1");
+      reshade::log::message(reshade::log::level::info,
+                            "[CS2] tone mapper migration: legacy ToneMapType reset to Vanilla.");
+    }
+  }
 
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
