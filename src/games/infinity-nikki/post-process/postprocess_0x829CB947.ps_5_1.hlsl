@@ -64,7 +64,7 @@ void main(
   r1.xyz = ScaleSceneInverse(r1.xyz);
   float3 unclamped = r1.xyz;
 
-  r1.xyz = MaxChTonemapToOne(unclamped);
+  r1.xyz = ToneMapMaxCLL(unclamped);
 
   r0.xy = cb1[139].zw * r0.zw;
   r0.z = t1.SampleLevel(s0_s, r0.xy, 0).x;
@@ -188,7 +188,7 @@ void main(
 
   o0.xyz = renodx::tonemap::UpgradeToneMap(
       unclamped,
-      MaxChTonemapToOne(unclamped),
+      ToneMapMaxCLL(unclamped),
       o0.xyz,
       1.f);
 
