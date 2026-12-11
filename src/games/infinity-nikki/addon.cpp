@@ -394,6 +394,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
 
+      renodx::mods::shader::on_create_pipeline_layout = [](auto, auto params) {
+        return (params.size() < 20);
+      };
+
       renodx::mods::shader::force_pipeline_cloning = true;
       renodx::mods::shader::allow_multiple_push_constants = true;
       renodx::mods::shader::expected_constant_buffer_index = 13;
@@ -427,9 +431,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           .new_format = reshade::api::format::r16g16b16a16_float,
           .use_resource_view_cloning = true,
           .aspect_ratio = renodx::utils::resource::ResourceUpgradeInfo::BACK_BUFFER,
+          .aspect_ratio_tolerance = 0.01f,
           .usage_include = reshade::api::resource_usage::render_target,
           .name = "Infinity Nikki RGBA10 Resource Pool and Render",
-          .resource_tag = CUSTOM_RESOURCE_TAG_RENDER,
+          .resource_tag = CUSTOM_RESOURCE_TAG_RENDER
       });
 
       break;
