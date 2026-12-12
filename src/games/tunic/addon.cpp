@@ -34,13 +34,7 @@ float dlaa_setting = 0.f;
 float dlaa_model_setting = 2.f;
 std::atomic_uint dlaa_model = 2;
 std::atomic_bool reset_dlaa = true;
-std::atomic_bool fg_requested = false;
-float fg_setting = 0.f;
-float fg_mode = 1.f;
-float fg_multiplier = 2.f;
-float fg_target_fps = 0.f;
-float fg_reflex = static_cast<float>(renodx::utils::dlss::frame_generation::ReflexMode::ON);
-float fg_ui = 1.f;
+renodx::mods::dlss::frame_generation::Settings fg_request;
 bool fg_startup_proxy = false;
 uint64_t temporal_frame_index = 1;
 uint64_t camera_constants_frame = 0;
@@ -73,6 +67,10 @@ struct PublishedFrame {
 };
 PublishedFrame published;
 
+bool IsFrameGenerationEnabled() {
+  return fg_startup_proxy && fg_request.IsRequested();
+}
+
 void ResetFrameTransport() {
   {
     const std::scoped_lock lock(published.mutex);
@@ -90,7 +88,7 @@ renodx::mods::streamline::HudlessInput GetHudlessSource() {
   published.frame.ready = false;
   published.frame.capture_frame_index.reset();
   const auto& frame = published.frame;
-  if (!fg_requested.load() || !published.color || frame.failed || !frame.device || !frame.depth.handle || !frame.motion_vectors.handle
+  if (!IsFrameGenerationEnabled() || !published.color || frame.failed || !frame.device || !frame.depth.handle || !frame.motion_vectors.handle
       || (frame.options.ui_recomposition && !frame.ui_alpha.handle) || !frame.temporal.projection_valid || !frame.temporal.camera_matrices_valid
       || !frame.temporal.camera.valid || !frame.temporal.camera.position_valid) return {};
   published.offered_color = std::move(published.color);
@@ -100,7 +98,7 @@ renodx::mods::streamline::HudlessInput GetHudlessSource() {
 }
 
 bool IsTemporalRequested() {
-  return dlaa_requested.load(std::memory_order_relaxed) || fg_requested.load(std::memory_order_relaxed);
+  return dlaa_requested.load(std::memory_order_relaxed) || IsFrameGenerationEnabled();
 }
 
 bool OnCameraMotionDraw(reshade::api::command_list* commands) {
@@ -229,7 +227,7 @@ const renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0xAA66A0B6),                             // LUT + Noise
     {0x4AC5CC39, {.crc32 = 0x4AC5CC39, .code = __0x4AC5CC39, .on_draw = &UpgradeRTVShader,
                   .on_drawn = [](reshade::api::command_list* commands) {
-                    if (!fg_requested.load() || camera_host == nullptr || commands->get_device() != camera_host->get_device()) return;
+                    if (!IsFrameGenerationEnabled() || camera_host == nullptr || commands->get_device() != camera_host->get_device()) return;
                     fg_temporal = {};
                     try {
                       renodx::mods::dlss::unity_frame_capture::CaptureGlow(commands, temporal_frame_index);
@@ -283,11 +281,15 @@ const renodx::mods::shader::CustomShaders custom_shaders = {
             .crc32 = 0x49E25D6C,
             .on_draw = [](reshade::api::command_list* commands) {
               UpgradeRTVShader(commands);
-              if (fg_requested.load()) renodx::mods::dlss::unity_frame_capture::BeforeCopy(commands, temporal_frame_index);
+              if (IsFrameGenerationEnabled()) {
+                renodx::mods::dlss::unity_frame_capture::BeforeCopy(commands, temporal_frame_index);
+              }
               return true;
             },
             .on_drawn = [](reshade::api::command_list* commands) {
-              if (fg_requested.load()) renodx::mods::dlss::unity_frame_capture::AfterCopy(commands);
+              if (IsFrameGenerationEnabled()) {
+                renodx::mods::dlss::unity_frame_capture::AfterCopy(commands);
+              }
             },
         },
     }};
@@ -738,7 +740,7 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
   renodx::mods::dlss::unity_frame_capture::Publish(temporal_frame_index);
   const auto& scene = renodx::mods::dlss::unity_frame_capture::capture;
   fg_color_frame = 0;
-  if (fg_requested.load() && scene.valid && scene.device == swapchain->get_device() && scene.context
+  if (IsFrameGenerationEnabled() && scene.valid && scene.device == swapchain->get_device() && scene.context
       && scene.context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && fg_temporal.frame_index == temporal_frame_index) {
     auto* commands = scene.composition.command_list;
     D3D11_TEXTURE2D_DESC desc = {};
@@ -797,15 +799,10 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
     previous_fg_frame = 0;
   }
   if (fg_startup_proxy) {
-    const std::shared_lock settings_lock(renodx::utils::mutex::global_mutex);
     const std::scoped_lock lock(published.mutex);
-    using Mode = renodx::utils::dlss::frame_generation::Mode;
     published.frame = {
         .temporal = fg_temporal,
-        .options = {.mode = !fg_requested.load() ? Mode::OFF : (fg_mode == 1.f ? Mode::AUTOMATIC : Mode::FIXED),
-                    .frames_to_generate = static_cast<uint32_t>(fg_multiplier) - 1u,
-                    .reflex_mode = static_cast<renodx::utils::dlss::frame_generation::ReflexMode>(fg_reflex),
-                    .ui_recomposition = fg_ui == 1.f, .dynamic_target_frame_rate = fg_target_fps},
+        .options = fg_request.CopyOptions(),
         .waiting_reason = fg_color_frame ? "Waiting for shared depth and motion" : "Waiting for matching scene and camera"};
     published.frame.failed = fg_transport_failed;
     if (fg_transport_failed) published.frame.waiting_reason = "Temporal input transport failed";
@@ -868,14 +865,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         return value;
       };
       settings.insert(settings.end(), dlaa_controls.begin(), dlaa_controls.end());
-      auto fg_controls = renodx::mods::dlss::CreateFrameGenerationSettings(
-          &fg_setting, &fg_mode, &fg_multiplier, &fg_target_fps, &fg_reflex, &fg_ui);
-      fg_controls.front()->parse = [](float value) {
-        fg_requested.store(fg_startup_proxy && value == 1.f);
-        return value;
-      };
+      auto fg_controls = renodx::mods::dlss::CreateFrameGenerationSettings(&fg_request, true);
       fg_controls.back()->on_draw = [draw_status = fg_controls.back()->on_draw]() {
-        if (fg_setting == 1.f && !fg_startup_proxy) {
+        if (fg_request.IsRequested() && !fg_startup_proxy) {
           ImGui::TextUnformatted("Frame Generation: Restart required");
           return false;
         }
@@ -923,8 +915,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
-    fg_startup_proxy = fg_setting == 1.f;
-    fg_requested.store(fg_startup_proxy);
+    fg_startup_proxy = fg_request.IsRequested();
     if (fg_startup_proxy) {
       renodx::mods::streamline::ConfigureFeatures({.source_api = reshade::api::device_api::d3d11, .frame_generation = true});
       renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
@@ -954,7 +945,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         .get_frame = [] {
           const std::scoped_lock lock(published.mutex);
           auto frame = published.frame;
-          if (!fg_requested.load()) frame.options.mode = renodx::utils::dlss::frame_generation::Mode::OFF;
+          if (!IsFrameGenerationEnabled()) {
+            frame.options.mode = renodx::utils::dlss::frame_generation::Mode::OFF;
+          }
           return frame;
         },
     }});
