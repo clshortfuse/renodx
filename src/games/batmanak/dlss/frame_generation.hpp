@@ -8,7 +8,6 @@
 #include <wrl/client.h>
 
 #include <array>
-#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +20,7 @@
 #include <embed/shaders.h>
 #include <include/reshade.hpp>
 
+#include "../../../mods/dlss/d3d11_frame_inputs.hpp"
 #include "../../../mods/dlss/frame_generation_settings.hpp"
 #include "../../../mods/streamline.hpp"
 #include "../../../mods/swapchain.hpp"  // IWYU pragma: keep
@@ -45,11 +45,7 @@ inline bool IsActive();
 enum class BridgeFailure : uint8_t {
   NONE = 0u,
   INVALID_INPUTS,
-  DEVICES_UNAVAILABLE,
-  CREATE_D3D11_DEPTH,
-  IMPORT_D3D12_DEPTH,
-  CREATE_D3D11_MOTION,
-  IMPORT_D3D12_MOTION,
+  TEMPORAL_INPUTS,
   NATIVE_DEVICE,
   DEPTH_SHADER,
   DEPTH_UAV,
@@ -57,8 +53,6 @@ enum class BridgeFailure : uint8_t {
   HUDLESS_INPUT,
   CREATE_HUDLESS_OUTPUT,
   RENDER_HUDLESS_OUTPUT,
-  CREATE_D3D11_UI_ALPHA,
-  IMPORT_D3D12_UI_ALPHA,
   UI_ALPHA_VIEW,
 };
 
@@ -67,8 +61,6 @@ struct BridgeStatus {
   bool resources_ready = false;
   bool frame_ready = false;
   bool freshness_validated = false;
-  uint32_t width = 0u;
-  uint32_t height = 0u;
   uint64_t frame_index = UINT64_MAX;
   uint64_t hudless_handoff_frame_index = UINT64_MAX;
   uint64_t copy_count = 0u;
@@ -81,11 +73,6 @@ namespace internal {
 
 using Microsoft::WRL::ComPtr;
 
-struct SharedResourcePair {
-  reshade::api::resource d3d11 = {};
-  reshade::api::resource d3d12 = {};
-};
-
 struct HudlessOutput {
   renodx::utils::render::RenderPass pass;
   reshade::api::resource resource = {};
@@ -96,17 +83,12 @@ struct HudlessOutput {
   bool ready = false;
 };
 
-struct UIAlphaCompositor : renodx::mods::streamline::UIComposition {
-  SharedResourcePair texture;
-};
-
 struct TemporalBridge {
   std::mutex mutex;
   reshade::api::device* d3d11_device = nullptr;
   reshade::api::device* d3d12_device = nullptr;
-  SharedResourcePair depth;
-  SharedResourcePair motion;
-  UIAlphaCompositor ui;
+  renodx::mods::dlss::D3D11TemporalInputs inputs;
+  renodx::mods::streamline::UIComposition ui;
   ComPtr<ID3D11UnorderedAccessView> depth_uav;
   ComPtr<ID3D11ComputeShader> depth_shader;
   HudlessOutput hudless;
@@ -199,27 +181,13 @@ inline bool TryDestroyResourcesLocked() {
   bridge.depth_uav.Reset();
   bridge.depth_shader.Reset();
   bridge.ui.Destroy();
-  if (bridge.d3d11_device != nullptr) {
-    for (const auto resource : {bridge.depth.d3d11, bridge.motion.d3d11,
-                                bridge.ui.texture.d3d11}) {
-      if (resource.handle != 0u) bridge.d3d11_device->destroy_resource(resource);
-    }
-  }
-  if (bridge.d3d12_device != nullptr) {
-    for (const auto resource : {bridge.depth.d3d12, bridge.motion.d3d12, bridge.ui.texture.d3d12}) {
-      if (resource.handle != 0u) bridge.d3d12_device->destroy_resource(resource);
-    }
-  }
-  bridge.depth = {};
-  bridge.motion = {};
+  bridge.inputs.ReleasePairs();
   bridge.ui = {};
   bridge.temporal = {};
   bridge.first_resource_frame_index = UINT64_MAX;
   bridge.status.resources_ready = false;
   bridge.status.frame_ready = false;
   bridge.status.freshness_validated = false;
-  bridge.status.width = 0u;
-  bridge.status.height = 0u;
   bridge.status.frame_index = UINT64_MAX;
   return true;
 }
@@ -330,113 +298,20 @@ inline bool EnsureHudlessOutputLocked(
   return true;
 }
 
-inline bool CreatePairLocked(
-    reshade::api::format format,
-    uint32_t width,
-    uint32_t height,
-    SharedResourcePair* pair) {
-  if (pair == nullptr || bridge.d3d11_device == nullptr
-      || bridge.d3d12_device == nullptr) {
-    RecordFailureLocked(BridgeFailure::DEVICES_UNAVAILABLE);
-    reshade::log::message(reshade::log::level::error,
-                          "Batman DLSS-G: shared-pair creation requires an output and both bridge devices.");
-    assert(false && "Shared-pair creation requires an output and both bridge devices");
-    return false;
-  }
-  reshade::api::resource_desc desc = {};
-  desc.type = reshade::api::resource_type::texture_2d;
-  desc.texture = {width, height, 1u, 1u, format, 1u};
-  desc.heap = reshade::api::memory_heap::gpu_only;
-  desc.usage = reshade::api::resource_usage::shader_resource
-               | reshade::api::resource_usage::unordered_access
-               | reshade::api::resource_usage::copy_source
-               | reshade::api::resource_usage::copy_dest;
-  desc.flags = reshade::api::resource_flags::shared
-               | reshade::api::resource_flags::shared_nt_handle;
-  BridgeFailure create_failure;
-  BridgeFailure import_failure;
-  switch (format) {
-    case reshade::api::format::r8_unorm:
-      create_failure = BridgeFailure::CREATE_D3D11_UI_ALPHA;
-      import_failure = BridgeFailure::IMPORT_D3D12_UI_ALPHA;
-      break;
-    case reshade::api::format::r32_float:
-      create_failure = BridgeFailure::CREATE_D3D11_DEPTH;
-      import_failure = BridgeFailure::IMPORT_D3D12_DEPTH;
-      break;
-    default:
-      create_failure = BridgeFailure::CREATE_D3D11_MOTION;
-      import_failure = BridgeFailure::IMPORT_D3D12_MOTION;
-      break;
-  }
-
-  void* shared_handle = nullptr;
-  if (!bridge.d3d11_device->create_resource(
-          desc,
-          nullptr,
-          reshade::api::resource_usage::general,
-          &pair->d3d11,
-          &shared_handle)
-      || pair->d3d11.handle == 0u || shared_handle == nullptr) {
-    pair->d3d11 = {};
-    RecordFailureLocked(create_failure);
-    reshade::log::message(reshade::log::level::error,
-                          std::format("Batman DLSS-G: D3D11 shared texture creation failed: format={}, size={}x{}, handle={:p}.",
-                                      static_cast<uint32_t>(format), width, height, shared_handle)
-                              .c_str());
-    assert(false && "Required D3D11 shared texture creation failed");
-    return false;
-  }
-  void* import_handle = shared_handle;
-  const bool imported = bridge.d3d12_device->create_resource(
-      desc,
-      nullptr,
-      reshade::api::resource_usage::general,
-      &pair->d3d12,
-      &import_handle);
-  CloseHandle(static_cast<HANDLE>(shared_handle));
-  if (!imported || pair->d3d12.handle == 0u) {
-    bridge.d3d11_device->destroy_resource(pair->d3d11);
-    *pair = {};
-    RecordFailureLocked(import_failure);
-    reshade::log::message(reshade::log::level::error,
-                          std::format("Batman DLSS-G: D3D12 shared texture import failed: format={}, size={}x{}, imported={}.",
-                                      static_cast<uint32_t>(format), width, height, imported)
-                              .c_str());
-    assert(false && "Required D3D12 shared texture import failed");
-    return false;
-  }
-  return true;
-}
-
 inline bool EnsureResourcesLocked(uint32_t width, uint32_t height) {
-  if (bridge.status.resources_ready && bridge.status.width == width
-      && bridge.status.height == height) {
-    return true;
-  }
+  if (bridge.status.resources_ready && bridge.inputs.Matches(bridge.d3d11_device, width, height, true)) return true;
   if (!TryDestroyResourcesLocked()) return false;
-  if (width == 0u || height == 0u || bridge.d3d11_device == nullptr
-      || bridge.d3d12_device == nullptr
-      || !CreatePairLocked(
-          reshade::api::format::r32_float,
-          width,
-          height,
-          &bridge.depth)
-      || !CreatePairLocked(
-          reshade::api::format::r16g16_float,
-          width,
-          height,
-          &bridge.motion)
-      || !CreatePairLocked(
-          reshade::api::format::r8_unorm, width, height, &bridge.ui.texture)) {
-    TryDestroyResourcesLocked();
+  if (width == 0u || height == 0u || !bridge.d3d11_device || !bridge.d3d12_device
+      || !renodx::utils::device_proxy::IsProxyRuntimeAccessible()) return false;
+  if (!bridge.inputs.TryAllocatePairs(bridge.d3d11_device, width, height, true)) {
+    RecordFailureLocked(BridgeFailure::TEMPORAL_INPUTS);
     return false;
   }
 
-  auto* native_device = std::bit_cast<ID3D11Device*>(
+  auto* native_device = reinterpret_cast<ID3D11Device*>(
       static_cast<uintptr_t>(bridge.d3d11_device->get_native()));
-  auto* depth_resource = std::bit_cast<ID3D11Resource*>(
-      static_cast<uintptr_t>(bridge.depth.d3d11.handle));
+  auto* depth_resource = reinterpret_cast<ID3D11Resource*>(
+      static_cast<uintptr_t>(bridge.inputs.pairs[0].host_shared_resource.handle));
   if (native_device == nullptr || depth_resource == nullptr) {
     RecordFailureLocked(BridgeFailure::NATIVE_DEVICE);
     reshade::log::message(reshade::log::level::error,
@@ -480,8 +355,6 @@ inline bool EnsureResourcesLocked(uint32_t width, uint32_t height) {
     return false;
   }
   bridge.status.resources_ready = true;
-  bridge.status.width = width;
-  bridge.status.height = height;
   bridge.status.failure = BridgeFailure::NONE;
   reshade::log::message(
       reshade::log::level::info,
@@ -522,7 +395,7 @@ inline renodx::mods::streamline::HudlessInput GetHudlessSource() {
   if (bridge.ui.active) {
     auto& ui = bridge.ui;
     if (!renodx::mods::streamline::TryWaitForD3D11FrameInputWrite()
-        || !ui.ExtractAlpha(ui.command_list, ui.accumulation, ui.texture.d3d11)) {
+        || !ui.ExtractAlpha(ui.command_list, ui.accumulation, bridge.inputs.pairs[2].host_shared_resource)) {
       ui.complete = false;
     }
   }
@@ -538,8 +411,8 @@ inline renodx::mods::streamline::HudlessInput GetHudlessSource() {
   }
   const auto desc = source_device->get_resource_desc(bridge.hudless.resource);
   if (desc.type != reshade::api::resource_type::texture_2d
-      || desc.texture.width != bridge.status.width
-      || desc.texture.height != bridge.status.height
+      || desc.texture.width != bridge.inputs.width
+      || desc.texture.height != bridge.inputs.height
       || desc.texture.samples != 1u
       || reshade::api::format_to_default_typed(desc.texture.format, 0u)
              != reshade::api::format::r10g10b10a2_unorm) {
@@ -556,13 +429,10 @@ inline renodx::mods::streamline::FrameInput GetFrame() {
   std::scoped_lock lock(bridge.mutex);
   const auto& status = bridge.status;
   renodx::mods::streamline::FrameInput frame = {
-      .device = bridge.d3d12_device,
       .temporal = bridge.temporal,
       .options = request.CopyOptions(),
-      .depth = bridge.depth.d3d12,
-      .motion_vectors = bridge.motion.d3d12,
-      .ui_alpha = bridge.ui.texture.d3d12,
   };
+  bridge.inputs.Bind(&frame);
   const bool requested = frame.options.mode != renodx::utils::dlss::frame_generation::Mode::OFF;
   const bool ui_alpha_valid = bridge.ui.complete && bridge.ui.frame_index == status.frame_index;
   const auto& temporal = frame.temporal;
@@ -578,8 +448,7 @@ inline renodx::mods::streamline::FrameInput GetFrame() {
   if (status.hudless_handoff_frame_index != UINT64_MAX) {
     frame.capture_frame_index = status.hudless_handoff_frame_index;
   }
-  frame.failed = status.failure != BridgeFailure::NONE
-                 && status.failure != BridgeFailure::DEVICES_UNAVAILABLE;
+  frame.failed = status.failure != BridgeFailure::NONE;
   if (!IsActive()) {
     frame.waiting_reason = "Restart required to enable Frame Generation";
   } else if (!status.proxy_device_ready) {
@@ -599,8 +468,8 @@ inline renodx::mods::streamline::FrameInput GetFrame() {
   }
   if (frame.ready) {
     frame.temporal.motion_vector_scale = {
-        1.f / static_cast<float>(status.width),
-        1.f / static_cast<float>(status.height),
+        1.f / static_cast<float>(bridge.inputs.width),
+        1.f / static_cast<float>(bridge.inputs.height),
     };
   }
   return frame;
@@ -663,7 +532,7 @@ inline bool CaptureHudlessColor(
     return false;
   }
 
-  auto* native_context = std::bit_cast<ID3D11DeviceContext*>(
+  auto* native_context = reinterpret_cast<ID3D11DeviceContext*>(
       static_cast<uintptr_t>(command_list->get_native()));
   if (native_context == nullptr) {
     internal::RecordFailureLocked(BridgeFailure::HUDLESS_INPUT);
@@ -718,8 +587,8 @@ inline bool BridgeTemporalInputs(
     return false;
   }
 
-  auto* motion_destination = std::bit_cast<ID3D11Resource*>(
-      static_cast<uintptr_t>(internal::bridge.motion.d3d11.handle));
+  auto* motion_destination = reinterpret_cast<ID3D11Resource*>(
+      static_cast<uintptr_t>(internal::bridge.inputs.pairs[1].host_shared_resource.handle));
   if (motion_destination == nullptr) {
     internal::RecordFailureLocked(BridgeFailure::MOTION_RESOURCE);
     reshade::log::message(reshade::log::level::error,
