@@ -3,11 +3,32 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <cstdint>
+
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
 #include <include/reshade.hpp>
 
 namespace renodx::utils::dlss::nvngx_host {
+
+enum class RenderPreset : uint8_t {
+  DEFAULT,
+  J,
+  K,
+  L,
+  M,
+};
+
+inline constexpr NVSDK_NGX_DLSS_Hint_Render_Preset ToNativeRenderPreset(RenderPreset preset) {
+  switch (preset) {
+    case RenderPreset::J: return NVSDK_NGX_DLSS_Hint_Render_Preset_J;
+    case RenderPreset::K: return NVSDK_NGX_DLSS_Hint_Render_Preset_K;
+    case RenderPreset::L: return NVSDK_NGX_DLSS_Hint_Render_Preset_L;
+    case RenderPreset::M: return NVSDK_NGX_DLSS_Hint_Render_Preset_M;
+    case RenderPreset::DEFAULT:
+    default: return NVSDK_NGX_DLSS_Hint_Render_Preset_Default;
+  }
+}
 
 class D3D11Reconstruction {
  public:

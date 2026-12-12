@@ -6,15 +6,19 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 
 #include "../utils/settings.hpp"
 #include "../utils/dlss/frame_generation.hpp"
+#include "../utils/dlss/nvngx_host.hpp"
 #include "./dlss/frame_generation_settings.hpp"
 #include "./streamline.hpp"
 
 namespace renodx::mods::dlss {
 
 namespace reconstruction {
+
+using utils::dlss::nvngx_host::RenderPreset;
 
 inline utils::settings::Settings CreateDlaaSettings(float* enabled, float* render_preset) {
   return {
@@ -24,10 +28,24 @@ inline utils::settings::Settings CreateDlaaSettings(float* enabled, float* rende
       },
       new utils::settings::Setting{
           .key = "DlaaRenderPreset", .binding = render_preset, .value_type = utils::settings::SettingValueType::INTEGER,
-          .default_value = 2.f, .label = "DLAA Model", .section = "NVIDIA DLSS",
+          .default_value = static_cast<float>(RenderPreset::K), .label = "DLAA Model", .section = "NVIDIA DLSS",
           .labels = {"Auto", "J", "K (Recommended)", "L", "M"}, .is_enabled = [enabled]() { return *enabled == 1.f; },
       },
   };
+}
+
+inline utils::settings::Settings CreateDlaaSettings(
+    float* enabled, float* render_preset, std::atomic<RenderPreset>* requested_preset) {
+  auto settings = CreateDlaaSettings(enabled, render_preset);
+  settings[1]->parse = [requested_preset, count = settings[1]->labels.size()](float value) {
+    if (!(value >= 0.f && value < static_cast<float>(count))) {
+      reshade::log::message(reshade::log::level::warning, "DLAA: invalid model selection; using Auto.");
+      value = static_cast<float>(RenderPreset::DEFAULT);
+    }
+    requested_preset->store(static_cast<RenderPreset>(value), std::memory_order_relaxed);
+    return value;
+  };
+  return settings;
 }
 
 }  // namespace reconstruction
