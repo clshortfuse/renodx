@@ -10,6 +10,7 @@
 #define RENODX_TONE_MAP_WORKING_COLOR_SPACE           color::convert::COLOR_SPACE_BT2020
 #define RENODX_TONE_MAP_CLAMP_COLOR_SPACE             renodx::color::convert::COLOR_SPACE_AP1
 #define RENODX_SWAP_CHAIN_CLAMP_COLOR_SPACE           renodx::color::convert::COLOR_SPACE_BT2020
+#define RENODX_SWAP_CHAIN_OUTPUT_PRESET               shader_injection.swap_chain_output_preset
 #define RENODX_SWAP_CHAIN_ENCODING                    renodx::draw::ENCODING_PQ
 #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE        color::convert::COLOR_SPACE_BT2020
 
@@ -41,6 +42,7 @@ struct ShaderInjectData {
   float custom_film_grain_type;
   float custom_film_grain_strength;
   float custom_has_drawn_menu;
+  float swap_chain_output_preset;
 };
 
 #ifndef __cplusplus

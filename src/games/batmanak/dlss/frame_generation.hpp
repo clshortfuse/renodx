@@ -613,7 +613,7 @@ inline void OnFrameSubmitted(bool, bool submitted, bool) {
     if (bridge.status.submission_count == 1u) {
       reshade::log::message(
           reshade::log::level::info,
-          "Batman DLSS-G: first frame-matched depth, motion, and HUD-less PQ full-frame submission succeeded.");
+          "Batman DLSS-G: first frame-matched depth, motion, and HUD-less full-frame submission succeeded.");
     }
   }
 }
@@ -695,7 +695,7 @@ inline bool CaptureHudlessColor(
   if (bridge.status.hudless_capture_count == 1u) {
     reshade::log::message(
         reshade::log::level::info,
-        "Batman DLSS-G: first HUD-less scene frame encoded to RGB10A2 BT.2020/PQ before UI.");
+        "Batman DLSS-G: first HUD-less scene frame encoded to RGB10A2 before UI.");
   }
   return true;
 }
