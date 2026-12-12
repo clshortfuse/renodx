@@ -299,10 +299,7 @@ struct UIComposition {
       }
     }
     if (!matches_ui_target) return;
-    if (!safe || original_rtv == nullptr) {
-      complete = false;
-      return;
-    }
+    if (!safe || original_rtv == nullptr) return;
     context->OMGetBlendState(&original_blend, blend_factor.data(), &sample_mask);
     if (original_blend != nullptr) {
       original_blend->GetDesc(&blend);
@@ -369,10 +366,7 @@ struct UIComposition {
         && original.DestBlend == D3D11_BLEND_INV_SRC_ALPHA
         && (original.SrcBlend == D3D11_BLEND_ONE || original.SrcBlend == D3D11_BLEND_SRC_ALPHA);
     if (!safe || !source_over || blend.AlphaToCoverageEnable != FALSE
-        || (original.RenderTargetWriteMask & 7u) != 7u) {
-      complete = false;
-      return;
-    }
+        || (original.RenderTargetWriteMask & 7u) != 7u) return;
     command_list->bind_pipeline(reshade::api::pipeline_stage::output_merger, coverage_blend);
     const auto state = reshade::api::dynamic_state::sample_mask;
     command_list->bind_pipeline_states(1u, &state, &sample_mask);
