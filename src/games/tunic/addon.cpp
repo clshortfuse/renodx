@@ -740,9 +740,9 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
         fg_color_pass.push_constants[{13, 0}] = {reinterpret_cast<const float*>(&shader_injection), sizeof(shader_injection) / sizeof(float)};
       }
     }
-    if (!fg_transport_failed && fg_inputs.pairs.front().host_shared_resource.handle) {
-      const auto size = scene.device->get_resource_desc(fg_inputs.pairs.front().host_shared_resource).texture;
-      if (size.width != desc.Width || size.height != desc.Height) ResetFrameTransport();
+    if (!fg_transport_failed && fg_inputs.oriented_color.handle
+        && !fg_inputs.Matches(scene.device, desc.Width, desc.Height, true)) {
+      ResetFrameTransport();
     }
     if (!fg_transport_failed && !fg_inputs.oriented_color.handle && fg_color_rtv && renodx::utils::device_proxy::IsProxyRuntimeAccessible()) {
       fg_transport_failed = !fg_inputs.TryAllocate(scene.device, desc.Width, desc.Height);
@@ -793,11 +793,13 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
       }
       temporal.jitter_offset[1] *= -1.f;
       temporal.camera_pinhole_offset[1] *= -1.f;
-      published.frame.device = fg_pairs[0].proxy_device;
-      published.frame.depth = fg_pairs[0].proxy_shared_resource;
-      published.frame.motion_vectors = fg_pairs[1].proxy_shared_resource;
-      if (scene.composition.complete) published.frame.ui_alpha = fg_pairs[2].proxy_shared_resource;
-      else if (published.frame.options.ui_recomposition) published.frame.waiting_reason = "Waiting for matching UI coverage";
+      fg_inputs.Bind(&published.frame);
+      if (!scene.composition.complete) {
+        published.frame.ui_alpha = {};
+        if (published.frame.options.ui_recomposition) {
+          published.frame.waiting_reason = "Waiting for matching UI coverage";
+        }
+      }
     }
     published.source_device = swapchain->get_device();
     published.color = fg_color_frame ? fg_color : nullptr;
