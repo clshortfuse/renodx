@@ -20,6 +20,7 @@
 #include "../../mods/dlss/d3d11_frame_inputs.hpp"
 #include "../../mods/dlss/unity_frame_capture.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../templates/hdr10_output.hpp"
 #include "../../utils/dlss/capture.hpp"
 #include "../../utils/dlss/nvngx_host.hpp"
 #include "../../utils/path.hpp"
@@ -29,6 +30,8 @@
 #include "./shared.h"
 
 namespace {
+
+namespace output = renodx::templates::hdr10_output;
 
 std::atomic_bool dlaa_requested = false;
 ShaderInjectData shader_injection;
@@ -319,37 +322,10 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Vanilla", "None", "ACES", "RenoDRT"},
         .is_visible = []() { return settings[0]->GetValue() >= 1; },
     },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapPeakNits",
-        .binding = &RENODX_PEAK_WHITE_NITS,
-        .default_value = 1000.f,
-        .can_reset = false,
-        .label = "Peak Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of peak white in nits",
-        .min = 48.f,
-        .max = 4000.f,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapGameNits",
-        .binding = &RENODX_DIFFUSE_WHITE_NITS,
-        .default_value = 203.f,
-        .label = "Game Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of 100% white in nits",
-        .min = 48.f,
-        .max = 500.f,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapUINits",
-        .binding = &RENODX_GRAPHICS_WHITE_NITS,
-        .default_value = 203.f,
-        .label = "UI Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the brightness of UI and HUD elements in nits",
-        .min = 48.f,
-        .max = 500.f,
-    },
+    &output::mode,
+    output::peak.get(),
+    output::game.get(),
+    output::ui.get(),
     new renodx::utils::settings::Setting{
         .key = "ToneMapHueProcessor",
         .binding = &RENODX_TONE_MAP_HUE_PROCESSOR,
@@ -662,8 +638,6 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("FxDepthOfField", 100.f);
 }
 
-bool fired_on_init_swapchain = false;
-
 HHOOK camera_install_hook = nullptr;
 
 LRESULT CALLBACK OnCameraThreadMessage(int code, WPARAM wparam, LPARAM lparam) {
@@ -680,17 +654,6 @@ LRESULT CALLBACK OnCameraThreadMessage(int code, WPARAM wparam, LPARAM lparam) {
     }
   }
   return CallNextHookEx(nullptr, code, wparam, lparam);
-}
-
-void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
-  if (fired_on_init_swapchain) return;
-  fired_on_init_swapchain = true;
-  auto peak = renodx::utils::swapchain::GetPeakNits(swapchain);
-  if (peak.has_value()) {
-    settings[2]->default_value = peak.value();
-    settings[2]->can_reset = true;
-  }
-
 }
 
 void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
@@ -759,7 +722,7 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
       Microsoft::WRL::ComPtr<ID3D11Device> device;
       scene.context->GetDevice(&device);
       if (FAILED(device->CreateTexture2D(&desc, nullptr, &fg_color)) || FAILED(device->CreateRenderTargetView(fg_color.Get(), nullptr, &fg_color_rtv))) {
-        reshade::log::message(reshade::log::level::error, "Tunic FG: could not allocate the HUD-less HDR10 target.");
+        reshade::log::message(reshade::log::level::error, "Tunic FG: could not allocate the HUD-less RGB10A2 target.");
       } else {
         fg_color_pass.render_target_slots.views = {{reinterpret_cast<uintptr_t>(fg_color_rtv.Get())}};
         fg_color_pass.auto_generate_render_target_formats = false;
@@ -790,7 +753,7 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
       if (renodx::utils::state::GetSnapshot(commands) && fg_inputs.pass.Render(commands) && fg_color_pass.Render(commands)) {
         fg_color_frame = temporal_frame_index;
       } else {
-        reshade::log::message(reshade::log::level::error, "Tunic FG: HUD-less HDR10 conversion did not run.");
+        reshade::log::message(reshade::log::level::error, "Tunic FG: HUD-less output conversion did not run.");
       }
     }
   }
@@ -887,7 +850,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           .new_format = reshade::api::format::r16g16b16a16_float,
       });
 
-      reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      output::detect_peak = true;
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::register_event<reshade::addon_event::present>(OnPresent);
 
@@ -904,17 +867,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       if (camera_host != nullptr) OnDestroySwapchain(camera_host, false);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
-      reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       break;
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
+    renodx::mods::swapchain::SetUseHDR10();
     fg_startup_proxy = fg_request.IsRequested();
     if (fg_startup_proxy) {
       renodx::mods::streamline::ConfigureFeatures({.source_api = reshade::api::device_api::d3d11, .frame_generation = true});
       renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
-      renodx::mods::swapchain::SetUseHDR10();
       renodx::mods::swapchain::expected_constant_buffer_index = 13;
       renodx::mods::swapchain::swap_chain_proxy_shaders = {
           {reshade::api::device_api::d3d11, {.vertex_shader = __fg_output_vertex_dx11, .pixel_shader = __fg_output_dx11}},
@@ -928,6 +890,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   renodx::utils::constants::Use(fdw_reason);
   renodx::mods::dlss::unity_frame_capture::Use(fdw_reason);
 
+  output::Use<shader_injection>(fdw_reason);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   if (fdw_reason == DLL_PROCESS_ATTACH && fg_startup_proxy) {
     renodx::utils::device_proxy::RegisterBeforeResetCallback(ResetFrameTransport);

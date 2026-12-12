@@ -1,6 +1,3 @@
-#define RENODX_SWAP_CHAIN_ENCODING renodx::draw::ENCODING_PQ
-#define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE renodx::color::convert::COLOR_SPACE_BT2020
-#define RENODX_SWAP_CHAIN_OUTPUT_PRESET renodx::draw::SWAP_CHAIN_OUTPUT_PRESET_HDR10
 #include "./shared.h"
 
 Texture2D<float4> source : register(t0);
