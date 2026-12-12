@@ -28,6 +28,7 @@
 #include "../utils/command_action.hpp"
 #include "../utils/render.hpp"
 #include "../utils/state.hpp"
+#include "./streamline/shared.h"
 #include "./swapchain_v2.hpp"
 #include "../utils/device_proxy.hpp"
 #include "../utils/dlss/compatible_presentation.hpp"
@@ -37,6 +38,56 @@
 #include "../utils/log.hpp"
 
 namespace renodx::mods::streamline {
+
+using Constants = ShaderConstants;
+
+static constexpr float COLOR_SPACE_NONE = -1.f;
+static constexpr float COLOR_SPACE_BT709 = 0.f;
+static constexpr float COLOR_SPACE_BT2020 = 1.f;
+
+static constexpr float GAMMA_CORRECTION_NONE = 0.f;
+static constexpr float GAMMA_CORRECTION_GAMMA_2_2 = 1.f;
+static constexpr float GAMMA_CORRECTION_GAMMA_2_4 = 2.f;
+
+static constexpr float ENCODING_NONE = 0.f;
+static constexpr float ENCODING_SRGB = 1.f;
+static constexpr float ENCODING_GAMMA_2_2 = 2.f;
+static constexpr float ENCODING_PQ = 4.f;
+
+static constexpr float SWAP_CHAIN_OUTPUT_PRESET_SDR = 0.f;
+static constexpr float SWAP_CHAIN_OUTPUT_PRESET_HDR10 = 1.f;
+
+struct HudlessConfig {
+  float gamma_correction = GAMMA_CORRECTION_NONE;
+  std::optional<float> source_encoding;
+  float swap_chain_gamma_correction = GAMMA_CORRECTION_NONE;
+  float swap_chain_clamp_color_space = COLOR_SPACE_NONE;
+};
+
+/// Requires initialized output settings with positive graphics white.
+inline Constants MakeHudlessConstants(const auto& injection, const HudlessConfig& config) {
+  assert(injection.graphics_white_nits > 0.f);
+  // An omitted encoding follows IntermediatePass; explicit zero is linear.
+  const float encoding = config.source_encoding.value_or(config.gamma_correction + 1.f);
+  return {
+      .peak_white_nits = injection.peak_white_nits,
+      .diffuse_white_nits = injection.diffuse_white_nits,
+      .graphics_white_nits = injection.graphics_white_nits,
+      .gamma_correction = config.gamma_correction,
+      .intermediate_scaling = injection.diffuse_white_nits / injection.graphics_white_nits,
+      .intermediate_encoding = encoding,
+      .intermediate_color_space = COLOR_SPACE_BT709,
+      .swap_chain_decoding = encoding,
+      .swap_chain_decoding_color_space = COLOR_SPACE_BT709,
+      .swap_chain_scaling_nits = injection.graphics_white_nits,
+      .swap_chain_clamp_nits = injection.peak_white_nits,
+      .swap_chain_clamp_color_space = config.swap_chain_clamp_color_space,
+      .swap_chain_encoding = ENCODING_PQ,
+      .swap_chain_encoding_color_space = COLOR_SPACE_BT2020,
+      .swap_chain_output_preset = injection.swap_chain_output_preset,
+      .swap_chain_gamma_correction = config.swap_chain_gamma_correction,
+  };
+}
 
 struct Features {
   reshade::api::device_api source_api = reshade::api::device_api::d3d12;

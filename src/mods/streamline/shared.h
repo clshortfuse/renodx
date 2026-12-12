@@ -21,6 +21,7 @@ struct ShaderConstants {
   float swap_chain_encoding;
   float swap_chain_encoding_color_space;
   float swap_chain_output_preset;
+  float swap_chain_gamma_correction;
 };
 
 #ifdef __cplusplus
@@ -28,6 +29,7 @@ struct ShaderConstants {
 #else
 cbuffer streamline_constant_buffer : register(b13, space50) {
   ShaderConstants streamline_constants : packoffset(c0);
+  float opaque_alpha : packoffset(c4.x);
 }
 
 #define RENODX_PEAK_WHITE_NITS                 streamline_constants.peak_white_nits
@@ -39,6 +41,7 @@ cbuffer streamline_constant_buffer : register(b13, space50) {
 #define RENODX_INTERMEDIATE_COLOR_SPACE        streamline_constants.intermediate_color_space
 #define RENODX_SWAP_CHAIN_DECODING             streamline_constants.swap_chain_decoding
 #define RENODX_SWAP_CHAIN_DECODING_COLOR_SPACE streamline_constants.swap_chain_decoding_color_space
+#define RENODX_SWAP_CHAIN_GAMMA_CORRECTION     streamline_constants.swap_chain_gamma_correction
 #define RENODX_SWAP_CHAIN_SCALING_NITS         streamline_constants.swap_chain_scaling_nits
 #define RENODX_SWAP_CHAIN_CLAMP_NITS           streamline_constants.swap_chain_clamp_nits
 #define RENODX_SWAP_CHAIN_CLAMP_COLOR_SPACE    streamline_constants.swap_chain_clamp_color_space
