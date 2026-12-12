@@ -77,6 +77,12 @@ bool IsFrameGenerationEnabled() {
   return fg_startup_proxy && fg_request.IsRequested();
 }
 
+// NGX shutdown can call into modules that Streamline releases with the proxy.
+void ResetReconstruction() {
+  reset_dlaa.store(true);
+  reconstruction.Reset();
+}
+
 void ResetFrameTransport() {
   {
     const std::scoped_lock lock(published.mutex);
@@ -669,8 +675,7 @@ void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
   }
   renodx::mods::dlss::unity_frame_capture::Reset(swapchain->get_device());
   renodx::utils::unity::SetMainCameraJitterEnabled(false);
-  reset_dlaa.store(true);
-  reconstruction.Reset();
+  ResetReconstruction();
   fg_temporal = {};
   previous_fg_frame = 0;
   fg_color_pass.DestroyAll(swapchain->get_device());
@@ -858,9 +863,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     }
     case DLL_PROCESS_DETACH:
       if (fg_startup_proxy) {
+        renodx::utils::device_proxy::UnregisterBeforeDestroyCallback(ResetReconstruction);
         renodx::utils::device_proxy::UnregisterBeforeDestroyCallback(ResetFrameTransport);
         renodx::utils::device_proxy::UnregisterBeforeResetCallback(ResetFrameTransport);
         ResetFrameTransport();
+        ResetReconstruction();
         renodx::mods::streamline::UnregisterHudlessSourceCallback(GetHudlessSource);
         renodx::mods::streamline::Use(fdw_reason);
       }
@@ -895,6 +902,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   if (fdw_reason == DLL_PROCESS_ATTACH && fg_startup_proxy) {
     renodx::utils::device_proxy::RegisterBeforeResetCallback(ResetFrameTransport);
     renodx::utils::device_proxy::RegisterBeforeDestroyCallback(ResetFrameTransport);
+    renodx::utils::device_proxy::RegisterBeforeDestroyCallback(ResetReconstruction);
     renodx::mods::streamline::RegisterHudlessSourceCallback(GetHudlessSource);
     renodx::mods::streamline::Use(fdw_reason, {.frame_generation = {
         .enabled = true,
