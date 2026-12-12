@@ -18,12 +18,11 @@
 #include "../../mods/shader.hpp"
 #include "../../mods/dlss_settings.hpp"
 #include "../../mods/dlss/d3d11_frame_inputs.hpp"
+#include "../../mods/dlss/unity_dlaa.hpp"
 #include "../../mods/dlss/unity_frame_capture.hpp"
 #include "../../mods/swapchain.hpp"
 #include "../../templates/hdr10_output.hpp"
 #include "../../utils/dlss/capture.hpp"
-#include "../../utils/dlss/nvngx_host.hpp"
-#include "../../utils/path.hpp"
 #include "../../utils/dlss/temporal.hpp"
 #include "../../utils/unity.hpp"
 #include "../../utils/settings.hpp"
@@ -33,13 +32,8 @@ namespace {
 
 namespace output = renodx::templates::hdr10_output;
 
-std::atomic_bool dlaa_requested = false;
 ShaderInjectData shader_injection;
-float dlaa_setting = 0.f;
-float dlaa_model_setting = 2.f;
-std::atomic<renodx::utils::dlss::nvngx_host::RenderPreset> requested_preset{
-    renodx::utils::dlss::nvngx_host::RenderPreset::K};
-std::atomic_bool reset_dlaa = true;
+renodx::mods::dlss::reconstruction::UnityDlaa dlaa;
 renodx::mods::dlss::frame_generation::Settings fg_request;
 bool fg_startup_proxy = false;
 uint64_t temporal_frame_index = 1;
@@ -51,9 +45,7 @@ std::array<float, 16> raster_view_projection = {};
 renodx::utils::dlss::capture::D3D11PixelConstants pixel_constants;
 renodx::utils::dlss::capture::D3D11Texture captured_depth;
 renodx::utils::dlss::capture::D3D11Texture captured_motion;
-renodx::utils::dlss::nvngx_host::D3D11Reconstruction reconstruction{/*invert_indicator_y=*/true};
 reshade::api::swapchain* camera_host = nullptr;
-uint64_t evaluated_frame = 0;
 renodx::utils::dlss::temporal::FrameState fg_temporal;
 std::array<float, 16> captured_fg_vp = {};
 std::array<float, 16> previous_fg_vp = {};
@@ -79,8 +71,7 @@ bool IsFrameGenerationEnabled() {
 
 // NGX shutdown can call into modules that Streamline releases with the proxy.
 void ResetReconstruction() {
-  reset_dlaa.store(true);
-  reconstruction.Reset();
+  dlaa.ResetDevice();
 }
 
 void ResetFrameTransport() {
@@ -110,7 +101,7 @@ renodx::mods::streamline::HudlessInput GetHudlessSource() {
 }
 
 bool IsTemporalRequested() {
-  return dlaa_requested.load(std::memory_order_relaxed) || IsFrameGenerationEnabled();
+  return dlaa.IsRequested() || IsFrameGenerationEnabled();
 }
 
 bool OnCameraMotionDraw(reshade::api::command_list* commands) {
@@ -168,7 +159,7 @@ std::optional<renodx::utils::unity::MainCameraState> MatchCamera(uint32_t width,
 }
 
 bool OnBeforeDepthOfField(reshade::api::command_list* commands) {
-  if (!dlaa_requested.load() || evaluated_frame == temporal_frame_index || camera_host == nullptr
+  if (!dlaa.IsRequested() || dlaa.HasOutput(temporal_frame_index) || camera_host == nullptr
       || camera_host->get_device() != commands->get_device()) return true;
   auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(commands->get_native()));
   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return true;
@@ -182,35 +173,14 @@ bool OnBeforeDepthOfField(reshade::api::command_list* commands) {
   D3D11_TEXTURE2D_DESC desc;
   scene->GetDesc(&desc);
   if (desc.MipLevels != 1 || desc.ArraySize != 1 || desc.SampleDesc.Count != 1 || !MatchCamera(desc.Width, desc.Height)) return true;
-  auto snapshot = renodx::utils::state::GetSnapshot(commands);
-  if (!snapshot) {
-    reshade::log::message(reshade::log::level::error, "Tunic DLAA: caller state unavailable before evaluation.");
-    return true;
-  }
-  static const auto application_path = renodx::utils::path::GetExecutableBasePath();
-  Microsoft::WRL::ComPtr<ID3D11Device> device;
-  context->GetDevice(&device);
-  auto result = reconstruction.TryInitialize(device.Get(), "823405a8-6bcf-40b7-9e60-e4a732cda096", "2020.3.17", application_path.c_str());
-  if (NVSDK_NGX_SUCCEED(result)) {
-    const auto preset = renodx::utils::dlss::nvngx_host::ToNativeRenderPreset(
-        requested_preset.load(std::memory_order_relaxed));
-    const float width = static_cast<float>(desc.Width), height = static_cast<float>(desc.Height);
-    const bool reset = reset_dlaa.exchange(false) || evaluated_frame + 1 != temporal_frame_index;
-    result = reconstruction.TryEvaluate(context, scene.Get(), desc,
-        reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(captured_depth.Resource().handle)),
-        reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(captured_motion.Resource().handle)), nullptr,
-        (raster_view_projection[12] - motion_view_projection[12]) * width * 0.5f,
-        (raster_view_projection[13] - motion_view_projection[13]) * height * -0.5f, reset,
-        preset, NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted
-                | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure, -width, -height);
-  }
-  snapshot->Apply();
-  if (NVSDK_NGX_SUCCEED(result)) {
-    evaluated_frame = temporal_frame_index;
-  } else {
-    reset_dlaa.store(true);
-    renodx::utils::log::e("Tunic DLAA: NGX evaluation failed: ", static_cast<unsigned int>(result));
-  }
+  const float width = static_cast<float>(desc.Width);
+  const float height = static_cast<float>(desc.Height);
+  dlaa.TryEvaluate(commands, scene.Get(), desc, captured_depth.Resource(), captured_motion.Resource(),
+                   {.frame_index = temporal_frame_index,
+                    .jitter_offset = {(raster_view_projection[12] - motion_view_projection[12]) * width * 0.5f,
+                                      (raster_view_projection[13] - motion_view_projection[13]) * height * -0.5f},
+                    .motion_vector_scale = {-width, -height}},
+                   "823405a8-6bcf-40b7-9e60-e4a732cda096", "2020.3.17");
   return true;
 }
 
@@ -686,7 +656,7 @@ void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
   captured_motion.Reset();
   captured_depth.Reset();
   pixel_constants.Reset();
-  evaluated_frame = camera_constants_frame = raster_constants_frame = motion_capture_frame = 0;
+  camera_constants_frame = raster_constants_frame = motion_capture_frame = 0;
   if (resize) return;
   camera_host = nullptr;
   if (camera_install_hook != nullptr && !UnhookWindowsHookEx(camera_install_hook)) {
@@ -804,7 +774,7 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
     published.source_device = swapchain->get_device();
     published.color = fg_color_frame ? fg_color : nullptr;
   }
-  renodx::utils::unity::SetMainCameraJitterEnabled(dlaa_requested.load() && evaluated_frame == temporal_frame_index);
+  renodx::utils::unity::SetMainCameraJitterEnabled(dlaa.HasOutput(temporal_frame_index));
   ++temporal_frame_index;
 }
 
@@ -818,17 +788,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_ATTACH: {
       if (!reshade::register_addon(h_module)) return FALSE;
       renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
-      renodx::utils::state::use_snapshot = true;
       renodx::utils::constants::capture_constant_buffers = true;
 
-      auto dlaa_controls = renodx::mods::dlss::reconstruction::CreateDlaaSettings(&dlaa_setting, &dlaa_model_setting, &requested_preset);
-      dlaa_controls[0]->parse = [](float value) {
-        if (dlaa_requested.exchange(value == 1.f) != (value == 1.f)) {
-          reset_dlaa.store(true);
-          renodx::utils::unity::SetMainCameraJitterEnabled(false);
-        }
-        return value;
-      };
+      auto dlaa_controls = dlaa.CreateSettings(renodx::utils::unity::SetMainCameraJitterEnabled);
       settings.insert(settings.end(), dlaa_controls.begin(), dlaa_controls.end());
       auto fg_controls = renodx::mods::dlss::CreateFrameGenerationSettings(&fg_request, true);
       fg_controls.back()->on_draw = [draw_status = fg_controls.back()->on_draw]() {
