@@ -9,6 +9,7 @@
 
 #include "../utils/settings.hpp"
 #include "../utils/dlss/frame_generation.hpp"
+#include "./dlss/frame_generation_settings.hpp"
 #include "./streamline.hpp"
 
 namespace renodx::mods::dlss {
@@ -138,6 +139,22 @@ inline utils::settings::Settings CreateFrameGenerationSettings(
         return false;
       },
   });
+  return settings;
+}
+
+inline utils::settings::Settings CreateFrameGenerationSettings(
+    frame_generation::Settings* integration, bool supports_ui_recomposition = false) {
+  auto settings = CreateFrameGenerationSettings(
+      &integration->enabled_setting, &integration->mode_setting, &integration->multiplier_setting,
+      &integration->target_frame_rate_setting, &integration->reflex_setting,
+      supports_ui_recomposition ? &integration->ui_recomposition_setting : nullptr);
+  for (auto* setting : settings) {
+    if (setting->binding == nullptr) continue;
+    setting->parse = [integration, binding = setting->binding](float value) {
+      integration->SetOption(binding, value);
+      return value;
+    };
+  }
   return settings;
 }
 
