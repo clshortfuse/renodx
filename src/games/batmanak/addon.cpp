@@ -521,8 +521,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       shader_injection.custom_has_drawn_menu = 0;
       {
         namespace fg = batmanak::dlss::frame_generation;
-        auto controls = renodx::mods::dlss::CreateFrameGenerationSettings(&fg::custom_mode, &fg::custom_scheduling_mode,
-            &fg::custom_multiplier, &fg::custom_target_frame_rate, &fg::custom_reflex_mode, &fg::custom_ui_recomposition);
+        auto controls = renodx::mods::dlss::CreateFrameGenerationSettings(&fg::request, true);
         controls.front()->on_change = &fg::OnSettingChanged;
         settings.insert(settings.end(), controls.begin(), controls.end());
       }

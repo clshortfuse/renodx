@@ -21,6 +21,7 @@
 #include <embed/shaders.h>
 #include <include/reshade.hpp>
 
+#include "../../../mods/dlss/frame_generation_settings.hpp"
 #include "../../../mods/streamline.hpp"
 #include "../../../mods/swapchain.hpp"  // IWYU pragma: keep
 #include "../../../utils/command_action.hpp"
@@ -33,12 +34,7 @@
 
 namespace batmanak::dlss::frame_generation {
 
-inline float custom_mode = 0.f;
-inline float custom_scheduling_mode = 0.f;
-inline float custom_multiplier = 2.f;
-inline float custom_target_frame_rate = 0.f;
-inline float custom_reflex_mode = static_cast<float>(renodx::utils::dlss::frame_generation::ReflexMode::ON);
-inline float custom_ui_recomposition = 1.f;
+inline renodx::mods::dlss::frame_generation::Settings request;
 inline bool startup_configured = false;
 inline bool startup_proxy_requested = false;
 inline bool attached = false;
@@ -562,25 +558,15 @@ inline renodx::mods::streamline::FrameInput GetFrame() {
   renodx::mods::streamline::FrameInput frame = {
       .device = bridge.d3d12_device,
       .temporal = bridge.temporal,
-      .options = {
-          .mode = renodx::utils::dlss::frame_generation::Mode::OFF,
-          .frames_to_generate = static_cast<uint32_t>(custom_multiplier) - 1u,
-          .reflex_mode = static_cast<renodx::utils::dlss::frame_generation::ReflexMode>(custom_reflex_mode),
-          .ui_recomposition = custom_ui_recomposition == 1.f,
-          .dynamic_target_frame_rate = custom_target_frame_rate,
-      },
+      .options = request.CopyOptions(),
       .depth = bridge.depth.d3d12,
       .motion_vectors = bridge.motion.d3d12,
       .ui_alpha = bridge.ui.texture.d3d12,
   };
-  if (IsRequested()) {
-    frame.options.mode = (custom_scheduling_mode == 1.f
-                              ? renodx::utils::dlss::frame_generation::Mode::AUTOMATIC
-                              : renodx::utils::dlss::frame_generation::Mode::FIXED);
-  }
+  const bool requested = frame.options.mode != renodx::utils::dlss::frame_generation::Mode::OFF;
   const bool ui_alpha_valid = bridge.ui.complete && bridge.ui.frame_index == status.frame_index;
   const auto& temporal = frame.temporal;
-  frame.ready = IsRequested() && IsActive() && status.resources_ready && status.frame_ready && ui_alpha_valid
+  frame.ready = requested && IsActive() && status.resources_ready && status.frame_ready && ui_alpha_valid
                 && status.frame_index == temporal.frame_index
                 && status.hudless_handoff_frame_index == status.frame_index
                 && temporal.projection_valid && temporal.camera_matrices_valid
@@ -635,7 +621,7 @@ inline void OnFrameSubmitted(bool, bool submitted, bool) {
 }  // namespace internal
 
 inline bool IsRequested() {
-  return custom_mode == 1.f;
+  return request.IsRequested();
 }
 
 inline bool IsActive() {
