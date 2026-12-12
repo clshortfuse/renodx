@@ -1284,6 +1284,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           .new_format = reshade::api::format::r16g16b16a16_typeless,
           .use_resource_view_cloning = true,
           .aspect_ratio = renodx::utils::resource::ResourceUpgradeInfo::BACK_BUFFER,
+          // Starfield rounds the tonemap target to 3840x2120 for a 3840x2122 window.
+          .aspect_ratio_tolerance = 0.002f,
           .usage_include = reshade::api::resource_usage::render_target,
           // .usage_exclude = reshade::api::resource_usage::unordered_access,
           .name = "Starfield RGBA8 Resource Pool and Render",
