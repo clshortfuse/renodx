@@ -43,6 +43,7 @@ struct MainCameraState {
   float far_plane = 0.f;
   float field_of_view_degrees = 0.f;
   bool orthographic = false;
+  std::array<float, 2> builtin_jitter_ndc = {};
 };
 
 namespace internal {
@@ -105,6 +106,22 @@ static void OnPreCull(void* camera, const void* method) {
   get_camera_to_world_matrix(camera, snapshot.camera_to_world.data());
   const bool apply_jitter = jitter_enabled.load(std::memory_order_relaxed)
       && snapshot.width > 0 && snapshot.height > 0;
+  if (apply_jitter) {
+    const uint32_t sample = (static_cast<uint32_t>(snapshot.frame_count) % 16u) + 1u;
+    const auto halton = [sample](uint32_t base) {
+      float result = 0.f;
+      float fraction = 1.f;
+      for (uint32_t index = sample; index != 0; index /= base) {
+        fraction /= static_cast<float>(base);
+        result += fraction * static_cast<float>(index % base);
+      }
+      return result - 0.5f;
+    };
+    snapshot.builtin_jitter_ndc = {
+        2.f * halton(2u) / static_cast<float>(snapshot.width),
+        2.f * halton(3u) / static_cast<float>(snapshot.height),
+    };
+  }
   {
     const std::unique_lock lock(camera_state_mutex);
     snapshot.render_count = ++latest_camera_render_count;
@@ -117,18 +134,7 @@ static void OnPreCull(void* camera, const void* method) {
 
   original_projection_mode = get_projection_matrix_mode(camera);
   auto projection = original_projection;
-  const uint32_t sample = (static_cast<uint32_t>(snapshot.frame_count) % 16u) + 1u;
-  const auto halton = [sample](uint32_t base) {
-    float result = 0.f;
-    float fraction = 1.f;
-    for (uint32_t index = sample; index != 0; index /= base) {
-      fraction /= static_cast<float>(base);
-      result += fraction * static_cast<float>(index % base);
-    }
-    return result - 0.5f;
-  };
-  const float offset_x = 2.f * halton(2u) / static_cast<float>(snapshot.width);
-  const float offset_y = 2.f * halton(3u) / static_cast<float>(snapshot.height);
+  const auto [offset_x, offset_y] = snapshot.builtin_jitter_ndc;
   // Unity Matrix4x4 storage is column-major. Add an NDC translation times
   // homogeneous w; this works for both orthographic and perspective matrices.
   for (size_t column = 0; column < 4; ++column) {
