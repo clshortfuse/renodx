@@ -11,6 +11,14 @@ DLAA is Off by default. On supported NVIDIA hardware, switch **NVIDIA DLAA**
 on or off in gameplay without restarting. Reconstruction runs at the active
 render resolution; it does not enable upscaling or frame generation.
 
+## Checking reconstruction in gameplay
+
+With DLAA enabled, check a moving camera with both standard and complex
+depth of field. Projection jitter should start only after a final scene draw
+uses the reconstructed texture. Enter a menu or a scene without that draw,
+then return to gameplay. Check that jitter stops and reconstruction resumes
+without toggling DLAA. Preset Off must disable DLAA.
+
 ## Checking brightness in gameplay
 
 Start with **Game Brightness** and **UI Brightness** at their defaults of

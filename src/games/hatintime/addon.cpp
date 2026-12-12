@@ -60,8 +60,9 @@ struct DrawUploads {
 
 thread_local DrawUploads uploads;
 uint64_t projection_generation = 1;
-std::atomic_bool previous_reconstruction_path = false;
-struct __declspec(uuid("4b0fabac-4579-4aca-8573-4847d6a05010")) DofCapture : hatintime::DofPreparationPass::DofPreparation {
+std::atomic_bool dlaa_requested = false;
+std::atomic_bool previous_frame_used_dlaa = false;
+struct __declspec(uuid("a7a32777-fac0-49e9-b55b-233ed24cc6dc")) DofCapture : hatintime::DofPreparationPass::DofPreparation {
   std::optional<hatintime::projection_jitter::FrameState> scene_projection;
   bool saw_scene_shader = false;
   std::array<bool, 4> reported_projection_states{};
@@ -74,7 +75,7 @@ struct __declspec(uuid("4b0fabac-4579-4aca-8573-4847d6a05010")) DofCapture : hat
     Microsoft::WRL::ComPtr<IDirect3DTexture9> scene, resolved, motion_output, transferred;
   } final_inputs;
   Microsoft::WRL::ComPtr<IDirect3DBaseTexture9> restore_scene;
-  bool supported_path_this_frame = false;
+  bool used_dlaa_this_frame = false;
   bool final_up_stream = false;
   size_t last_reported_count = SIZE_MAX;
   std::optional<HRESULT> last_input_result;
@@ -158,6 +159,12 @@ void CaptureGeometry(reshade::api::command_list* list, bool indexed, uint32_t co
             const float y = (center(gpu, 1) - center(frame.unjittered_projection, 1)) * (-0.5f * frame.height);
             if (std::abs(x - frame.jitter_pixels_x) <= 0.001f && std::abs(y - frame.jitter_pixels_y) <= 0.001f) {
               if (capture->scene_projection) {
+                // During recovery both generations may be unjittered. Only the offsets feed reconstruction.
+                if (frame.jitter_pixels_x == 0.f && frame.jitter_pixels_y == 0.f
+                    && capture->scene_projection->jitter_pixels_x == 0.f && capture->scene_projection->jitter_pixels_y == 0.f) {
+                  if (frame.generation > capture->scene_projection->generation) capture->scene_projection = frame;
+                  break;
+                }
                 capture->scene_projection.reset();
                 break;
               }
@@ -312,10 +319,10 @@ void CaptureGeometry(reshade::api::command_list* list, bool indexed, uint32_t co
         capture->last_reported_count = capture->passes.size();
         renodx::utils::log::i("Hat DLAA: standard DOF passes captured before motion blur: ", capture->passes.size(), "/8");
       }
-      capture->supported_path_this_frame = input_result == S_OK && ((hash == 0xA49E8882 && capture->passes.size() == 8)
+      const bool supported_path = ((hash == 0xA49E8882 && capture->passes.size() == 8)
           || (hash == 0x6B42306E && capture->passes.size() == 2));
       if (input_result == S_OK) {
-        if (dlaa_setting == 1.f && capture->supported_path_this_frame && capture->scene_projection
+        if (dlaa_requested.load() && supported_path && capture->scene_projection
             && capture->scene_projection->width == capture->view_width && capture->scene_projection->height == capture->view_height
             && capture->last_attempt != projection_generation) {
           const std::unique_lock lock(reconstruction_mutex);
@@ -324,7 +331,8 @@ void CaptureGeometry(reshade::api::command_list* list, bool indexed, uint32_t co
             NVSDK_NGX_Result ngx = NVSDK_NGX_Result_FAIL_NotInitialized;
             const auto hr = reconstruction->EvaluateFrame(host, scene.Get(), capture->dense_motion.Get(), scene_desc, capture->view_width, capture->view_height,
                 {__extract_scene_depth_dx12.data(), __extract_scene_depth_dx12.size()}, requested_preset.load(std::memory_order_relaxed),
-                projection_generation, capture->scene_projection->jitter_pixels_x, capture->scene_projection->jitter_pixels_y, false, &ngx);
+                projection_generation, capture->scene_projection->jitter_pixels_x, capture->scene_projection->jitter_pixels_y,
+                !previous_frame_used_dlaa.load(), &ngx);
             if (capture->last_evaluation != std::pair{hr, ngx}) {
               capture->last_evaluation = std::pair{hr, ngx};
               renodx::utils::log::i("Hat DLAA: evaluation/copyback hr=", hr, " NGX=", static_cast<unsigned>(ngx), " generation=", projection_generation);
@@ -394,7 +402,7 @@ bool OnGeometryDraw(reshade::api::command_list* list, uint32_t count, uint32_t i
       if (FAILED(hr)) renodx::utils::log::e("Hat DLAA: failed to bind final draw vertex stream hr=", hr);
     }
   }
-  if (dlaa_setting != 1.f) {
+  if (!dlaa_requested.load()) {
     uploads = {};
     return false;
   }
@@ -403,7 +411,7 @@ bool OnGeometryDraw(reshade::api::command_list* list, uint32_t count, uint32_t i
 }
 
 bool OnGeometryDrawIndexed(reshade::api::command_list* list, uint32_t count, uint32_t instances, uint32_t first, int32_t base, uint32_t instance) {
-  if (dlaa_setting != 1.f) {
+  if (!dlaa_requested.load()) {
     uploads = {};
     return false;
   }
@@ -547,6 +555,7 @@ void OnReconstructionDeviceCreated(reshade::api::device*, ID3D12Device* device) 
 
 void OnReconstructionDeviceDestroy() {
   const std::unique_lock lock(reconstruction_mutex);
+  previous_frame_used_dlaa.store(false);
   reconstruction_available.store(false, std::memory_order_relaxed);
   if (!reconstruction) return;
   const auto result = reconstruction->Shutdown();
@@ -891,6 +900,9 @@ const std::unordered_map<std::string, reshade::api::format> UPGRADE_TARGETS = {
 };
 
 void OnPresetOff() {
+#ifdef _WIN64
+  renodx::utils::settings::UpdateSetting("DlaaEnabled", 0.f);
+#endif
   //   renodx::utils::settings::UpdateSetting("toneMapType", 0.f);
   //   renodx::utils::settings::UpdateSetting("toneMapPeakNits", 203.f);
   //   renodx::utils::settings::UpdateSetting("toneMapGameNits", 203.f);
@@ -1070,6 +1082,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
 #ifdef _WIN64
         auto dlaa_settings = renodx::mods::dlss::reconstruction::CreateDlaaSettings(&dlaa_setting, &dlaa_model_setting, &requested_preset);
+        dlaa_settings[0]->parse = [](float value) {
+          if (value == 0.f) previous_frame_used_dlaa.store(false);
+          dlaa_requested.store(value == 1.f);
+          return value;
+        };
         settings.insert(settings.end(), dlaa_settings.begin(), dlaa_settings.end());
 #endif
         initialized = true;
@@ -1112,7 +1129,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       capture->raw_written = false;
       capture->scene_projection.reset();
       capture->final_inputs = {};
-      previous_reconstruction_path.store(std::exchange(capture->supported_path_this_frame, false), std::memory_order_relaxed);
+      previous_frame_used_dlaa.store(std::exchange(capture->used_dlaa_this_frame, false) && dlaa_requested.load());
       capture->saw_scene_shader = false;
       hatintime::projection_jitter::SetFrameGeneration(projection_generation++);
     }
@@ -1125,7 +1142,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         auto* device = list->get_device();
         if (device->get_api() != reshade::api::device_api::d3d9) return true;
         auto* capture = device->get_private_data<DofCapture>();
-        if (!capture || capture->final_inputs.final_hash != hash || !capture->final_inputs.transferred || !capture->final_inputs.resolved || dlaa_setting != 1.f) return true;
+        if (!capture || capture->final_inputs.final_hash != hash || !capture->final_inputs.transferred || !capture->final_inputs.resolved || !dlaa_requested.load()) return true;
         auto* host = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
         Microsoft::WRL::ComPtr<IDirect3DBaseTexture9> scene, filtered;
         if (SUCCEEDED(host->GetTexture(0, &scene)) && scene.Get() == capture->final_inputs.scene.Get()
@@ -1145,6 +1162,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           capture->final_up_stream = false;
         }
         if (!capture->restore_scene) return;
+        capture->used_dlaa_this_frame = true;
         const HRESULT hr = host->SetTexture(0, capture->restore_scene.Get());
         capture->restore_scene.Reset();
         capture->final_inputs = {};
@@ -1160,9 +1178,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
   if (fdw_reason == DLL_PROCESS_ATTACH || fdw_reason == DLL_PROCESS_DETACH) {
     hatintime::projection_jitter::Use(fdw_reason, lpv_reserved, {
-        .is_temporal_processing_enabled = +[] { return dlaa_setting == 1.f; },
-        .is_jitter_enabled = +[] { return dlaa_setting == 1.f && reconstruction_available.load(std::memory_order_relaxed)
-                                         && previous_reconstruction_path.load(std::memory_order_relaxed); },
+        .is_temporal_processing_enabled = +[] { return dlaa_requested.load(); },
+        .is_jitter_enabled = +[] { return dlaa_requested.load() && reconstruction_available.load(std::memory_order_relaxed)
+                                         && previous_frame_used_dlaa.load(std::memory_order_relaxed); },
     });
     const auto event = [&]<reshade::addon_event E>(auto callback) {
       if (fdw_reason == DLL_PROCESS_ATTACH) reshade::register_event<E>(callback);
@@ -1195,8 +1213,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         capture->ReleaseMotion(device);
         capture->width = capture->height = 0;
         capture->view_width = capture->view_height = 0;
-        capture->supported_path_this_frame = false;
-        previous_reconstruction_path.store(false, std::memory_order_relaxed);
+        capture->used_dlaa_this_frame = false;
+        previous_frame_used_dlaa.store(false, std::memory_order_relaxed);
         capture->final_inputs = {};
         capture->restore_scene.Reset();
         capture->scene_projection.reset();
