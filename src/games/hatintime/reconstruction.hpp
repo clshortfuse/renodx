@@ -13,6 +13,8 @@
 #include <nvsdk_ngx_helpers.h>
 #include <wrl/client.h>
 
+#include "../../utils/dlss/nvngx_host.hpp"
+
 namespace hatintime {
 
 struct ReconstructionRecording {
@@ -52,16 +54,15 @@ struct ReconstructionRecording {
 
   [[nodiscard]] HRESULT EvaluateFrame(IDirect3DDevice9* host, IDirect3DSurface9* color,
       IDirect3DSurface9* motion, const D3DSURFACE_DESC& scene_desc, UINT width, UINT height, D3D12_SHADER_BYTECODE depth_shader,
-      unsigned int model_index, uint64_t frame_index, float jitter_x, float jitter_y, bool reset, NVSDK_NGX_Result* evaluation) {
-    constexpr std::array models = {NVSDK_NGX_DLSS_Hint_Render_Preset_Default, NVSDK_NGX_DLSS_Hint_Render_Preset_J,
-                                   NVSDK_NGX_DLSS_Hint_Render_Preset_K, NVSDK_NGX_DLSS_Hint_Render_Preset_L, NVSDK_NGX_DLSS_Hint_Render_Preset_M};
+      renodx::utils::dlss::nvngx_host::RenderPreset preset, uint64_t frame_index,
+      float jitter_x, float jitter_y, bool reset, NVSDK_NGX_Result* evaluation) {
     reset |= !last_resolved_frame || frame_index == 0 || frame_index - 1 != *last_resolved_frame;
     last_resolved_frame.reset();
     if (!evaluation) return E_POINTER;
     *evaluation = availability;
     if (NVSDK_NGX_FAILED(availability)) return E_FAIL;
     *evaluation = NVSDK_NGX_Result_FAIL_InvalidParameter;
-    if (!host || !color || !motion || !width || !height || model_index >= models.size()) return E_INVALIDARG;
+    if (!host || !color || !motion || !width || !height) return E_INVALIDARG;
     *evaluation = NVSDK_NGX_Result_FAIL_NotInitialized;
     if (submitted) {
       const auto completed = fence->GetCompletedValue();
@@ -134,7 +135,8 @@ struct ReconstructionRecording {
     if (FAILED(hr)) return hr;
     hr = Begin(depth_shader);
     if (FAILED(hr)) return hr;
-    *evaluation = RecordDlaa(models[model_index], frame.color.modern.Get(), frame.depth.Get(), frame.motion.modern.Get(),
+    *evaluation = RecordDlaa(renodx::utils::dlss::nvngx_host::ToNativeRenderPreset(preset),
+        frame.color.modern.Get(), frame.depth.Get(), frame.motion.modern.Get(),
         frame.output.Get(), frame.copyback.modern.Get(), width, height, jitter_x, jitter_y, reset);
     hr = SubmitAndResolve(*evaluation, host, frame.copyback.host.Get(), frame.resolved.Get(), active);
     if (SUCCEEDED(hr)) last_resolved_frame = frame_index;

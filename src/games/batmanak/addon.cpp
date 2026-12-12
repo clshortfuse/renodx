@@ -514,7 +514,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       if (!reshade::register_addon(h_module)) return FALSE;
 
       for (auto* setting : renodx::mods::dlss::reconstruction::CreateDlaaSettings(
-               &batmanak::dlss::dlaa_setting, &batmanak::dlss::model_setting)) {
+               &batmanak::dlss::dlaa_setting, &batmanak::dlss::model_setting, &batmanak::dlss::requested_preset)) {
         settings.push_back(setting);
       }
 

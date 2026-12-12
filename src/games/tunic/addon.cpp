@@ -7,6 +7,8 @@
 
 #define DEBUG_LEVEL_0
 
+#include <atomic>
+
 #include <deps/imgui/imgui.h>
 #include <DirectXMath.h>
 #include <include/reshade.hpp>
@@ -32,7 +34,8 @@ std::atomic_bool dlaa_requested = false;
 ShaderInjectData shader_injection;
 float dlaa_setting = 0.f;
 float dlaa_model_setting = 2.f;
-std::atomic_uint dlaa_model = 2;
+std::atomic<renodx::utils::dlss::nvngx_host::RenderPreset> requested_preset{
+    renodx::utils::dlss::nvngx_host::RenderPreset::K};
 std::atomic_bool reset_dlaa = true;
 renodx::mods::dlss::frame_generation::Settings fg_request;
 bool fg_startup_proxy = false;
@@ -180,8 +183,8 @@ bool OnBeforeDepthOfField(reshade::api::command_list* commands) {
   context->GetDevice(&device);
   auto result = reconstruction.TryInitialize(device.Get(), "823405a8-6bcf-40b7-9e60-e4a732cda096", "2020.3.17", application_path.c_str());
   if (NVSDK_NGX_SUCCEED(result)) {
-    static constexpr std::array presets = {NVSDK_NGX_DLSS_Hint_Render_Preset_Default, NVSDK_NGX_DLSS_Hint_Render_Preset_J,
-                                           NVSDK_NGX_DLSS_Hint_Render_Preset_K, NVSDK_NGX_DLSS_Hint_Render_Preset_L, NVSDK_NGX_DLSS_Hint_Render_Preset_M};
+    const auto preset = renodx::utils::dlss::nvngx_host::ToNativeRenderPreset(
+        requested_preset.load(std::memory_order_relaxed));
     const float width = static_cast<float>(desc.Width), height = static_cast<float>(desc.Height);
     const bool reset = reset_dlaa.exchange(false) || evaluated_frame + 1 != temporal_frame_index;
     result = reconstruction.TryEvaluate(context, scene.Get(), desc,
@@ -189,8 +192,8 @@ bool OnBeforeDepthOfField(reshade::api::command_list* commands) {
         reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(captured_motion.Resource().handle)), nullptr,
         (raster_view_projection[12] - motion_view_projection[12]) * width * 0.5f,
         (raster_view_projection[13] - motion_view_projection[13]) * height * -0.5f, reset,
-        presets.at(dlaa_model.load()), NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted
-                                           | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure, -width, -height);
+        preset, NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted
+                | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure, -width, -height);
   }
   snapshot->Apply();
   if (NVSDK_NGX_SUCCEED(result)) {
@@ -848,20 +851,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::state::use_snapshot = true;
       renodx::utils::constants::capture_constant_buffers = true;
 
-      auto dlaa_controls = renodx::mods::dlss::reconstruction::CreateDlaaSettings(&dlaa_setting, &dlaa_model_setting);
+      auto dlaa_controls = renodx::mods::dlss::reconstruction::CreateDlaaSettings(&dlaa_setting, &dlaa_model_setting, &requested_preset);
       dlaa_controls[0]->parse = [](float value) {
         if (dlaa_requested.exchange(value == 1.f) != (value == 1.f)) {
           reset_dlaa.store(true);
           renodx::utils::unity::SetMainCameraJitterEnabled(false);
         }
-        return value;
-      };
-      dlaa_controls[1]->parse = [count = dlaa_controls[1]->labels.size()](float value) {
-        if (!(value >= 0.f && value < static_cast<float>(count))) {
-          reshade::log::message(reshade::log::level::warning, "Tunic DLAA: invalid model selection; using Auto.");
-          value = 0.f;
-        }
-        dlaa_model.store(static_cast<unsigned int>(value));
         return value;
       };
       settings.insert(settings.end(), dlaa_controls.begin(), dlaa_controls.end());

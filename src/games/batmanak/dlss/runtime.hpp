@@ -20,6 +20,8 @@ inline reshade::api::swapchain* g_native_swapchain = nullptr;
 inline uint64_t g_present_count = 0u;
 inline float dlaa_setting = 0.f;
 inline float model_setting = 2.f;
+inline std::atomic<renodx::utils::dlss::nvngx_host::RenderPreset> requested_preset{
+    renodx::utils::dlss::nvngx_host::RenderPreset::K};
 inline renodx::utils::dlss::d3d11::Preprocessor preprocessor;
 inline Microsoft::WRL::ComPtr<ID3D11Texture2D> exposure_divisor;
 inline uint64_t exposure_present = 0;
@@ -110,12 +112,11 @@ inline bool EvaluateBoundary(reshade::api::command_list* list) {
   static const auto application_path = renodx::utils::path::GetExecutableBasePath();
   auto result = g_reconstruction.TryInitialize(device.Get(), "cde85805-060b-4adb-bacc-dd7f4ef4c784", "UE3-BatmanAK", application_path.c_str());
   if (NVSDK_NGX_SUCCEED(result)) {
-    static constexpr std::array presets = {
-        NVSDK_NGX_DLSS_Hint_Render_Preset_Default, NVSDK_NGX_DLSS_Hint_Render_Preset_J,
-        NVSDK_NGX_DLSS_Hint_Render_Preset_K, NVSDK_NGX_DLSS_Hint_Render_Preset_L, NVSDK_NGX_DLSS_Hint_Render_Preset_M};
+    const auto preset = renodx::utils::dlss::nvngx_host::ToNativeRenderPreset(
+        requested_preset.load(std::memory_order_relaxed));
     result = g_reconstruction.TryEvaluate(context, color.Get(), desc, depth.Get(), preprocessor.GetMotion(),
                                           preprocessor.GetExposure(), camera.jitter_pixels_x, camera.jitter_pixels_y,
-                                          recreated || evaluated_present != g_present_count - 1, presets.at(static_cast<size_t>(model_setting)));
+                                          recreated || evaluated_present != g_present_count - 1, preset);
   }
   if (NVSDK_NGX_FAILED(result)) {
     if (last_reconstruction_error != result) {

@@ -17,6 +17,7 @@
 #include "../../utils/settings.hpp"
 #include "./shared.h"
 #ifdef _WIN64
+#include <atomic>
 #include "../../mods/dlss_settings.hpp"
 #include "../../utils/path.hpp"
 #include "../../utils/resource.hpp"
@@ -37,6 +38,8 @@ float current_settings_mode = 0;
 
 #ifdef _WIN64
 float dlaa_setting = 0.f, dlaa_model_setting = 2.f;
+std::atomic<renodx::utils::dlss::nvngx_host::RenderPreset> requested_preset{
+    renodx::utils::dlss::nvngx_host::RenderPreset::K};
 std::shared_mutex reconstruction_mutex;
 std::atomic_bool reconstruction_available{false};
 std::optional<hatintime::ReconstructionRecording> reconstruction;
@@ -314,13 +317,13 @@ void CaptureGeometry(reshade::api::command_list* list, bool indexed, uint32_t co
       if (input_result == S_OK) {
         if (dlaa_setting == 1.f && capture->supported_path_this_frame && capture->scene_projection
             && capture->scene_projection->width == capture->view_width && capture->scene_projection->height == capture->view_height
-            && capture->last_attempt != projection_generation && dlaa_model_setting >= 0.f && dlaa_model_setting <= 4.f) {
+            && capture->last_attempt != projection_generation) {
           const std::unique_lock lock(reconstruction_mutex);
           if (reconstruction) {
             capture->last_attempt = projection_generation;
             NVSDK_NGX_Result ngx = NVSDK_NGX_Result_FAIL_NotInitialized;
             const auto hr = reconstruction->EvaluateFrame(host, scene.Get(), capture->dense_motion.Get(), scene_desc, capture->view_width, capture->view_height,
-                {__extract_scene_depth_dx12.data(), __extract_scene_depth_dx12.size()}, static_cast<unsigned>(dlaa_model_setting),
+                {__extract_scene_depth_dx12.data(), __extract_scene_depth_dx12.size()}, requested_preset.load(std::memory_order_relaxed),
                 projection_generation, capture->scene_projection->jitter_pixels_x, capture->scene_projection->jitter_pixels_y, false, &ngx);
             if (capture->last_evaluation != std::pair{hr, ngx}) {
               capture->last_evaluation = std::pair{hr, ngx};
@@ -1066,7 +1069,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         }
 
 #ifdef _WIN64
-        auto dlaa_settings = renodx::mods::dlss::reconstruction::CreateDlaaSettings(&dlaa_setting, &dlaa_model_setting);
+        auto dlaa_settings = renodx::mods::dlss::reconstruction::CreateDlaaSettings(&dlaa_setting, &dlaa_model_setting, &requested_preset);
         settings.insert(settings.end(), dlaa_settings.begin(), dlaa_settings.end());
 #endif
         initialized = true;
