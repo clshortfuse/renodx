@@ -2,8 +2,10 @@
 #define SRC_TEMPLATE_SHARED_H_
 
 #define RENODX_PEAK_WHITE_NITS shader_injection.toneMapPeakNits
+#define RENODX_DIFFUSE_WHITE_NITS shader_injection.toneMapGameNits
 #define RENODX_GRAPHICS_WHITE_NITS shader_injection.toneMapUINits
-#define RENODX_SWAP_CHAIN_DECODING renodx::draw::ENCODING_NONE
+#define RENODX_INTERMEDIATE_ENCODING renodx::draw::ENCODING_GAMMA_2_2
+#define RENODX_SWAP_CHAIN_DECODING renodx::draw::ENCODING_GAMMA_2_2
 #define RENODX_SWAP_CHAIN_OUTPUT_PRESET shader_injection.swapChainOutputPreset
 
 // Must be 32bit aligned
