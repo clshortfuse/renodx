@@ -8,6 +8,7 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -26,7 +27,9 @@
 #pragma pop_macro("__ALL_CUSTOM_SHADERS")
 
 #include "../utils/command_action.hpp"
+#include "../utils/pipeline.hpp"
 #include "../utils/render.hpp"
+#include "../utils/resource.hpp"
 #include "../utils/state.hpp"
 #include "./streamline/shared.h"
 #include "./swapchain_v2.hpp"
@@ -147,6 +150,9 @@ struct HudlessInput {
   reshade::api::device* device = nullptr;
   reshade::api::resource resource = {};
   reshade::api::resource_usage state = reshade::api::resource_usage::general;
+  // D3D11 intermediates only. Omit for already output-encoded textures.
+  std::optional<Constants> output_conversion;
+  bool opaque_alpha = false;
 };
 
 using HudlessSourceCallback = HudlessInput (*)();
@@ -464,6 +470,13 @@ struct HudlessTransfer {
   std::unique_ptr<utils::gpu_fence::Fence> consumer_fence;
   uint64_t consumer_value = utils::gpu_fence::NO_SIGNAL;
   std::optional<uint32_t> tagged_frame;
+  reshade::api::resource encoded = {};
+  reshade::api::resource_view encoded_rtv = {};
+  reshade::api::resource_view source_srv = {};
+  reshade::api::pipeline_layout layout = {};
+  reshade::api::descriptor_table source_table = {};
+  reshade::api::pipeline pipeline = {};
+  bool conversion_pending = false;
   bool failed = false;
 
   bool TryWaitForD3D11Write() {
@@ -497,6 +510,26 @@ static HudlessTransfer hudless_transfer;
 static void ResetHudlessTransfer() {
   auto& transfer = hudless_transfer;
   if (!transfer.TryWaitForRelease()) return;
+  if (transfer.encoded.handle) {
+    auto* device = transfer.pair.proxy_device;
+    if (transfer.pipeline.handle) {
+      device->destroy_pipeline(transfer.pipeline);
+    }
+    if (transfer.source_table.handle) {
+      device->free_descriptor_table(transfer.source_table);
+    }
+    if (transfer.layout.handle) {
+      device->destroy_pipeline_layout(transfer.layout);
+    }
+    if (transfer.source_srv.handle) {
+      device->destroy_resource_view(transfer.source_srv);
+    }
+    if (transfer.encoded_rtv.handle) {
+      device->destroy_resource_view(transfer.encoded_rtv);
+    }
+    utils::resource::OnDestroyResource(device, transfer.encoded);
+    device->destroy_resource(transfer.encoded);
+  }
   if (transfer.pair.host_shared_resource.handle || transfer.pair.proxy_shared_resource.handle) {
     utils::device_proxy::ReleaseProxySharedResourcePair(&transfer.pair);
   }
@@ -541,6 +574,18 @@ static void OnResolveHudlessSource(reshade::api::command_queue* queue, reshade::
         return;
       }
     }
+    // The proxy flushed the previous resolve before composition. Even an untagged
+    // frame read the shared texture; signal here, never ahead of that flush.
+    if (transfer.conversion_pending) {
+      transfer.consumer_value = utils::gpu_fence::QueueSignal(queue, transfer.consumer_fence.get());
+      if (transfer.consumer_value == utils::gpu_fence::NO_SIGNAL) {
+        utils::log::e("Streamline: could not signal HUD-less conversion completion");
+        transfer.failed = true;
+        assert(false && "HUD-less conversion signal failed");
+        return;
+      }
+      transfer.conversion_pending = false;
+    }
     if (!transfer.TryWaitForD3D11Write()) return;
     transfer.context11->CopyResource(reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(transfer.pair.host_shared_resource.handle)),
                                      reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(source.resource.handle)));
@@ -551,7 +596,81 @@ static void OnResolveHudlessSource(reshade::api::command_queue* queue, reshade::
       transfer.failed = true;
       return;
     }
-    source = {.device = transfer.pair.proxy_device, .resource = transfer.pair.proxy_shared_resource};
+    auto* device = transfer.pair.proxy_device;
+    const auto shared = transfer.pair.proxy_shared_resource;
+    if (!source.output_conversion) {
+      provided_frame.hudless = {.device = device, .resource = shared};
+      return;
+    }
+
+    using namespace reshade::api;
+    constexpr auto target_format = format::r10g10b10a2_unorm;
+    constexpr uint32_t constant_count = 17u;
+    static_assert(sizeof(Constants) == (constant_count - 1u) * sizeof(float));
+    if (!transfer.encoded.handle) {
+      auto target = transfer.desc;
+      target.texture.format = target_format;
+      target.usage = resource_usage::render_target | resource_usage::shader_resource;
+      if (!device->create_resource(target, nullptr, resource_usage::shader_resource, &transfer.encoded)) {
+        utils::log::e("Streamline: could not allocate HUD-less RGB10A2 output");
+        transfer.failed = true;
+        assert(false && "HUD-less output allocation failed");
+        return;
+      }
+      utils::resource::UpsertResourceInfo(transfer.encoded, [&](utils::resource::ResourceInfo* info, bool) {
+        *info = {.device = device, .desc = target, .resource = transfer.encoded,
+                 .destroyed = false, .initial_state = resource_usage::shader_resource};
+      });
+      const descriptor_range texture = {.count = 1u, .type = descriptor_type::texture_shader_resource_view};
+      const std::array params = {
+          pipeline_layout_param(1u, &texture),
+          pipeline_layout_param(constant_range{.dx_register_index = 13u, .dx_register_space = 50u, .count = constant_count})};
+      if (!device->create_resource_view(shared, resource_usage::shader_resource,
+                                        resource_view_desc(desc.texture.format), &transfer.source_srv)
+          || !device->create_resource_view(transfer.encoded, resource_usage::render_target,
+                                           resource_view_desc(target_format), &transfer.encoded_rtv)
+          || !device->create_pipeline_layout(static_cast<uint32_t>(params.size()), params.data(), &transfer.layout)
+          || !device->allocate_descriptor_table(transfer.layout, 0u, &transfer.source_table)) {
+        utils::log::e("Streamline: could not create HUD-less output bindings");
+        transfer.failed = true;
+        assert(false && "HUD-less binding setup failed");
+        return;
+      }
+      // The table stays immutable until the shared pair retires. Only root constants vary.
+      device->update_descriptors({.table = transfer.source_table, .count = 1u,
+                                  .type = texture.type, .descriptors = &transfer.source_srv});
+      utils::pipeline::PipelineSubobjects shaders = {
+          .vertex_shader = __streamline_fullscreen_triangle_vertex_shader,
+          .pixel_shader = __streamline_hudless_encode_pq_pixel_shader,
+          .render_target_formats = {target_format}};
+      transfer.pipeline = utils::pipeline::CreateRenderPipeline(device, transfer.layout, shaders);
+      if (!transfer.pipeline.handle) {
+        utils::log::e("Streamline: could not create HUD-less output pipeline");
+        transfer.failed = true;
+        assert(false && "HUD-less pipeline creation failed");
+        return;
+      }
+    }
+    std::array<float, constant_count> constants;
+    std::memcpy(constants.data(), &*source.output_conversion, sizeof(Constants));
+    constants.back() = (source.opaque_alpha ? 1.f : 0.f);
+    const viewport area = {.width = static_cast<float>(desc.texture.width), .height = static_cast<float>(desc.texture.height),
+                           .max_depth = 1.f};
+    const rect bounds = {.right = static_cast<int32_t>(desc.texture.width), .bottom = static_cast<int32_t>(desc.texture.height)};
+    auto* commands = queue->get_immediate_command_list();
+    commands->barrier(shared, resource_usage::general, resource_usage::shader_resource);
+    commands->barrier(transfer.encoded, resource_usage::shader_resource, resource_usage::render_target);
+    commands->bind_pipeline(pipeline_stage::all_graphics, transfer.pipeline);
+    commands->bind_render_targets_and_depth_stencil(1u, &transfer.encoded_rtv);
+    commands->bind_descriptor_tables(shader_stage::all_graphics, transfer.layout, 0u, 1u, &transfer.source_table);
+    commands->push_constants(shader_stage::all_graphics, transfer.layout, 1u, 0u, constant_count, constants.data());
+    commands->bind_viewports(0u, 1u, &area);
+    commands->bind_scissor_rects(0u, 1u, &bounds);
+    commands->draw(3u, 1u, 0u, 0u);
+    commands->barrier(transfer.encoded, resource_usage::render_target, resource_usage::shader_resource);
+    commands->barrier(shared, resource_usage::shader_resource, resource_usage::general);
+    transfer.conversion_pending = true;
+    source = {.device = device, .resource = transfer.encoded, .state = resource_usage::shader_resource};
   }
   provided_frame.hudless = source;
 }
@@ -637,7 +756,8 @@ static void OnSubmitProvidedFrame(reshade::api::command_queue* queue, reshade::a
     std::unique_lock lock(provided_frame.mutex);
     provided_frame.options = options;
     provided_frame.submitted = succeeded;
-    if (inputs_retained && hudless_transfer.pair.proxy_shared_resource.handle == hudless.resource.handle) {
+    if (inputs_retained && (hudless_transfer.pair.proxy_shared_resource.handle == hudless.resource.handle
+                            || hudless_transfer.encoded.handle == hudless.resource.handle)) {
       hudless_transfer.tagged_frame = static_cast<uint32_t>(input.temporal.frame_index);
     }
     auto& status = provided_frame.status;
@@ -686,6 +806,7 @@ static void OnFinishFrame() {
         if (SUCCEEDED(queue->Wait(completion.fence.Get(), completion.value))) {
           transfer.consumer_value = utils::gpu_fence::QueueSignal(transfer.queue, transfer.consumer_fence.get());
           if (transfer.consumer_value != utils::gpu_fence::NO_SIGNAL) {
+            transfer.conversion_pending = false;
             transfer.tagged_frame.reset();
           }
         }
