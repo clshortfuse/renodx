@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -185,6 +186,34 @@ inline void BeforeCopy(reshade::api::command_list* commands, uint64_t frame) {
   }
 }
 
+namespace internal {
+inline void BeginUI(reshade::api::command_list* commands) {
+  auto& state = capture;
+  state.awaiting_copy = false;
+  state.context->CopyResource(state.hudless.Get(), state.ui_target.Get());
+  state.composition.Begin(commands, state.frame);
+  state.valid = true;
+  state.active = true;
+  state.invalid_reason = "valid";
+}
+}  // namespace internal
+
+// Some Unity games draw UI into the scene target without an intervening copy.
+inline void CaptureScene(reshade::api::command_list* commands, uint64_t frame) {
+  try {
+    CaptureGlow(commands, frame);
+  } catch (const std::runtime_error& error) {
+    capture.failed = true;
+    capture.invalid_reason = "Scene capture allocation failed";
+    reshade::log::message(reshade::log::level::error, error.what());
+    assert(false && "Required Unity scene capture failed");
+    return;
+  }
+  if (!capture.awaiting_copy || capture.device != commands->get_device()) return;
+  capture.ui_target = capture.glow_source;
+  internal::BeginUI(commands);
+}
+
 inline void AfterCopy(reshade::api::command_list* commands) {
   auto& state = capture;
   if (!state.starting_ui
@@ -210,13 +239,7 @@ inline void AfterCopy(reshade::api::command_list* commands) {
     state.invalid_reason = "UI target dimensions/format incompatible";
     return;
   }
-  // Preserve the scene in the actual UI target's orientation after the copy
-  // chain, before the first UI draw. This includes the upstream glow pass.
-  state.context->CopyResource(state.hudless.Get(), target.Get());
-  state.composition.Begin(commands, state.frame);
-  state.valid = true;
-  state.active = true;
-  state.invalid_reason = "valid";
+  internal::BeginUI(commands);
 }
 
 inline void Publish(uint64_t frame) {
