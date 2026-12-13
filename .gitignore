@@ -58,3 +58,9 @@ __pycache__/
 tmp/*
 dist/**
 release/
+
+# Local knowledge graphs, agent skills and query caches
+graphify-out/
+graphify/
+.graphify*
+**/commands/graphify.md
