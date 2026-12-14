@@ -558,7 +558,7 @@ void OnReconstructionDeviceDestroy() {
   previous_frame_used_dlaa.store(false);
   reconstruction_available.store(false, std::memory_order_relaxed);
   if (!reconstruction) return;
-  const auto result = reconstruction->Shutdown();
+  const auto result = reconstruction->dlaa.Shutdown();
   if (NVSDK_NGX_FAILED(result)) {
     renodx::utils::log::e("Hat DLAA: NGX shutdown failed: ", static_cast<unsigned int>(result));
   }

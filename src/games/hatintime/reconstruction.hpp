@@ -13,7 +13,7 @@
 #include <nvsdk_ngx_helpers.h>
 #include <wrl/client.h>
 
-#include "../../utils/dlss/nvngx_host.hpp"
+#include "../../utils/dlss/d3d12_reconstruction.hpp"
 
 namespace hatintime {
 
@@ -25,13 +25,9 @@ struct ReconstructionRecording {
   Microsoft::WRL::ComPtr<ID3D12RootSignature> depth_root;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> depth_pipeline;
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> depth_descriptors;
-  NVSDK_NGX_Handle* feature = nullptr;
+  renodx::utils::dlss::nvngx_host::D3D12Reconstruction dlaa;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
-  NVSDK_NGX_Parameter* parameters = nullptr;
   NVSDK_NGX_Result availability = NVSDK_NGX_Result_FAIL_NotInitialized;
-  bool initialized = false;
-  unsigned int feature_width = 0, feature_height = 0, feature_model = 0;
-  DXGI_FORMAT feature_format = DXGI_FORMAT_UNKNOWN;
   struct SharedTexture {
     Microsoft::WRL::ComPtr<IDirect3DTexture9> host;
     Microsoft::WRL::ComPtr<ID3D12Resource> modern;
@@ -135,7 +131,7 @@ struct ReconstructionRecording {
     if (FAILED(hr)) return hr;
     hr = Begin(depth_shader);
     if (FAILED(hr)) return hr;
-    *evaluation = RecordDlaa(renodx::utils::dlss::nvngx_host::ToNativeRenderPreset(preset),
+    *evaluation = RecordDlaa(preset,
         frame.color.modern.Get(), frame.depth.Get(), frame.motion.modern.Get(),
         frame.output.Get(), frame.copyback.modern.Get(), width, height, jitter_x, jitter_y, reset);
     hr = SubmitAndResolve(*evaluation, host, frame.copyback.host.Get(), frame.resolved.Get(), active);
@@ -146,40 +142,8 @@ struct ReconstructionRecording {
   [[nodiscard]] NVSDK_NGX_Result Initialize(ID3D12Device* source, const wchar_t* data_path) {
     if (device) return device.Get() == source ? availability : NVSDK_NGX_Result_FAIL_InvalidParameter;
     device = source;
-    availability = NVSDK_NGX_D3D12_Init_with_ProjectID("fe7504e1-1c36-4db2-b6e7-f4dc77696c91",
-        NVSDK_NGX_ENGINE_TYPE_CUSTOM, "UE3-HatInTime", data_path, source);
-    if (NVSDK_NGX_FAILED(availability)) return availability;
-    initialized = true;
-    availability = NVSDK_NGX_D3D12_GetCapabilityParameters(&parameters);
-    if (NVSDK_NGX_FAILED(availability)) return availability;
-    int supported = 0;
-    availability = parameters->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &supported);
-    if (NVSDK_NGX_SUCCEED(availability) && !supported) availability = NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    availability = dlaa.TryInitialize(source, "fe7504e1-1c36-4db2-b6e7-f4dc77696c91", "UE3-HatInTime", data_path);
     return availability;
-  }
-
-  // Retirement must be established before destroying this device-scoped owner.
-  [[nodiscard]] NVSDK_NGX_Result Shutdown() {
-    auto result = ReleaseFeature();
-    if (NVSDK_NGX_FAILED(result)) return result;
-    if (parameters) {
-      result = NVSDK_NGX_D3D12_DestroyParameters(parameters);
-      if (NVSDK_NGX_FAILED(result)) return result;
-      parameters = nullptr;
-    }
-    if (initialized) {
-      result = NVSDK_NGX_D3D12_Shutdown1(device.Get());
-      if (NVSDK_NGX_FAILED(result)) return result;
-      initialized = false;
-    }
-    return result;
-  }
-
-  [[nodiscard]] NVSDK_NGX_Result ReleaseFeature() {
-    if (!feature) return NVSDK_NGX_Result_Success;
-    const auto result = NVSDK_NGX_D3D12_ReleaseFeature(feature);
-    if (NVSDK_NGX_SUCCEED(result)) feature = nullptr;
-    return result;
   }
 
   [[nodiscard]] HRESULT Begin(D3D12_SHADER_BYTECODE depth_shader) {
@@ -242,30 +206,12 @@ struct ReconstructionRecording {
   }
 
   [[nodiscard]] NVSDK_NGX_Result RecordDlaa(
-    unsigned int model,
+    renodx::utils::dlss::nvngx_host::RenderPreset preset,
     ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* pixel_motion,
     ID3D12Resource* output, ID3D12Resource* shared_output,
     unsigned int width, unsigned int height, float jitter_x, float jitter_y, bool reset) {
-  const auto format = color->GetDesc().Format;
-  if (!feature || width != feature_width || height != feature_height || model != feature_model || format != feature_format) {
-    auto result = ReleaseFeature();
-    if (NVSDK_NGX_FAILED(result)) return result;
-    NVSDK_NGX_DLSS_Create_Params config = {};
-    config.Feature.InWidth = config.Feature.InTargetWidth = width;
-    config.Feature.InHeight = config.Feature.InTargetHeight = height;
-    config.Feature.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_DLAA;
-    config.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR
-                                | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure
-                                | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
-    parameters->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, model);
-    result = NGX_D3D12_CREATE_DLSS_EXT(commands.Get(), 1, 1, &feature, parameters, &config);
-    if (NVSDK_NGX_FAILED(result)) return result;
-    feature_width = width;
-    feature_height = height;
-    feature_model = model;
-    feature_format = format;
-    reset = true;
-  }
+  const auto prepared = dlaa.TryPrepare(commands.Get(), width, height, color->GetDesc().Format, preset);
+  if (NVSDK_NGX_FAILED(prepared)) return prepared;
   const auto transition = [this](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
     const D3D12_RESOURCE_BARRIER barrier = {
         .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -286,20 +232,7 @@ struct ReconstructionRecording {
   commands->SetComputeRootDescriptorTable(0, depth_descriptors->GetGPUDescriptorHandleForHeapStart());
   commands->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
   transition(depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, readable);
-  NVSDK_NGX_D3D12_DLSS_Eval_Params eval = {};
-  eval.Feature.pInColor = color;
-  eval.Feature.pInOutput = output;
-  eval.pInDepth = depth;
-  eval.pInMotionVectors = pixel_motion;
-  eval.InRenderSubrectDimensions = {width, height};
-  eval.InJitterOffsetX = jitter_x;
-  eval.InJitterOffsetY = jitter_y;
-  eval.InMVScaleX = 1.f;
-  eval.InMVScaleY = 1.f;
-  eval.InPreExposure = 1.f;
-  eval.InExposureScale = 1.f;
-  eval.InReset = reset;
-  const auto result = NGX_D3D12_EVALUATE_DLSS_EXT(commands.Get(), feature, parameters, &eval);
+  const auto result = dlaa.TryEvaluate(commands.Get(), color, depth, pixel_motion, output, jitter_x, jitter_y, 1.f, reset);
   if (NVSDK_NGX_SUCCEED(result)) {
     transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     transition(shared_output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
