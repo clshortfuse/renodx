@@ -22,6 +22,7 @@
 #include <string>
 #include <include/reshade.hpp>
 #include "../path.hpp"
+#include "./neural_rendering.hpp"
 #include "./owned_streamline.hpp"
 
 namespace renodx::utils::dlss::frame_generation {
@@ -57,6 +58,7 @@ struct HostConfig {
   bool disable_debug_text = false;
   bool load_debug_ui = true;
 #endif
+  bool enable_neural_rendering = false;
 };
 
 struct Status {
@@ -64,6 +66,7 @@ struct Status {
   uint32_t frames_to_generate_max = 0u;
   bool state_query_failed = false;
   bool state_ok = true;
+  bool neural_rendering_available = false;
 };
 
 struct Options {
@@ -109,6 +112,7 @@ struct Runtime {
   std::shared_mutex mutex;
   HostConfig config;
   owned_streamline::Api api;
+  neural_rendering::PFun_slDLSSNRSetOptions* set_neural_rendering_options = nullptr;
   std::filesystem::path plugin_path;
   const wchar_t* plugin_paths[1] = {};
   bool initialization_attempted = false;
@@ -179,7 +183,7 @@ inline bool Initialize() {
     return false;
   }
 
-  std::array<sl::Feature, 4u> features = {
+  std::array<sl::Feature, 5u> features = {
       sl::kFeatureDLSS_G,
       sl::kFeatureReflex,
       sl::kFeaturePCL,
@@ -187,6 +191,9 @@ inline bool Initialize() {
   uint32_t feature_count = 3u;
   if (runtime.config.load_debug_ui) {
     features[feature_count++] = sl::kFeatureImGUI;
+  }
+  if (runtime.config.enable_neural_rendering) {
+    features[feature_count++] = sl::kFeatureDLSS_NR;
   }
   runtime.plugin_paths[0] = runtime.plugin_path.c_str();
   sl::Preferences preferences = {};
@@ -257,6 +264,20 @@ inline bool BindDevice(reshade::api::device* device) {
   if (result != sl::Result::eOk) {
     reshade::log::message(reshade::log::level::error, std::format("{}: Reflex Off failed ({:#x}).", runtime.config.log_label, static_cast<uint32_t>(result)).c_str());
     return false;
+  }
+  if (runtime.config.enable_neural_rendering) {
+    void* set_options = nullptr;
+    auto nr_result = runtime.api.is_feature_supported(sl::kFeatureDLSS_NR, adapter);
+    if (nr_result == sl::Result::eOk) {
+      nr_result = runtime.api.get_feature_function(sl::kFeatureDLSS_NR, "slDLSSNRSetOptions", set_options);
+    }
+    if (nr_result == sl::Result::eOk) {
+      runtime.set_neural_rendering_options = reinterpret_cast<neural_rendering::PFun_slDLSSNRSetOptions*>(set_options);
+    } else {
+      reshade::log::message(reshade::log::level::warning,
+                            std::format("{}: Neural Rendering unavailable ({:#x}).", runtime.config.log_label,
+                                        static_cast<uint32_t>(nr_result)).c_str());
+    }
   }
   runtime.features_ready = true;
   return true;
@@ -513,6 +534,7 @@ inline void Shutdown(reshade::api::device* destroyed_device = nullptr) {
   runtime.bound_reshade_device = nullptr;
   runtime.frame_generation_tags = {};
   runtime.features_ready = false;
+  runtime.set_neural_rendering_options = nullptr;
   runtime.api.ResetFeatureFunctions();
   if (result != sl::Result::eOk) {
     reshade::log::message(reshade::log::level::error,
@@ -544,7 +566,8 @@ inline Status CopyStatus() {
   return {.dynamic_mfg_supported = internal::runtime.dynamic_mfg_supported,
           .frames_to_generate_max = internal::runtime.frames_to_generate_max,
           .state_query_failed = internal::runtime.state_query_failed,
-          .state_ok = internal::runtime.state_ok};
+          .state_ok = internal::runtime.state_ok,
+          .neural_rendering_available = internal::runtime.set_neural_rendering_options != nullptr};
 }
 
 inline bool ConfigureHost(const HostConfig& config) {
