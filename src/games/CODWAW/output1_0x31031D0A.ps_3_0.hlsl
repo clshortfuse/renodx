@@ -62,21 +62,34 @@
 #define RENODX_TONE_MAP_TYPE_PSYCHO 24.0f
 #endif
 
-#ifndef RENODX_TONE_MAP_TYPE_PRAGMAP
-#define RENODX_TONE_MAP_TYPE_PRAGMAP 31.0f
+#ifndef RENODX_TONE_MAP_TYPE_PRISM
+#define RENODX_TONE_MAP_TYPE_PRISM 31.0f
 #endif
 
 
 // ============================================================================
-// Psycho + Pragmap
+// PsychoV35 + PrismTM
 // ============================================================================
-//
-// Psycho is supplied by psychov.hlsl. Integration names are intentionally
-// version-neutral so psychov.hlsl can be updated later without renaming them.
-//
 
-#include "../../shaders/tonemap/psychov/psychov.hlsl"
-#include "./pragmap.hlsl"
+#include "../../shaders/tonemap/psychov/test35.hlsl"
+
+float reinhardPiecewiseSmooth(float x, float peak, float anchor) {
+    x = max(x, 0.0f);
+    if (x <= anchor) return x;
+    float range = max(peak - anchor, 1e-6f);
+    float t = (x - anchor) / range;
+    float s = exp(-0.01f / max(t * t, 1e-12f));
+    return min(anchor + range * (t / (1.0f + t * s)), peak);
+}
+
+float3 reinhardPiecewiseSmooth(float3 color, float peak, float anchor) {
+    return float3(
+        reinhardPiecewiseSmooth(color.r, peak, anchor),
+        reinhardPiecewiseSmooth(color.g, peak, anchor),
+        reinhardPiecewiseSmooth(color.b, peak, anchor));
+}
+
+#include "./prismTM.hlsl"
 
 
 // ============================================================================
@@ -174,11 +187,11 @@ bool IsPsychoMode()
 }
 
 
-bool IsPragmapMode()
+bool IsPrismMode()
 {
     return abs(
         RENODX_TONE_MAP_TYPE
-        - RENODX_TONE_MAP_TYPE_PRAGMAP
+        - RENODX_TONE_MAP_TYPE_PRISM
     ) < 0.5f;
 }
 
@@ -297,22 +310,11 @@ float3 ApplyRenoDRT(
     float3 color,
     renodx::draw::Config config)
 {
-    color =
-        SafePositive(
-            color
-        );
-
-
-    color =
-        renodx::draw::ToneMapPass(
-            color,
-            config
-        );
-
-
-    return SafePositive(
-        color
-    );
+    color = SafePositive(color);
+    // SwapChainPass owns display EOTF once; keep linear grading/tonemapping clean.
+    config.gamma_correction = renodx::draw::GAMMA_CORRECTION_NONE;
+    color = renodx::draw::ToneMapPass(color, config);
+    return SafePositive(color);
 }
 
 
@@ -351,129 +353,82 @@ float3 ApplyStandardRenoDXControlsForCustom(
     float3 color,
     renodx::draw::Config config)
 {
-    color =
-        SafePositive(
-            color
-        );
+    color = SafePositive(color);
 
+    // Grading-only mode in scene-linear BT.709; custom mapper owns the shoulder
+    // and SwapChainPass owns display EOTF.
+    config.tone_map_type = renodx::draw::TONE_MAP_TYPE_VANILLA;
+    config.gamma_correction = renodx::draw::GAMMA_CORRECTION_NONE;
 
-    // Grading-only mode.
-
-    config.tone_map_type =
-        renodx::draw::TONE_MAP_TYPE_VANILLA;
-
-
-    color =
-        renodx::draw::ToneMapPass(
-            color,
-            config
-        );
-
-
-    return SafePositive(
-        color
-    );
+    color = renodx::draw::ToneMapPass(color, config);
+    return SafePositive(color);
 }
 
 
 // ============================================================================
-// Psycho
+// PsychoV35
 // ============================================================================
 
 float3 ApplyPsycho(
     float3 color,
     renodx::draw::Config config)
 {
-    color =
-        ApplyStandardRenoDXControlsForCustom(
-            SafePositive(color),
-            config
-        );
+    color = ApplyStandardRenoDXControlsForCustom(SafePositive(color), config);
 
-    float peakValue =
-        max(
-            RENODX_PEAK_WHITE_NITS
-            / max(
-                RENODX_DIFFUSE_WHITE_NITS,
-                1.0f
-            ),
-            1.0f
-        );
+    float peakValue = max(
+        RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.0f),
+        1.0f);
 
-    int gamutMode =
-        (RENODX_PSYCHO_GAMUT_MODE > 0.5f)
-        ? 1
-        : 0;
+    int gamutMode = (RENODX_PSYCHO_GAMUT_MODE > 0.5f) ? 1 : 0;
 
-    // Common RenoDX grading controls were already applied above.
-    // PsychoV expects scene-linear BT.709, so decode the 2.2-encoded direct
-    // output here. The encode after PsychoV restores the same output domain.
-    color =
-        renodx::color::gamma::DecodeSafe(
-            color
-        );
+    // Input is already scene-linear BT.709.
+    color = renodx::tonemap::psychov::psychotm_test35(
+        SafePositive(color),
+        peakValue,
+        1.0f,                                         // Exposure already applied
+        1.0f,                                         // Highlights already applied
+        1.0f,                                         // Shadows already applied
+        1.0f,                                         // Contrast already applied
+        RENODX_PSYCHO_PURITY,
+        1.0f,
+        100.0f,
+        1.0f,
+        1.0f,
+        0,
+        max(RENODX_PSYCHO_CONE_RESPONSE, 1e-4f),
+        0.18f.xxx,
+        0.18f.xxx,
+        RENODX_PSYCHO_GAMUT_COMPRESSION,
+        gamutMode,
+        1.0f,
+        RENODX_PSYCHO_COMPRESSION,
+        renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
+        false,
+        false,
+        3,
+        2.0f);
 
-    // Dedicated Psycho controls are passed directly to psychov.hlsl.
-    color =
-        renodx::tonemap::psychov::psychotm_test30(
-            color,
-            peakValue,
-            1.0f,                         // Exposure already applied
-            1.0f,                         // Highlights already applied
-            1.0f,                         // Shadows already applied
-            1.0f,                         // Contrast already applied
-            RENODX_PSYCHO_PURITY,
-            1.0f,                         // compatibility placeholder
-            100.0f,                       // compatibility placeholder
-            1.0f,                         // compatibility placeholder
-            1.0f,                         // compatibility placeholder
-            0,                            // compatibility placeholder
-            RENODX_PSYCHO_CONE_RESPONSE,
-            0.18f.xxx,
-            0.18f.xxx,
-            RENODX_PSYCHO_GAMUT_COMPRESSION,
-            gamutMode,
-            1.0f,                         // compatibility placeholder
-            RENODX_PSYCHO_COMPRESSION
-        );
-
-    return renodx::color::gamma::EncodeSafe(
-        SafePositive(color)
-    );
+    return SafePositive(color);
 }
 
 
 // ============================================================================
-// Pragmap
+// PrismTM
 // ============================================================================
 
-float3 ApplyPragmap(
+float3 ApplyPrism(
     float3 color,
     renodx::draw::Config config)
 {
-    color =
-        ApplyStandardRenoDXControlsForCustom(
-            SafePositive(color),
-            config
-        );
+    color = ApplyStandardRenoDXControlsForCustom(SafePositive(color), config);
 
-    float peakValue =
-        max(
-            RENODX_PEAK_WHITE_NITS
-            / max(
-                RENODX_DIFFUSE_WHITE_NITS,
-                1.0f
-            ),
-            1.0f
-        );
+    float peakValue = max(
+        RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.0f),
+        1.0f);
 
-    color =
-        pragmap(
-            color,
-            peakValue,
-            RENODX_PRAGMAP_HUE_STRENGTH,
-            RENODX_PRAGMAP_BLOWOUT_STRENGTH
-        );
+    color = SafePositive(prism(SafePositive(color), peakValue));
+    // Prism outset can slightly exceed peak; contain peak while preserving RGB ratios.
+    color *= min(1.0f, peakValue / max(max(color.r, max(color.g, color.b)), 1e-6f));
 
     return SafePositive(color);
 }
@@ -770,6 +725,10 @@ float4 main(PixelInput input) : COLOR0
         );
 
 
+    // Decode WaW's 2.2-encoded scene domain into true scene-linear BT.709 once
+    // before HDR Boost, RenoDX grading, and tonemapping.
+    hdrColor = renodx::color::gamma::DecodeSafe(hdrColor, 2.2f);
+
     // ========================================================================
     // RenoDX configuration
     // ========================================================================
@@ -797,10 +756,10 @@ float4 main(PixelInput input) : COLOR0
                 config
             );
     }
-    else if (IsPragmapMode())
+    else if (IsPrismMode())
     {
         hdrColor =
-            ApplyPragmap(
+            ApplyPrism(
                 hdrColor,
                 config
             );
@@ -815,40 +774,22 @@ float4 main(PixelInput input) : COLOR0
     }
 
 
-    hdrColor =
-        SafePositive(
-            hdrColor
-        );
+    hdrColor = SafePositive(hdrColor);
 
+    // Scale linear scene relative to UI white so SwapChainPass (which scales the
+    // combined scene + UI backbuffer by RENODX_GRAPHICS_WHITE_NITS) lands the
+    // scene at RENODX_DIFFUSE_WHITE_NITS and UI at RENODX_GRAPHICS_WHITE_NITS.
+    float gameWhiteNits = max(RENODX_DIFFUSE_WHITE_NITS, 1.0f);
+    float uiWhiteNits = max(RENODX_GRAPHICS_WHITE_NITS, 1.0f);
+    hdrColor *= gameWhiteNits / uiWhiteNits;
 
-    // ========================================================================
-    // MINIMAL DIRECT HDR OUTPUT
-    // ========================================================================
-    //
-    // Keep the correct-looking direct output and apply ONLY:
-    //
-    //     1. relative Gamma Correction
-    //     2. Game Brightness compensation
-    //
-    // At the defaults (Gamma 2.2 / Game 203 nits), both operations are identity.
-    //
-    // Still NO:
-    //     RenderIntermediatePass
-    //     EncodeColor
-    //     DecodeColor
-    //     color-space conversion
-    //     UI/Game ratio
-    // ========================================================================
-
-    hdrColor =
-        ApplyMinimalDirectOutputControls(
-            hdrColor,
-            config
-        );
+    // Re-encode into WaW's 2.2 UI-blending domain; SwapChainPass decodes once
+    // using the user-selected display gamma (sRGB / 2.2 / BT.1886).
+    hdrColor = renodx::color::gamma::EncodeSafe(SafePositive(hdrColor), 2.2f);
 
 
     return float4(
-        hdrColor,
+        SafePositive(hdrColor),
         1.0f
     );
 }

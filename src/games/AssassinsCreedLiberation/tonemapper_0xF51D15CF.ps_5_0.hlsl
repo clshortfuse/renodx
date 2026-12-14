@@ -85,10 +85,14 @@ float3 GameACESFittedTonemap(float3 color)
 
 
 float3 MatchSceneToSDR(float3 scene, float peak, float type = -1.f) {
+  float effective_type = type < 0.f ? RENODX_TONE_MAP_TYPE : type;
+  if (effective_type == 30.f || effective_type == 24.f) {
+    return MapSceneToDisplay(scene, peak, effective_type);
+  }
   float3 reference = GameACESFittedTonemap(scene);
   if (peak <= 1.f) return reference;
-  float3 hdr = MapSceneToDisplay(scene, peak, type);
-  float3 sdr = MapSceneToDisplay(scene, 1.f, type);
+  float3 hdr = MapSceneToDisplay(scene, peak, effective_type);
+  float3 sdr = MapSceneToDisplay(scene, 1.f, effective_type);
   float3 result = renodx::tonemap::UpgradeToneMap(hdr, sdr, reference);
   // Retain the original black/toe below the matched mid-gray pivot. The HDR
   // response is already fully active at mid-gray, well below paper white.

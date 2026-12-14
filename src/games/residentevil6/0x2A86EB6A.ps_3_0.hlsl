@@ -1,15 +1,17 @@
-#include "./bloom.hlsli"
+#include "./color_grade.hlsli"
 
+sampler2D SSPoint__tBaseMap : register(s0);
 float4 CBHDRFactor__packed0 : register(c1);
 float4 CBBloomFilter__packed0 : register(c2);
-sampler2D SSPoint__tBaseMap : register(s0);
 
 float4 main(float2 texcoord : TEXCOORD0) : COLOR0 {
-  float4 packed = tex2D(SSPoint__tBaseMap, texcoord);
-  // The two preceding downsample passes store the normalization in alpha.
-  float3 color = max(DecodeGameSRGB(packed.rgb) * (CBHDRFactor__packed0.w * CBHDRFactor__packed0.z)
-      / max(packed.a, 1.e-6f), 0.f);
-  color *= GameHDRExposureRatio(CBHDRFactor__packed0);
-  float peak = UseSceneHDR() ? RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS : 1.f;
-  return float4(ExtractGameBloom(color, CBBloomFilter__packed0.w, peak), 1.f);
+  float4 source = tex2D(SSPoint__tBaseMap, texcoord);
+  float3 color = DecodeGameSRGB(source.rgb) / max(source.a, 1.e-20f);
+  color *= CBHDRFactor__packed0.w * CBHDRFactor__packed0.z;
+  float maximum = max(color.r, max(color.g, color.b));
+  float excess = max(maximum - CBBloomFilter__packed0.w, 0.f);
+  // Preserve the native threshold and RGB ratios while retaining HDR energy.
+  float intensity = UseSceneHDR() ? excess : min(excess, 1.f);
+  color *= intensity / max(maximum, 1.e-20f);
+  return float4(EncodeGameSRGB(color), 1.f);
 }

@@ -179,6 +179,19 @@ renodx::utils::settings::Settings settings = {
         .is_enabled = &IsCustomToneMapper,
     },
 
+    new renodx::utils::settings::Setting{
+        .key = "GammaCorrection",
+        .binding = &shader_injection.gamma_correction,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Gamma Correction",
+        .section = "Tone Mapping",
+        .tooltip = "Emulates a display EOTF.",
+        .labels = {"Off", "2.2", "BT.1886"},
+        .is_enabled = &IsCustomToneMapper,
+        .is_visible = []() { return current_settings_mode >= 1.f; },
+    },
+
     // RenoDRT advanced controls
 
     new renodx::utils::settings::Setting{

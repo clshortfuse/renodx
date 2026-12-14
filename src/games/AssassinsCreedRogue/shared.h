@@ -24,6 +24,9 @@
 #define RENODX_TONE_MAP_TYPE_PSYCHOV24       24.f
 #endif
 #define RENODX_TONE_MAP_TYPE_PSYCHOV30       30.f
+#ifndef RENODX_TONE_MAP_TYPE_PRISM
+#define RENODX_TONE_MAP_TYPE_PRISM           31.f
+#endif
 #ifndef RENODX_PSYCHOV24_COMPRESSION
 #define RENODX_PSYCHOV24_COMPRESSION         shader_injection.psychov24_compression
 #endif

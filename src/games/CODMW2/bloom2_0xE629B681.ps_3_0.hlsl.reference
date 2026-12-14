@@ -1,0 +1,2 @@
+// Premultiplied soft particle, verified against MW2's original bytecode.
+#include "particle_hdr.hlsl"

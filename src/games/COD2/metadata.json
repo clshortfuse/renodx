@@ -1,0 +1,27 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "COD2",
+  "title": "Call of Duty 2 (Single-player)",
+  "status": "experimental",
+  "compatibility": "in-progress",
+  "summary": "Single-player HDR scaffold copied from the Call of Duty 4 mod.",
+  "notes": [
+    "Single-player CoD2SP_s.exe scaffold copied from COD4 without COD4 game shaders.",
+    "HDR10 is the default display-proxy output; SDR and scRGB are selectable."
+  ],
+  "deploy": {
+    "architecture": [
+      "x86"
+    ],
+    "game_exe": "CoD2SP_s.exe",
+    "process_name": "CoD2SP_s.exe",
+    "api": "d3d9",
+    "steam_appid": 2630,
+    "reshade_preferred_name": "d3d9.dll",
+    "detection": {
+      "default_install_paths": [
+        "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Call of Duty 2"
+      ]
+    }
+  }
+}

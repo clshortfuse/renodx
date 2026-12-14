@@ -2,7 +2,7 @@
 #define CODWW2_HDR_HLSLI_
 
 #include "./shared.h"
-#include "../../shaders/tonemap/psychov/psychov.hlsl"
+#include "../../shaders/tonemap/psychov/test35.hlsl"
 
 float3 CODWW2SafePositive(float3 color) {
   return clamp(renodx::math::ZeroNaN(color), 0.f, 100000000.f);
@@ -60,34 +60,39 @@ float CODWW2ShoulderKnee() {
 }
 
 float3 CODWW2MapShoulder(float3 color, float knee) {
-  // Reserve the native range below the knee. Translate each mapper's 0.18
-  // anchor to the knee so switching mappers does not compress midtones again.
-  float peak_relative = max(RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.f) - knee + 0.18f, 0.180001f);
+  // Scale uniformly by 0.18 / knee so each mapper's 0.18 anchor sits at the
+  // knee while preserving exact RGB ratios (hue/chroma) and signed BT.709 WCG.
+  float scale = 0.18f / max(knee, 0.0001f);
+  float peak_total = max(RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.f), knee + 0.000001f);
+  float peak_scaled = max(peak_total * scale, 0.180001f);
+  float3 scaled = color * scale;
+  float3 mapped;
   if (RENODX_TONE_MAP_TYPE == CODWW2_TONE_MAP_TYPE_PSYCHOV30) {
-    return renodx::tonemap::psychov::psychotm_test30(
-        color, peak_relative, 1.f, 1.f, 1.f, 1.f,
+    mapped = renodx::tonemap::psychov::psychotm_test35(
+        scaled, peak_scaled, 1.f, 1.f, 1.f, 1.f,
         RENODX_PSYCHOV30_PURITY_SCALE, 1.f, 100.f, 1.f, 1.f, 0,
         max(RENODX_PSYCHOV30_CONE_RESPONSE, 0.0001f), 0.18f.xxx, 0.18f.xxx,
         RENODX_PSYCHOV30_GAMUT_COMPRESSION,
         RENODX_PSYCHOV30_GAMUT_TARGET >= 0.5f ? 1 : 0, 1.f,
         RENODX_PSYCHOV30_COMPRESSION);
+  } else if (RENODX_TONE_MAP_TYPE == CODWW2_TONE_MAP_TYPE_PRISM) {
+    mapped = CODWW2SafePositive(prism(CODWW2SafePositive(scaled), peak_scaled));
+  } else {
+    renodx::draw::Config config = renodx::draw::BuildConfig();
+    config.peak_white_nits = peak_scaled * RENODX_DIFFUSE_WHITE_NITS;
+    config.reno_drt_tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::REINHARD;
+    // Shared grading has already run, once, for all three mappers.
+    config.tone_map_exposure = 1.f;
+    config.tone_map_highlights = 1.f;
+    config.tone_map_shadows = 1.f;
+    config.tone_map_contrast = 1.f;
+    config.tone_map_saturation = 1.f;
+    config.tone_map_highlight_saturation = 1.f;
+    config.tone_map_blowout = 0.f;
+    config.tone_map_flare = 0.f;
+    mapped = renodx::draw::ToneMapPass(scaled, config);
   }
-  if (RENODX_TONE_MAP_TYPE == CODWW2_TONE_MAP_TYPE_PRISM) {
-    return prism(color, peak_relative);
-  }
-  renodx::draw::Config config = renodx::draw::BuildConfig();
-  config.peak_white_nits = peak_relative * RENODX_DIFFUSE_WHITE_NITS;
-  config.reno_drt_tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::REINHARD;
-  // Shared grading has already run, once, for all three mappers.
-  config.tone_map_exposure = 1.f;
-  config.tone_map_highlights = 1.f;
-  config.tone_map_shadows = 1.f;
-  config.tone_map_contrast = 1.f;
-  config.tone_map_saturation = 1.f;
-  config.tone_map_highlight_saturation = 1.f;
-  config.tone_map_blowout = 0.f;
-  config.tone_map_flare = 0.f;
-  return renodx::draw::ToneMapPass(color, config);
+  return renodx::math::ZeroNaN(mapped) / scale;
 }
 
 float3 CODWW2SampleLUTNits(Texture3D<float4> lut, SamplerState lut_sampler,
@@ -170,15 +175,22 @@ float3 CODWW2MapHDR(float3 source_bt2020, float3 native_pq,
   relative = renodx::color::grade::config::ApplyUserColorGrading(relative, grade);
 
   float knee = CODWW2ShoulderKnee();
-  if (RENODX_TONE_MAP_TYPE != CODWW2_TONE_MAP_TYPE_PSYCHOV30 && RENODX_TONE_MAP_PER_CHANNEL == 0.f) {
-    float y = max(renodx::color::y::from::BT709(relative), 0.f);
-    if (y > knee) {
-      float mapped_y = CODWW2MapShoulder((y - knee + 0.18f).xxx, knee).x;
-      relative *= (knee + max(mapped_y - 0.18f, 0.f)) / y;
+  if (RENODX_TONE_MAP_TYPE == CODWW2_TONE_MAP_TYPE_PSYCHOV30) {
+    float peak_total = max(RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.f), 1.f);
+    relative = renodx::math::ZeroNaN(renodx::tonemap::psychov::psychotm_test35(
+        relative, peak_total, 1.f, 1.f, 1.f, 1.f,
+        RENODX_PSYCHOV30_PURITY_SCALE, 1.f, 100.f, 1.f, 1.f, 0,
+        max(RENODX_PSYCHOV30_CONE_RESPONSE, 0.0001f), 0.18f.xxx, 0.18f.xxx,
+        RENODX_PSYCHOV30_GAMUT_COMPRESSION,
+        RENODX_PSYCHOV30_GAMUT_TARGET >= 0.5f ? 1 : 0, 1.f,
+        RENODX_PSYCHOV30_COMPRESSION));
+  } else {
+    float drive = max(renodx::color::y::from::BT709(relative), CODWW2Max3(relative));
+    if (drive > knee * 0.8f) {
+      float3 mapped = CODWW2MapShoulder(relative, knee);
+      float blend = smoothstep(knee * 0.8f, knee, drive);
+      relative = lerp(relative, mapped, blend);
     }
-  } else if (CODWW2Max3(relative) > knee) {
-    float3 above_knee = max(relative - knee, 0.f);
-    relative = min(relative, knee) + max(CODWW2MapShoulder(above_knee + 0.18f, knee) - 0.18f, 0.f);
   }
 
   // Chroma controls use absolute luminance (100-nit library normalization).

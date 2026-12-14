@@ -95,7 +95,7 @@ struct ShaderInjectData {
 
   // HDR inverse-tonemap boost. Keep this final row 16-byte aligned for the
   // injected constant buffer; reserved fields are intentionally unused.
-  float hdr_boost;
+  float custom_taa_active;
   float reserved_hdr_boost_1;
   float reserved_hdr_boost_2;
   float reserved_hdr_boost_3;
@@ -130,10 +130,14 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_TONE_MAP_HIGHLIGHT_SATURATION    shader_injection.tone_map_highlight_saturation
 #define RENODX_TONE_MAP_BLOWOUT                 shader_injection.tone_map_blowout
 #define RENODX_TONE_MAP_FLARE                   shader_injection.tone_map_flare
-#define CUSTOM_HDR_BOOST                        shader_injection.hdr_boost
+#define CUSTOM_TAA_ACTIVE                       shader_injection.custom_taa_active
 
 #ifndef RENODX_TONE_MAP_TYPE_PSYCHOV35
 #define RENODX_TONE_MAP_TYPE_PSYCHOV35 24.f
+#endif
+
+#ifndef RENODX_TONE_MAP_TYPE_PRISM
+#define RENODX_TONE_MAP_TYPE_PRISM 31.f
 #endif
 
 #ifndef RENODX_PSYCHOV35_COMPRESSION

@@ -50,6 +50,7 @@ float current_settings_mode = 0;
 constexpr float TONE_MAP_TYPE_VANILLA = 0.f;
 constexpr float TONE_MAP_TYPE_RENODRT = 3.f;
 constexpr float TONE_MAP_TYPE_PRISM = 4.f;
+constexpr float TONE_MAP_TYPE_PSYCHOV35 = 35.f;
 
 inline bool IsCustomToneMapperEnabled() {
   return shader_injection.tone_map_type != TONE_MAP_TYPE_VANILLA;
@@ -57,6 +58,10 @@ inline bool IsCustomToneMapperEnabled() {
 
 inline bool IsRenoDRTEnabled() {
   return shader_injection.tone_map_type == TONE_MAP_TYPE_RENODRT;
+}
+
+inline bool IsPsychoV35Enabled() {
+  return shader_injection.tone_map_type == TONE_MAP_TYPE_PSYCHOV35;
 }
 
 inline bool IsEnergyConservingBloomEnabled() {
@@ -83,10 +88,11 @@ renodx::utils::settings::Settings settings = {
         .label = "Tone Mapper",
         .section = "Tone Mapping",
         .tooltip = "Sets the tone mapper type",
-        .labels = {"Vanilla", "RenoDRT", "Prism"},
+        .labels = {"Vanilla", "RenoDRT", "PsychoV35", "PrismTM"},
         .parse = [](float value) {
           if (value < 0.5f) return TONE_MAP_TYPE_VANILLA;
           if (value < 1.5f) return TONE_MAP_TYPE_RENODRT;
+          if (value < 2.5f) return TONE_MAP_TYPE_PSYCHOV35;
           return TONE_MAP_TYPE_PRISM;
         },
         .is_visible = []() { return current_settings_mode >= 1; },
@@ -298,8 +304,75 @@ renodx::utils::settings::Settings settings = {
         .section = "Color Grading",
         .tooltip = "Flare/Glare Compensation",
         .max = 100.f,
-        .is_enabled = []() { return IsRenoDRTEnabled(); },
+        .is_enabled = []() { return IsCustomToneMapperEnabled(); },
         .parse = [](float value) { return value * 0.02f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PsychoV35Compression",
+        .binding = &shader_injection.psychov24_compression,
+        .default_value = 0.f,
+        .label = "PsychoV35 Compression",
+        .section = "Color Grading",
+        .tooltip = "PsychoV35 shoulder curve. 0 = auto compression, 50 = 1.00, 100 = 2.00.",
+        .min = 0.f,
+        .max = 400.f,
+        .format = "%.2f",
+        .is_enabled = []() { return IsPsychoV35Enabled(); },
+        .parse = [](float value) { return value * 0.02f; },
+        .is_visible = []() { return current_settings_mode >= 1; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PsychoV35ConeResponse",
+        .binding = &shader_injection.psychov24_cone_response,
+        .default_value = 50.f,
+        .label = "PsychoV35 Cone Response",
+        .section = "Color Grading",
+        .tooltip = "Scales PsychoV35 cone response. 50 = 1.00 neutral.",
+        .min = 0.5f,
+        .max = 100.f,
+        .format = "%.2f",
+        .is_enabled = []() { return IsPsychoV35Enabled(); },
+        .parse = [](float value) { return value * 0.02f; },
+        .is_visible = []() { return current_settings_mode >= 1; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PsychoV35Purity",
+        .binding = &shader_injection.psychov24_highlight_saturation,
+        .default_value = 100.f,
+        .label = "PsychoV35 Purity",
+        .section = "Color Grading",
+        .tooltip = "Controls PsychoV35 adaptation-relative LMS purity. 100% = neutral.",
+        .min = 0.f,
+        .max = 200.f,
+        .format = "%.0f%%",
+        .is_enabled = []() { return IsPsychoV35Enabled(); },
+        .parse = [](float value) { return value * 0.01f; },
+        .is_visible = []() { return current_settings_mode >= 1; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PsychoV35GamutCompression",
+        .binding = &shader_injection.psychov24_gamut_compression,
+        .default_value = 100.f,
+        .label = "PsychoV35 Gamut Compression",
+        .section = "Color Grading",
+        .tooltip = "PsychoV35 gamut compression strength.",
+        .min = 0.f,
+        .max = 100.f,
+        .format = "%.0f%%",
+        .is_enabled = []() { return IsPsychoV35Enabled(); },
+        .parse = [](float value) { return value * 0.01f; },
+        .is_visible = []() { return current_settings_mode >= 2; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PsychoV35GamutMode",
+        .binding = &shader_injection.psychov24_gamut_mode,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "PsychoV35 Gamut Mode",
+        .section = "Color Grading",
+        .labels = {"BT709", "BT2020"},
+        .is_enabled = []() { return IsPsychoV35Enabled(); },
+        .is_visible = []() { return current_settings_mode >= 2; },
     },
     // Prism uses the supplied fixed curve/matrices; general color controls apply.
     new renodx::utils::settings::Setting{

@@ -42,16 +42,15 @@ void main(float4 position : SV_POSITION0, float2 uv : TEXCOORD0, out float4 outp
   bool hdr = GhostsUseHDR();
   float adaptation = GhostsSafeDivide(cb2[25].x, abs(t4.SampleLevel(s4_s, uv, 0.f).x));
   float weight = saturate(GhostsFiniteSigned(cb2[3].w * (adaptation - cb2[0].w)));
-  float3 scene = GhostsSafeColor(source.rgb);
-  float3 color = hdr ? GhostsExtendedAdaptive(GhostsPreControls(scene), weight) : saturate(GhostsAdaptiveCurve(scene, weight));
-  float scale = hdr ? GhostsLUTScale(color) : 1.f;
-  float3 proxy = color * scale;
-  float3 graded = t5.Sample(s5_s, saturate(proxy) * 0.96875f + 0.015625f).rgb;
+  float3 scene = hdr ? GhostsPreControls(GhostsSafeColor(source.rgb)) : GhostsSafeColor(source.rgb);
+  float3 sdr = saturate(GhostsAdaptiveCurve(scene, weight));
+  float3 graded = t5.Sample(s5_s, sdr * 0.96875f + 0.015625f).rgb;
   if (!hdr) {
     // Preserve the original LUT output, then apply RenoDX's scene/UI scaling.
     output.rgb = GhostsRenderEncodedOutput(graded);
     return;
   }
-  color = GhostsRestoreGrade(proxy, graded, scale);
+  float3 hdr_curve = GhostsExtendedAdaptive(scene, weight);
+  float3 color = GhostsUpgradeGrade(hdr_curve, sdr, graded);
   output.rgb = GhostsEncodeOutput(GhostsDisplayMap(color));
 }

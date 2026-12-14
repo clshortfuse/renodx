@@ -117,7 +117,7 @@ renodx::utils::settings::Settings settings = {
         .labels = {
             "Vanilla",
             "RenoDRT",
-            "PsychoV30",
+            "PsychoV35",
             "PrismTM",
         },
 
@@ -609,7 +609,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 100.f,
 
         .label = "Purity",
-        .section = "PsychoV30",
+        .section = "PsychoV35",
 
         .tooltip =
             "Feeds PsychoV30's original purity_scale parameter.",
@@ -640,7 +640,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 50.f,
 
         .label = "Cone Response",
-        .section = "PsychoV30",
+        .section = "PsychoV35",
 
         .tooltip =
             "Feeds PsychoV30's original cone_response_exponent parameter.",
@@ -667,7 +667,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 100.f,
 
         .label = "Gamut Compression",
-        .section = "PsychoV30",
+        .section = "PsychoV35",
 
         .tooltip =
             "Feeds PsychoV30's original gamut_compression parameter.",
@@ -702,7 +702,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 1.f,
 
         .label = "Gamut Target",
-        .section = "PsychoV30",
+        .section = "PsychoV35",
 
         .tooltip =
             "Selects PsychoV30's existing gamut_compression_mode argument. "
@@ -730,7 +730,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 1.f,
 
         .label = "Compression",
-        .section = "PsychoV30",
+        .section = "PsychoV35",
 
         .tooltip =
             "Feeds PsychoV30's original compression parameter. "

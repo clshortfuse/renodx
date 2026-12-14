@@ -2,7 +2,23 @@
 #define SRC_GAMES_GEARSOFWARREDUX_COMMON_HLSL_
 
 #include "./shared.h"
-#include "../../shaders/tonemap/psychov/psychov.hlsl"
+
+float GearsPsychoFXCSafeAbs(float v) { uint b = asuint(v); b ^= (b >> 31u) << 31u; return asfloat(b); }
+float2 GearsPsychoFXCSafeAbs(float2 v) { uint2 b = asuint(v); b ^= (b >> 31u) << 31u; return asfloat(b); }
+float3 GearsPsychoFXCSafeAbs(float3 v) { uint3 b = asuint(v); b ^= (b >> 31u) << 31u; return asfloat(b); }
+float4 GearsPsychoFXCSafeAbs(float4 v) { uint4 b = asuint(v); b ^= (b >> 31u) << 31u; return asfloat(b); }
+int GearsPsychoFXCSafeAbs(int v) { int s = v >> 31; return (v ^ s) - s; }
+int2 GearsPsychoFXCSafeAbs(int2 v) { int2 s = v >> 31; return (v ^ s) - s; }
+int3 GearsPsychoFXCSafeAbs(int3 v) { int3 s = v >> 31; return (v ^ s) - s; }
+int4 GearsPsychoFXCSafeAbs(int4 v) { int4 s = v >> 31; return (v ^ s) - s; }
+uint GearsPsychoFXCSafeAbs(uint v) { return v; }
+uint2 GearsPsychoFXCSafeAbs(uint2 v) { return v; }
+uint3 GearsPsychoFXCSafeAbs(uint3 v) { return v; }
+uint4 GearsPsychoFXCSafeAbs(uint4 v) { return v; }
+
+#define abs GearsPsychoFXCSafeAbs
+#include "../../shaders/tonemap/psychov/test35.hlsl"
+#undef abs
 #include "./prismTM.hlsl"
 
 // The game applies its grade and gamma before this call. Both SDR clamps are
@@ -11,30 +27,29 @@ float3 GearsToneMap(float3 linear_color) {
   // One shared grade, as in CODWW2. The mappers receive the same signal;
   // Psycho's cone response remains independent of the grading sliders.
   float3 mapped = renodx::color::grade::UserColorGrading(
-      linear_color, RENODX_TONE_MAP_EXPOSURE, RENODX_TONE_MAP_HIGHLIGHTS,
+      max(linear_color, 0.f), RENODX_TONE_MAP_EXPOSURE, RENODX_TONE_MAP_HIGHLIGHTS,
       RENODX_TONE_MAP_SHADOWS, RENODX_TONE_MAP_CONTRAST,
       RENODX_TONE_MAP_SATURATION, 0.f, 0.f);
   [branch]
   if (RENODX_TONE_MAP_TYPE == GEARS_TONE_MAP_VANILLA) return mapped;
-  float peak = RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS;
+  float peak = max(RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.f), 1.f);
   [branch]
-  if (RENODX_TONE_MAP_TYPE == GEARS_TONE_MAP_SIMPLE) {
-    // Preserve the authored SDR range and hue; only roll off bright highlights.
-    // One max-channel shoulder avoids per-channel perceptual color processing.
-    float maximum = max(max(mapped.r, mapped.g), mapped.b);
-    float knee = min(1.f, peak * 0.5f);
-    float shoulder = max(maximum - knee, 0.f);
-    float compressed = knee + shoulder / (1.f + shoulder / (peak - knee));
-    mapped *= maximum > knee ? compressed / maximum : 1.f;
-  } else if (RENODX_TONE_MAP_TYPE == GEARS_TONE_MAP_PSYCHOV30) {
-    mapped = renodx::tonemap::psychov::psychotm_test30(
-        mapped, peak, 1.f, 1.f, 1.f, 1.f, 1.f,
+  if (RENODX_TONE_MAP_TYPE == GEARS_TONE_MAP_PSYCHOV35) {
+    float3 psycho_input = max(mapped, 0.f);
+    float purity = (shader_injection.psychov_purity > 0.f) ? shader_injection.psychov_purity : 1.f;
+    mapped = renodx::tonemap::psychov::psychotm_test35(
+        psycho_input, peak, 1.f, 1.f, 1.f, 1.f, purity,
         1.f, 100.f, 1.f, 1.f, 0,
-        shader_injection.psychov_cone_response, 0.18f, 0.18f,
+        max(shader_injection.psychov_cone_response, 1.e-4f), 0.18f.xxx, 0.18f.xxx,
         shader_injection.psychov_gamut_compression, 1, 1.f,
-        shader_injection.psychov_compression);
+        shader_injection.psychov_compression,
+        renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
+        false, false, 3, 2.f);
+    if (!all(isfinite(mapped))) {
+      mapped = psycho_input / (1.f + max(psycho_input.r, max(psycho_input.g, psycho_input.b)) / peak);
+    }
   } else if (RENODX_TONE_MAP_TYPE == GEARS_TONE_MAP_PRISM) {
-    mapped = prism(mapped, peak);
+    mapped = max(prism(max(mapped, 0.f), peak), 0.f);
   } else {
     renodx::draw::Config config = renodx::draw::BuildConfig();
     config.tone_map_type = GEARS_TONE_MAP_RENODRT;
@@ -53,7 +68,7 @@ float3 GearsToneMap(float3 linear_color) {
     config.tone_map_working_color_space = renodx::color::convert::COLOR_SPACE_AP1;
     config.tone_map_hue_correction = 0.f;
     config.tone_map_clamp_peak = renodx::color::convert::COLOR_SPACE_AP1;
-    mapped = renodx::draw::ToneMapPass(mapped, config);
+    mapped = renodx::draw::ToneMapPass(max(mapped, 0.f), config);
   }
   [branch]
   if (RENODX_TONE_MAP_BLOWOUT != 0.f || RENODX_TONE_MAP_HIGHLIGHT_SATURATION != 1.f) {

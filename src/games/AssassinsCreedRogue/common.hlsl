@@ -134,7 +134,6 @@ float3 PreTonemapSliders(float3 untonemapped) {
   config.highlights = RENODX_TONE_MAP_HIGHLIGHTS;
 
   untonemapped = ApplyPerChannelBlowoutHueShift(untonemapped);
-  untonemapped = HDRBoost(untonemapped, CUSTOM_HDR_BOOST);
 
   float y = renodx::color::y::from::BT709(untonemapped);
   return ApplyExposureContrastFlareHighlightsShadowsByLuminance(untonemapped, y, config);
@@ -143,7 +142,6 @@ float3 PreTonemapSliders(float3 untonemapped) {
 float3 PostTonemapSliders(float3 hdr_color) {
   renodx::color::grade::Config config = renodx::color::grade::config::Create();
   config.saturation = RENODX_TONE_MAP_SATURATION;
-  config.blowout = RENODX_TONE_MAP_HIGHLIGHT_SATURATION;
   config.dechroma = RENODX_TONE_MAP_BLOWOUT;
   config.blowout = -1.f * (RENODX_TONE_MAP_HIGHLIGHT_SATURATION - 1.f);
 

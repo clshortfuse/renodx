@@ -27,6 +27,7 @@ Scope: `src/games/{gamename}` folders.
 
 ## Verification
 
+- Always check the RenoDX DevKit MCP (`renodx_list_connections`, `renodx_connect`, `devkit_status`, snapshots, draws, shaders, resources) first when investigating runtime behavior, clamping shaders, or resource/output state in a running game.
 - Include concise manual verification steps in the mod README or PR description.
 - State the addon target to build, generated files to inspect, and runtime steps needed in the game.
 - Automated tests are usually impractical for game mods; prefer exact build and runtime checks.

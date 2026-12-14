@@ -17,6 +17,10 @@
 #define RENODX_TONE_MAP_TYPE_PSYCHOV30 30.0f
 #endif
 
+#ifndef RENODX_TONE_MAP_TYPE_PRISM
+#define RENODX_TONE_MAP_TYPE_PRISM 31.0f
+#endif
+
 // 0.0 = automatic compression.
 #ifndef RENODX_PSYCHOV30_COMPRESSION
 #define RENODX_PSYCHOV30_COMPRESSION 0.0f
@@ -42,8 +46,25 @@
 #endif
 
 #if RENODX_USE_PSYCHOV30
-#include "../../shaders/tonemap/psychov/test30.hlsl"
+#include "../../shaders/tonemap/psychov/test35.hlsl"
 #endif
+
+float reinhardPiecewiseSmooth(float x, float peak, float anchor) {
+  x = max(x, 0.f);
+  if (x <= anchor) return x;
+  float range = max(peak - anchor, 1e-6f);
+  float t = (x - anchor) / range;
+  float s = exp(-0.01f / max(t * t, 1e-12f));
+  return min(anchor + range * (t / (1.f + t * s)), peak);
+}
+
+float3 reinhardPiecewiseSmooth(float3 color, float peak, float anchor) {
+  return float3(reinhardPiecewiseSmooth(color.r, peak, anchor),
+                reinhardPiecewiseSmooth(color.g, peak, anchor),
+                reinhardPiecewiseSmooth(color.b, peak, anchor));
+}
+
+#include "./prismTM.hlsl"
 
 
 // ============================================================================
@@ -867,19 +888,25 @@ bool IsPsychoV30Mode()
 }
 
 
+bool IsPrismMode()
+{
+    return abs(
+        RENODX_TONE_MAP_TYPE
+        - RENODX_TONE_MAP_TYPE_PRISM
+    ) < 0.5f;
+}
+
+
 // ============================================================================
-// PsychoV30 tonemapper
+// PsychoV35 & PrismTM tonemappers
 // ============================================================================
 
-float3 ApplyPsychoV30Tonemap(float3 linearColor)
+float3 ApplyPsychoV35Tonemap(float3 linearColor)
 {
     linearColor =
         SafePositive(linearColor);
 
 #if RENODX_USE_PSYCHOV30
-
-    float sourceLuminance =
-        renodx::color::y::from::BT709(linearColor);
 
     float peakValue = max(
         RENODX_PEAK_WHITE_NITS
@@ -896,87 +923,49 @@ float3 ApplyPsychoV30Tonemap(float3 linearColor)
         : 0;
 
     linearColor =
-        renodx::tonemap::psychov::psychotm_test30(
+        renodx::tonemap::psychov::psychotm_test35(
             linearColor,
-
-            // Display peak relative to diffuse white.
             peakValue,
-
-            // Standard grading controls are applied by the common pre/post
-            // stages. Keep them neutral here to prevent double-processing.
-            1.0f,  // exposure
-            1.0f,  // highlights
-            1.0f,  // shadows
-            1.0f,  // contrast
+            1.0f,
+            1.0f,
+            1.0f,
+            1.0f,
             RENODX_PSYCHOV30_PURITY,
-
-            // V30 retains these positional arguments for compatibility.
-            1.0f,                            // bleaching_intensity placeholder
-            100.0f,                          // clip_point placeholder
-            1.0f,                            // hue_restore placeholder
-            1.0f,                            // encoded_response_power placeholder
-            0,                               // white_curve_mode placeholder
-
-            RENODX_PSYCHOV30_CONE_RESPONSE,
-
-            0.18f.xxx,                       // current adaptation anchor
-            0.18f.xxx,                       // desired adaptation anchor
-
+            1.0f,
+            100.0f,
+            1.0f,
+            1.0f,
+            0,
+            max(RENODX_PSYCHOV30_CONE_RESPONSE, 1e-4f),
+            0.18f.xxx,
+            0.18f.xxx,
             RENODX_PSYCHOV30_GAMUT_COMPRESSION,
             gamutMode,
-
-            1.0f,                            // adaptive_normalization placeholder
-            RENODX_PSYCHOV30_COMPRESSION
-        );
-
-    if (sourceLuminance > 1.0f)
-    {
-        // V30's default neutral shoulder approaches peak asymptotically. Match
-        // its highlight gain to BO1's finite-white RenoDRT reference instead of
-        // raising exposure. Calibrate against neutral/default V30 so the live
-        // compression, cone-response, and purity controls retain their effect.
-        float neutralPsychoLuminance =
-            renodx::tonemap::psychov::psycho30_FiniteEndpoint(
-                sourceLuminance,
-                RENODX_COMMON_MID_GRAY,
-                peakValue,
-                renodx::tonemap::psychov::psycho30_AutoCompressionPower(
-                    RENODX_COMMON_MID_GRAY,
-                    peakValue
-                )
-            );
-
-        float neutralRenoLuminance =
-            renodx::tonemap::HermiteSplineLuminanceRolloff(
-                sourceLuminance,
-                peakValue,
-                max(RENODX_COMMON_WHITE_CLIP, peakValue + 0.000001f)
-            );
-
-        // Fade in between one and four times diffuse white. Shadows, midgray,
-        // and diffuse white retain the original PsychoV30 response.
-        float highlightWeight =
-            SmoothCubic01(saturate((sourceLuminance - 1.0f) / 3.0f));
-
-        linearColor *= lerp(
             1.0f,
-            max(neutralRenoLuminance / max(neutralPsychoLuminance, 0.000001f), 1.0f),
-            highlightWeight
+            RENODX_PSYCHOV30_COMPRESSION,
+            renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
+            false,
+            false,
+            3,
+            2.0f
         );
-
-        // Keep the selected target gamut's brightest channel within the user
-        // peak, including manual compression/cone settings. Uniform RGB scaling
-        // preserves hue; SDR color matching still runs after this mapper.
-        float3 targetColor = linearColor;
-        if (gamutMode != 0)
-        {
-            targetColor = renodx::color::bt2020::from::BT709(linearColor);
-        }
-        linearColor *= min(peakValue / max(MaxRGB(targetColor), 0.000001f), 1.0f);
-    }
 
 #endif
 
+    return SafePositive(linearColor);
+}
+
+
+float3 ApplyPrismTonemap(float3 linearColor)
+{
+    linearColor = SafePositive(linearColor);
+    float peakValue = max(
+        RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.0f),
+        1.0f
+    );
+    linearColor = max(prism(linearColor, peakValue), 0.0f);
+    // Keep RGB ratios while containing Prism's outset within the target peak.
+    linearColor *= min(1.0f, peakValue / max(MaxRGB(linearColor), 1e-6f));
     return SafePositive(linearColor);
 }
 
@@ -992,9 +981,14 @@ float3 ApplyRenoDXTonemap(float3 linearColor)
 
     if (IsPsychoV30Mode())
     {
-        // PsychoV30 retains its own display mapping and gamut model, while the
-        // common pre/post grading stages surround it.
-        return ApplyPsychoV30Tonemap(
+        return ApplyPsychoV35Tonemap(
+            linearColor
+        );
+    }
+
+    if (IsPrismMode())
+    {
+        return ApplyPrismTonemap(
             linearColor
         );
     }

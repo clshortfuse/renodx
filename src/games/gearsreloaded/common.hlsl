@@ -97,14 +97,18 @@ float3 GearsReloadedToneMapPass(float3 untonemapped, float4 overlay,
     float3 psycho_input = max(mapped, 0.f);
     mapped = renodx::tonemap::psychov::psychotm_test35(psycho_input, peak,
         1.f, 1.f, 1.f, 1.f, RENODX_PSYCHOV35_PURITY_SCALE, 1.f, 100.f, 1.f, 1.f, 0,
-        max(RENODX_PSYCHOV35_CONE_RESPONSE, 1.e-4f), 0.18f, 0.18f,
+        max(RENODX_PSYCHOV35_CONE_RESPONSE, 1.e-4f), 0.18f.xxx, 0.18f.xxx,
         RENODX_PSYCHOV35_GAMUT_COMPRESSION, (int)RENODX_PSYCHOV35_GAMUT_TARGET,
-        1.f, RENODX_PSYCHOV35_COMPRESSION);
+        1.f, RENODX_PSYCHOV35_COMPRESSION,
+        renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
+        false, false, 3, 2.f);
     if (!all(isfinite(mapped))) {
       mapped = psycho_input / (1.f + max(psycho_input.r, max(psycho_input.g, psycho_input.b)) / peak);
     }
   } else if (RENODX_TONE_MAP_TYPE == GEARSRELOADED_TONE_MAP_TYPE_PRISM) {
-    mapped = prism(mapped, peak);
+    mapped = max(prism(max(mapped, 0.f), peak), 0.f);
+    // Contain Prism outset overshoot while preserving RGB ratios.
+    mapped *= min(1.f, peak / max(max(mapped.r, max(mapped.g, mapped.b)), 1e-6f));
   } else {
     renodx::draw::Config config = renodx::draw::BuildConfig();
     config.tone_map_type = GEARSRELOADED_TONE_MAP_TYPE_RENODRT;
@@ -120,13 +124,20 @@ float3 GearsReloadedToneMapPass(float3 untonemapped, float4 overlay,
     config.tone_map_blowout = 0.f;
     mapped = renodx::draw::ToneMapPass(mapped, config);
   }
-  // The mapper owns highlight luminance; the authored LUT owns chromaticity.
-  // Reconstructing the grade and then mapping it can wash saturated native
-  // highlights toward white, even while the neutral ramp remains matched.
+  // Preserve the authored SDR/native LUT look through paper white (shadows,
+  // midtones, contrast, and artist LUT chromaticity), then smoothly hand off
+  // HDR highlights (> paper white) to the selected RenoDX tonemapper so
+  // RenoDRT, PsychoV35, and PrismTM each own their highlight roll-off & color.
+  float match_low = min(0.75f, peak * 0.25f);
+  float match_high = min(1.75f, peak * 0.55f);
+  float reference_max = max(reference_bt2020.r, max(reference_bt2020.g, reference_bt2020.b));
+  float match_weight = 1.f - smoothstep(match_low, match_high, reference_max);
+
   float reference_luminance = renodx::color::y::from::BT709(reference);
   float mapped_luminance = max(renodx::color::y::from::BT709(mapped), 0.f);
-  if (reference_luminance > 1.e-6f) {
-    mapped = reference * (mapped_luminance / reference_luminance);
+  if (reference_luminance > 1.e-6f && match_weight > 0.f) {
+    float3 chroma_matched = reference * (mapped_luminance / reference_luminance);
+    mapped = lerp(mapped, chroma_matched, match_weight);
   }
   if (RENODX_TONE_MAP_BLOWOUT != 0.f || RENODX_TONE_MAP_HIGHLIGHT_SATURATION != 1.f) {
     mapped = renodx::color::grade::config::ApplyUserColorGrading(mapped,
@@ -134,12 +145,6 @@ float3 GearsReloadedToneMapPass(float3 untonemapped, float4 overlay,
             RENODX_TONE_MAP_BLOWOUT, 0.f, 0.f, renodx::color::grade::config::hue_correction_type::INPUT,
             1.f - RENODX_TONE_MAP_HIGHLIGHT_SATURATION));
   }
-  // Preserve the native reference through paper white; hand highlight range
-  // smoothly to the selected RenoDX mapper. Peak and paper white remain mod-owned.
-  float match_low = min(1.f, peak * 0.25f);
-  float match_high = min(4.f, peak * 0.75f);
-  float reference_max = max(reference_bt2020.r, max(reference_bt2020.g, reference_bt2020.b));
-  float match_weight = 1.f - smoothstep(match_low, match_high, reference_max);
   mapped = lerp(mapped, reference, match_weight);
   if (GEARSRELOADED_SDR_BLACK_MATCH > 0.f) {
     // Limit SDR matching to low luminance. The native HDR reference and

@@ -1,4 +1,6 @@
 #include "./shared.h"
+#include "../../shaders/tonemap/psychov/test35.hlsl"
+#include "./prismTM.hlsl"
 
 #ifndef RENODX_DIFFUSE_WHITE_NITS
 #define RENODX_DIFFUSE_WHITE_NITS 203.0f
@@ -175,7 +177,6 @@ float3 PreTonemapSliders(float3 untonemapped)
 
   untonemapped = max(untonemapped, 0.0f);
   untonemapped = ApplyPerChannelBlowoutHueShift(untonemapped);
-  untonemapped = HDRBoost(untonemapped, CUSTOM_HDR_BOOST);
 
   float y = renodx::color::y::from::BT709(untonemapped);
 
@@ -311,7 +312,7 @@ float3 CustomGradingEnd(float3 ungraded_color, float3 sdr_color, float3 graded_c
 
 bool IsCustomHDRMode() {
   // Type 24 is accepted while testing live shaders with the previous addon.
-  return RENODX_TONE_MAP_TYPE == 3.f || RENODX_TONE_MAP_TYPE == 30.f || RENODX_TONE_MAP_TYPE == 24.f;
+  return RENODX_TONE_MAP_TYPE == 3.f || RENODX_TONE_MAP_TYPE == 30.f || RENODX_TONE_MAP_TYPE == 31.f || RENODX_TONE_MAP_TYPE == 24.f;
 }
 
 float GetWorkingPeak(float peak) {
@@ -334,13 +335,16 @@ float3 MapSceneToDisplay(float3 scene, float peak, float type = -1.f) {
   if (type < 0.f) type = RENODX_TONE_MAP_TYPE;
   peak = GetWorkingPeak(peak);
   if (type == 30.f || type == 24.f) {
-    return renodx::tonemap::psychov::psychotm_test30(
+    return renodx::tonemap::psychov::psychotm_test35(
         scene, peak, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 100.f, 1.f, 1.f, 0,
         ACES_ANCHOR_CONE * max(RENODX_PSYCHOV30_CONE_RESPONSE, 0.01f),
         ACES_ANCHOR_IN.xxx, ACES_ANCHOR_OUT.xxx,
         RENODX_PSYCHOV30_GAMUT_COMPRESSION,
         RENODX_PSYCHOV30_GAMUT_MODE > 0.5f ? 1 : 0,
         1.f, RENODX_PSYCHOV30_COMPRESSION);
+  }
+  if (type == 31.f) {
+    return prism(scene, peak);
   }
   float clip = max(100.f, peak);
   float below = renodx::tonemap::ReinhardScalableExtended(ACES_ANCHOR_IN * 0.999f, clip, peak, 0.f, ACES_ANCHOR_IN, ACES_ANCHOR_OUT);
@@ -353,12 +357,18 @@ float3 MapSceneToDisplay(float3 scene, float peak, float type = -1.f) {
   config.contrast = ACES_ANCHOR_CONE / max(elasticity, 0.000001f);
   config.saturation = 1.f;
   config.dechroma = 0.f;
-  config.hue_correction_strength = 0.f;
+  config.hue_correction_method = RENODX_TONE_MAP_HUE_PROCESSOR;
+  config.hue_correction_strength = RENODX_TONE_MAP_HUE_CORRECTION;
+  if (RENODX_TONE_MAP_HUE_SHIFT > 0.f) {
+    config.hue_correction_type = renodx::tonemap::renodrt::config::hue_correction_type::CUSTOM;
+    config.hue_correction_source = renodx::tonemap::renodrt::NeutralSDR(scene);
+    config.hue_correction_strength = max(RENODX_TONE_MAP_HUE_CORRECTION, RENODX_TONE_MAP_HUE_SHIFT);
+  }
   config.tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::REINHARD;
   config.working_color_space = RENODX_TONE_MAP_WORKING_COLOR_SPACE;
   config.per_channel = RENODX_TONE_MAP_PER_CHANNEL == 1.f;
-  config.clamp_color_space = -1.f;
-  config.clamp_peak = -1.f;
+  config.clamp_color_space = RENODX_TONE_MAP_CLAMP_COLOR_SPACE;
+  config.clamp_peak = RENODX_TONE_MAP_CLAMP_PEAK;
   config.white_clip = clip;
   return renodx::tonemap::renodrt::BT709(scene, config);
 }

@@ -13,6 +13,14 @@
 #define RENODX_TONE_MAP_TYPE_PSYCHOV35 35.0f
 #endif
 
+#ifndef RENODX_TONE_MAP_TYPE_PRISM
+#define RENODX_TONE_MAP_TYPE_PRISM 31.0f
+#endif
+
+#ifndef RENODX_PSYCHOV35_PURITY
+#define RENODX_PSYCHOV35_PURITY 1.0f
+#endif
+
 // 0.0 = automatic compression.
 #ifndef RENODX_PSYCHOV35_COMPRESSION
 #define RENODX_PSYCHOV35_COMPRESSION 0.0f
@@ -117,6 +125,24 @@ uint4 RenoDXPsychoFXCSafeAbs(uint4 value)
 #define abs RenoDXPsychoFXCSafeAbs
 #include "../../shaders/tonemap/psychov/test35.hlsl"
 #undef abs
+
+float reinhardPiecewiseSmooth(float x, float peak, float anchor) {
+    x = max(x, 0.f);
+    if (x <= anchor) return x;
+    float range = max(peak - anchor, 1e-6f);
+    float t = (x - anchor) / range;
+    float s = exp(-0.01f / max(t * t, 1e-12f));
+    return min(anchor + range * (t / (1.f + t * s)), peak);
+}
+
+float3 reinhardPiecewiseSmooth(float3 color, float peak, float anchor) {
+    return float3(
+        reinhardPiecewiseSmooth(color.r, peak, anchor),
+        reinhardPiecewiseSmooth(color.g, peak, anchor),
+        reinhardPiecewiseSmooth(color.b, peak, anchor));
+}
+
+#include "./prismTM.hlsl"
 
 
 // ============================================================================
@@ -928,6 +954,12 @@ bool IsPsychoV35Mode()
 }
 
 
+bool IsPrismMode()
+{
+    return abs(RENODX_TONE_MAP_TYPE - RENODX_TONE_MAP_TYPE_PRISM) < 0.5f;
+}
+
+
 // ============================================================================
 // PsychoV35 tonemapper
 // ============================================================================
@@ -935,34 +967,40 @@ bool IsPsychoV35Mode()
 float3 ApplyPsychoV35Tonemap(float3 linearColor)
 {
     linearColor = SafePositive(linearColor);
-    // Extend only the reconstructed scene highlights, before PsychoV35.
-    float maximum = MaxRGB(linearColor);
-    float excess = max(maximum - 1.f, 0.f);
-    if (maximum > 1.f) {
-        linearColor *= 1.f + excess * excess / maximum;
-    }
-
     float peakValue = max(RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.f), 1.f);
-    // Express the peak in RenderIntermediatePass's input gamma domain.
-    if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_2) {
-        peakValue = renodx::color::correct::GammaSafe(peakValue, true, 2.2f);
-    } else if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_4) {
-        peakValue = renodx::color::correct::GammaSafe(peakValue, true, 2.4f);
-    }
+    float purity = (RENODX_PSYCHOV35_PURITY > 0.f) ? RENODX_PSYCHOV35_PURITY : 1.f;
+
     float3 mapped = renodx::tonemap::psychov::psychotm_test35(
         linearColor, peakValue,
-        1.f, 1.f, 1.f, 1.f, 1.f,  // Grading already surrounds the mapper.
-        1.f, 100.f, 1.f, 1.f, 0,  // Reserved compatibility arguments.
+        1.f, 1.f, 1.f, 1.f, purity,  // Grading already surrounds the mapper.
+        1.f, 100.f, 1.f, 1.f, 0,     // Reserved compatibility arguments.
         max(RENODX_PSYCHOV35_CONE_RESPONSE, 0.01f),
         0.18f.xxx, 0.18f.xxx,
         RENODX_PSYCHOV35_GAMUT_COMPRESSION,
         RENODX_PSYCHOV35_GAMUT_MODE > 0.5f ? 1 : 0,
-        1.f, RENODX_PSYCHOV35_COMPRESSION);
+        1.f, RENODX_PSYCHOV35_COMPRESSION,
+        renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
+        false, false, 3, 2.f);
     // Reject the complete triplet: per-channel NaN cleanup creates colored
     // flashes. Use a finite, hue-preserving scene shoulder for invalid pixels.
     if (any((asuint(mapped) & 0x7F800000u) == 0x7F800000u)) {
         mapped = linearColor / (1.f + MaxRGB(linearColor) / peakValue);
     }
+    return SafePositive(mapped);
+}
+
+
+// ============================================================================
+// PrismTM tonemapper
+// ============================================================================
+
+float3 ApplyPrismTonemap(float3 linearColor)
+{
+    linearColor = SafePositive(linearColor);
+    float peakValue = max(RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.f), 1.f);
+    float3 mapped = SafePositive(prism(linearColor, peakValue));
+    // Prism outset can slightly exceed peak; preserve RGB ratios while containing it.
+    mapped *= min(1.f, peakValue / max(MaxRGB(mapped), 1e-6f));
     return SafePositive(mapped);
 }
 
@@ -981,6 +1019,13 @@ float3 ApplyRenoDXTonemap(float3 linearColor)
         // PsychoV35 retains its own display mapping and gamut model, while the
         // common pre/post grading stages surround it.
         return ApplyPsychoV35Tonemap(
+            linearColor
+        );
+    }
+
+    if (IsPrismMode())
+    {
+        return ApplyPrismTonemap(
             linearColor
         );
     }
@@ -1132,10 +1177,7 @@ float3 ApplyBO2LUTCorrectionHDR(float3 linearColor)
     float3 lutCorrection =
         gradedLinear - shoulderedLinear;
 
-    float lutStrength = max(
-        RENODX_BO2_LUT_STRENGTH,
-        0.0f
-    );
+    float lutStrength = saturate(RENODX_BO2_LUT_STRENGTH * RENODX_COLOR_GRADE_STRENGTH);
 
     float3 correctedNormalized = SafePositive(
         normalizedLinear
@@ -1245,7 +1287,7 @@ void main(
             commonPreTonemapColor
         );
 
-        if (!IsPsychoV35Mode()) {
+        if (!IsPsychoV35Mode() && !IsPrismMode()) {
             toneMappedColor = RestoreHDRHighlights(toneMappedColor, commonPreTonemapColor);
         }
 

@@ -46,9 +46,7 @@
 #ifndef RENODX_PSYCHOV24_GAMUT_HUE_RESTORE
 #define RENODX_PSYCHOV24_GAMUT_HUE_RESTORE 0.0f
 #endif
-#if RENODX_USE_PSYCHOV24
-#include "../../shaders/tonemap/psychov/psychov-24.hlsl"
-#endif
+#include "./display_mapping.hlsli"
 
 
 // ============================================================================
@@ -189,109 +187,9 @@ bool IsPsychoV24Mode()
 // PsychoV24 tonemapper
 // ============================================================================
 
-float3 ApplyPsychoV24Tonemap(float3 linearColor)
-{
-    linearColor =
-        SafePositive(
-            linearColor
-        );
-
-#if RENODX_USE_PSYCHOV24
-
-    float peakValue = max(
-        RENODX_PEAK_WHITE_NITS
-        / max(
-            RENODX_DIFFUSE_WHITE_NITS,
-            1.0f
-        ),
-        1.0f
-    );
-
-    int gamutMode =
-        (RENODX_PSYCHOV24_GAMUT_MODE > 0.5f)
-        ? 1
-        : 0;
-
-    linearColor =
-        renodx::tonemap::psychov::psychotm_test24(
-            linearColor,
-
-            // Display peak relative to diffuse white.
-            peakValue,
-
-            // RenoDX tone-map controls.
-            RENODX_TONE_MAP_EXPOSURE,
-            RENODX_TONE_MAP_HIGHLIGHTS,
-            RENODX_TONE_MAP_SHADOWS,
-            RENODX_TONE_MAP_CONTRAST,
-            RENODX_TONE_MAP_SATURATION,
-
-            // PsychoV24 controls.
-            1.0f,                            // bleaching_intensity
-            100.0f,                          // clip_point
-
-            RENODX_TONE_MAP_HUE_CORRECTION,
-
-            1.0f,                            // adaptation_contrast
-            0,                               // white_curve_mode
-
-            RENODX_PSYCHOV24_CONE_RESPONSE,
-
-            0.18f.xxx,                       // current adaptation anchor
-            0.18f.xxx,                       // desired adaptation anchor
-
-            RENODX_PSYCHOV24_GAMUT_COMPRESSION,
-            gamutMode,
-
-            1.0f,                            // adaptive_normalization
-            RENODX_PSYCHOV24_COMPRESSION,
-            RENODX_PSYCHOV24_HIGHLIGHT_SATURATION, // highlight_saturation
-            RENODX_PSYCHOV24_GAMUT_HUE_RESTORE     // gamut_hue_restore
-        );
-
-#endif
-
-    return SafePositive(
-        linearColor
-    );
-}
-
-
-// ============================================================================
-// RenoDX tonemapping
-// ============================================================================
-
 float3 ApplyRenoDXTonemap(float3 linearColor)
 {
-    linearColor =
-        SafePositive(
-            linearColor
-        );
-
-    if (IsPsychoV24Mode())
-    {
-        return ApplyPsychoV24Tonemap(
-            linearColor
-        );
-    }
-
-    // This is the correct RenoDX configuration path used by the other
-    // working output shaders. There is no Config::Create() API here.
-    renodx::draw::Config config =
-        renodx::draw::BuildConfig();
-
-    config.reno_drt_tone_map_method =
-        renodx::tonemap::renodrt::config::tone_map_method::HERMITE_SPLINE;
-
-    linearColor =
-        renodx::draw::ToneMapPass(
-            linearColor,
-            config
-        );
-
-    return SafePositive(
-        linearColor
-    );
+    return ApplyMW3Tonemap(SafePositive(linearColor));
 }
 
 

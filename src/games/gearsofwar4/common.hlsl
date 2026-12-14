@@ -94,33 +94,33 @@ float3 Gears4ToneMapPass(float3 color, renodx::draw::Config config) {
       0.f);
 
   float peak = config.peak_white_nits / config.diffuse_white_nits;
+  // RenderIntermediatePass applies gamma correction after this mapper.
+  // Invert that operation for the ceiling so both PsychoV35 and PrismTM
+  // reach the requested display peak without scaling diffuse white.
+  if (config.gamma_correction == renodx::draw::GAMMA_CORRECTION_GAMMA_2_2) {
+    peak = renodx::color::correct::GammaSafe(peak, true, 2.2f);
+  } else if (config.gamma_correction == renodx::draw::GAMMA_CORRECTION_GAMMA_2_4) {
+    peak = renodx::color::correct::GammaSafe(peak, true, 2.4f);
+  }
+
+  // Reconstructed legacy grades can leave the positive signal domain.
+  float3 mapper_input = max(color, 0.f);
   [branch]
   if (config.tone_map_type == GEARS4_TONE_MAP_PSYCHOV35) {
-    // RenderIntermediatePass applies gamma correction after this mapper.
-    // Invert that operation for the ceiling so the final LUT reaches the
-    // requested display peak without scaling diffuse white or the whole image.
-    if (config.gamma_correction == renodx::draw::GAMMA_CORRECTION_GAMMA_2_2) {
-      peak = renodx::color::correct::GammaSafe(peak, true, 2.2f);
-    } else if (config.gamma_correction == renodx::draw::GAMMA_CORRECTION_GAMMA_2_4) {
-      peak = renodx::color::correct::GammaSafe(peak, true, 2.4f);
-    }
-    // Reconstructed legacy grades can leave the positive signal domain.
-    // Test35's logarithmic cone response does not repair unsupported inputs.
-    float3 psychov35_input = max(color, 0.f);
     color = renodx::tonemap::psychov::psychotm_test35(
-        psychov35_input, peak, 1.f, 1.f, 1.f, 1.f,
+        mapper_input, peak, 1.f, 1.f, 1.f, 1.f,
         RENODX_PSYCHOV35_PURITY_SCALE, 1.f, 100.f, 1.f, 1.f, 0,
-        RENODX_PSYCHOV35_CONE_RESPONSE, 0.18f, 0.18f,
+        max(RENODX_PSYCHOV35_CONE_RESPONSE, 1.e-4f), 0.18f, 0.18f,
         RENODX_PSYCHOV35_GAMUT_COMPRESSION,
         RENODX_PSYCHOV35_GAMUT_TARGET >= 0.5f ? 1 : 0, 1.f,
         RENODX_PSYCHOV35_COMPRESSION);
-    // Reject the entire invalid triplet before writing the generated LUT;
-    // a single NaN cell can contaminate many interpolated scene pixels.
-    if (any((asuint(color) & 0x7F800000u) == 0x7F800000u)) {
-      color = psychov35_input / (1.f + max(psychov35_input.r, max(psychov35_input.g, psychov35_input.b)) / peak);
-    }
   } else {
-    color = prism(color, peak);
+    color = prism(mapper_input, peak);
+  }
+  // Reject the entire invalid triplet before writing the generated LUT;
+  // a single NaN cell can contaminate many interpolated scene pixels.
+  if (any((asuint(color) & 0x7F800000u) == 0x7F800000u)) {
+    color = mapper_input / (1.f + max(mapper_input.r, max(mapper_input.g, mapper_input.b)) / max(peak, 1e-6f));
   }
 
   [branch]

@@ -71,6 +71,8 @@ float3 Gears5ToneMapPass(float3 untonemapped) {
     renodx::draw::Config config = renodx::draw::BuildConfig();
     config.peak_white_nits = peak_nits;
     config.diffuse_white_nits = paper_white_nits;
+    // Gears5CompositeHDR owns display gamma correction after the carrier decode.
+    config.gamma_correction = renodx::draw::GAMMA_CORRECTION_NONE;
     return renodx::draw::ToneMapPass(untonemapped, config);
   }
 
@@ -89,15 +91,23 @@ float3 Gears5ToneMapPass(float3 untonemapped) {
     mapped = renodx::tonemap::psychov::psychotm_test35(
         graded, peak, 1.f, 1.f, 1.f, 1.f, RENODX_PSYCHOV35_PURITY_SCALE,
         1.f, 100.f, 1.f, 1.f, 0, max(RENODX_PSYCHOV35_CONE_RESPONSE, 1.e-4f),
-        0.18f, 0.18f, RENODX_PSYCHOV35_GAMUT_COMPRESSION,
-        (int)RENODX_PSYCHOV35_GAMUT_TARGET, 1.f, RENODX_PSYCHOV35_COMPRESSION);
+        0.18f.xxx, 0.18f.xxx, RENODX_PSYCHOV35_GAMUT_COMPRESSION,
+        (int)RENODX_PSYCHOV35_GAMUT_TARGET, 1.f, RENODX_PSYCHOV35_COMPRESSION,
+        renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
+        false, false, 3, 2.f);
   } else if (RENODX_TONE_MAP_TYPE == GEARS5_TONE_MAP_TYPE_PRISM) {
-    mapped = prism(graded, peak);
+    mapped = max(prism(graded, peak), 0.f);
+    mapped *= min(1.f, peak / max(max(mapped.r, max(mapped.g, mapped.b)), 1e-6f));
   } else if (RENODX_TONE_MAP_TYPE == GEARS5_TONE_MAP_TYPE_VANILLA_PLUS) {
-    // Leave SDR-range values untouched; roll only HDR highlights toward peak.
+    // Leave SDR-range values untouched; roll HDR highlights toward peak while
+    // preserving highlight hue (luminance roll-off + uniform peak containment).
     if (peak <= 1.f) return saturate(graded);
-    mapped = min(graded, 1.f)
-        + renodx::tonemap::Reinhard(max(graded - 1.f, 0.f), peak - 1.f);
+    float y = renodx::color::y::from::BT709(graded);
+    if (y > 1.f) {
+      float mapped_y = 1.f + renodx::tonemap::Reinhard(y - 1.f, peak - 1.f);
+      mapped = graded * (mapped_y / max(y, 1e-6f));
+    }
+    mapped *= min(1.f, peak / max(max(mapped.r, max(mapped.g, mapped.b)), 1e-6f));
   }
 
   if (!all(isfinite(mapped))) {
@@ -107,11 +117,11 @@ float3 Gears5ToneMapPass(float3 untonemapped) {
 }
 
 // Use the native filmic result as the neutral baseline for the artist grade.
-// This preserves native LUT addressing instead of grading HDR-mapped colors.
+// Preserves Gears 5's UE filmic toe/midtones and native LUT addressing across
+// all HDR tonemappers while each mapper owns the HDR highlight shoulder.
 float3 Gears5ToneMapPass(float3 untonemapped, float3 graded_sdr, float3 neutral_sdr, float3 extended_filmic) {
   return Gears5ToneMapPass(renodx::draw::ComputeUntonemappedGraded(
-      (RENODX_TONE_MAP_TYPE == GEARS5_TONE_MAP_TYPE_VANILLA_PLUS ? extended_filmic : untonemapped),
-      graded_sdr, neutral_sdr, renodx::draw::BuildConfig()));
+      extended_filmic, graded_sdr, neutral_sdr, renodx::draw::BuildConfig()));
 }
 
 float3 Gears5MatchSDR(float3 mapped, float3 reference) {
@@ -129,22 +139,28 @@ float3 Gears5MatchSDR(float3 mapped, float3 reference) {
   return lerp(mapped, matched, weight);
 }
 
-// FinalSceneBuffer and CASBuffer are 10-bit UNORM. Carry peak-relative gamma-2
-// values through them and compensate the native scene composite's 1.05 gain.
+// FinalSceneBuffer and CASBuffer are 10-bit UNORM. Carry PQ-encoded nits
+// through them for superior dark-shadow precision (eliminating gamma-2 shadow
+// banding) and compensate the native scene composite's 1.05 gain.
 float3 Gears5EncodeSceneCarrier(float3 mapped) {
   float peak = GEARS5_HDR_PEAK_NITS / GEARS5_HDR_PAPER_WHITE_NITS;
   mapped = max(mapped, 0.f);
   mapped *= min(1.f, peak / max(max(mapped.r, max(mapped.g, mapped.b)), 1.e-6f));
-  return sqrt(mapped / peak) / 1.05f;
+  return renodx::color::pq::EncodeSafe(mapped * GEARS5_HDR_PAPER_WHITE_NITS, 1.f) / 1.05f;
 }
 
-// Decode the peak-relative carrier and composite the separate SDR UI in
-// linear nits. Both compute and raster output paths use the same PQ encoding.
+// Decode the PQ carrier and composite the separate SDR UI in linear nits.
+// Both compute and raster output paths use the same PQ output encoding.
 float3 Gears5CompositeHDR(float3 scene_carrier, float4 ui) {
-  float3 scene_linear = scene_carrier * scene_carrier * GEARS5_HDR_PEAK_NITS / GEARS5_HDR_PAPER_WHITE_NITS;
-  float3 sdr_part = saturate(scene_linear);
-  scene_linear += renodx::color::correct::GammaSafe(sdr_part, false, 2.2f) - sdr_part;
-  float3 scene_nits = scene_linear * GEARS5_HDR_PAPER_WHITE_NITS;
+  float3 scene_linear = renodx::color::pq::DecodeSafe(max(scene_carrier, 0.f), 1.f)
+      / GEARS5_HDR_PAPER_WHITE_NITS;
+  if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_2) {
+    scene_linear = renodx::color::correct::GammaSafe(scene_linear, false, 2.2f);
+  } else if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_4) {
+    scene_linear = renodx::color::correct::GammaSafe(scene_linear, false, 2.4f);
+  }
+  float3 scene_nits = max(scene_linear, 0.f) * GEARS5_HDR_PAPER_WHITE_NITS;
+  scene_nits *= min(1.f, GEARS5_HDR_PEAK_NITS / max(max(scene_nits.r, max(scene_nits.g, scene_nits.b)), 1.e-6f));
   float3 ui_nits = renodx::color::srgb::Decode(saturate(ui.rgb)) * GEARS5_HDR_UI_NITS;
   float3 composited = lerp(scene_nits, ui_nits, saturate(ui.a));
   float3 bt2020 = max(renodx::color::bt2020::from::BT709(composited), 0.f);

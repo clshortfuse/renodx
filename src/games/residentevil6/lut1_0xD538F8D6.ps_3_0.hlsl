@@ -10,6 +10,6 @@ float4 main(float2 texcoord : TEXCOORD0) : COLOR0 {
   bool hdr = UseSceneHDR();
   float3 color = DecodeGameSRGB(hdr ? base.rgb : saturate(base.rgb));
   float3 graded = ApplyGameColorGrade(color, fColorCorrectMatrix, SSPoint__tColorCorrectTableMap, fColorCorrectColor.w, hdr);
-  float4 output = float4(EncodeGameSRGB(graded), base.a);
-  return hdr ? max(output, 0.f) : saturate(output);
+  if (hdr) return float4(EncodeGameSRGB(CompressGameGamut(graded)), max(base.a, 0.f));
+  return saturate(float4(EncodeGameSRGB(graded), base.a));
 }

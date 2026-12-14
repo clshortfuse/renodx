@@ -328,46 +328,118 @@ void SnapshotExistingRawMouseRegistration() {
   }
 }
 
-bool RegisterRawMouse(HWND hwnd) {
-  if (hwnd == nullptr) return false;
+inline HANDLE g_raw_thread = nullptr;
+inline DWORD g_raw_thread_id = 0u;
+inline HWND g_raw_sink_hwnd = nullptr;
 
-  if (!g_raw_registered.load(std::memory_order_acquire)) {
-    SnapshotExistingRawMouseRegistration();
+LRESULT CALLBACK RawInputSinkWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+  if (msg == WM_INPUT) {
+    alignas(RAWINPUT) std::array<uint8_t, 512u> storage = {};
+    UINT size = static_cast<UINT>(storage.size());
+    const UINT result = GetRawInputData(
+        reinterpret_cast<HRAWINPUT>(lparam),
+        RID_INPUT,
+        storage.data(),
+        &size,
+        sizeof(RAWINPUTHEADER));
+    if (result != static_cast<UINT>(-1) && result >= sizeof(RAWINPUTHEADER)) {
+      const auto* raw = reinterpret_cast<const RAWINPUT*>(storage.data());
+      if (raw->header.dwType == RIM_TYPEMOUSE
+          && (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u) {
+        if (raw->data.mouse.lLastX != 0) {
+          g_raw_total_x.fetch_add(static_cast<int64_t>(raw->data.mouse.lLastX), std::memory_order_relaxed);
+        }
+        if (raw->data.mouse.lLastY != 0) {
+          g_raw_total_y.fetch_add(static_cast<int64_t>(raw->data.mouse.lLastY), std::memory_order_relaxed);
+        }
+      }
+    }
+    return 0;
   }
+  return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+DWORD WINAPI RawInputThreadProc(LPVOID) {
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = &RawInputSinkWndProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"RenoDX.CODWAW.RawInputSink";
+  RegisterClassExW(&wc);
+
+  HWND sink = CreateWindowExW(
+      0u, wc.lpszClassName, L"", 0u, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+  if (sink == nullptr) return 0u;
+  g_raw_sink_hwnd = sink;
 
   RAWINPUTDEVICE mouse = {};
   mouse.usUsagePage = 0x01u;
   mouse.usUsage = 0x02u;
-  // Plutonium registers raw mouse input with INPUTSINK. We intentionally leave
-  // RIDEV_NOLEGACY clear in the RenoDX port so WaW's stock button/wheel/menu
-  // handling remains intact; gameplay movement itself is sourced from WM_INPUT.
   mouse.dwFlags = RIDEV_INPUTSINK;
-  mouse.hwndTarget = hwnd;
-
+  mouse.hwndTarget = sink;
   if (!RegisterRawInputDevices(&mouse, 1u, sizeof(mouse))) {
-    return false;
+    DestroyWindow(sink);
+    g_raw_sink_hwnd = nullptr;
+    return 0u;
   }
 
-  g_registered_hwnd = hwnd;
   g_raw_registered.store(true, std::memory_order_release);
+  MSG msg = {};
+  while (GetMessageW(&msg, nullptr, 0u, 0u) > 0) {
+    DispatchMessageW(&msg);
+  }
+
+  RAWINPUTDEVICE remove = {};
+  remove.usUsagePage = 0x01u;
+  remove.usUsage = 0x02u;
+  remove.dwFlags = RIDEV_REMOVE;
+  remove.hwndTarget = nullptr;
+  RegisterRawInputDevices(&remove, 1u, sizeof(remove));
+
+  DestroyWindow(sink);
+  g_raw_sink_hwnd = nullptr;
+  g_raw_registered.store(false, std::memory_order_release);
+  return 0u;
+}
+
+bool RegisterRawMouse(HWND hwnd) {
+  if (hwnd == nullptr) return false;
+  if (g_raw_thread != nullptr) {
+    g_registered_hwnd = hwnd;
+    return true;
+  }
+
+  SnapshotExistingRawMouseRegistration();
+  g_raw_thread = CreateThread(
+      nullptr,
+      256u * 1024u,
+      &RawInputThreadProc,
+      nullptr,
+      STACK_SIZE_PARAM_IS_A_RESERVATION,
+      &g_raw_thread_id);
+  if (g_raw_thread == nullptr) return false;
+
+  g_registered_hwnd = hwnd;
   return true;
 }
 
 void RestoreRawMouseRegistration() {
-  if (!g_raw_registered.exchange(false, std::memory_order_acq_rel)) return;
+  if (g_raw_thread != nullptr) {
+    if (g_raw_thread_id != 0u) {
+      PostThreadMessageW(g_raw_thread_id, WM_QUIT, 0u, 0u);
+    }
+    WaitForSingleObject(g_raw_thread, 1000u);
+    CloseHandle(g_raw_thread);
+    g_raw_thread = nullptr;
+    g_raw_thread_id = 0u;
+  }
+  g_raw_registered.store(false, std::memory_order_release);
 
   if (g_saved_raw_registration_valid) {
     RegisterRawInputDevices(
         &g_saved_raw_registration,
         1u,
         sizeof(g_saved_raw_registration));
-  } else {
-    RAWINPUTDEVICE remove = {};
-    remove.usUsagePage = 0x01u;
-    remove.usUsage = 0x02u;
-    remove.dwFlags = RIDEV_REMOVE;
-    remove.hwndTarget = nullptr;
-    RegisterRawInputDevices(&remove, 1u, sizeof(remove));
   }
 
   g_registered_hwnd = nullptr;
@@ -663,48 +735,23 @@ bool InstallHooks() {
         g_set_cursor_hook.original);
   }
 
-  const bool peek_message = FindAndPatchMainExeIAT(
-      "user32.dll",
-      "PeekMessageA",
-      reinterpret_cast<void*>(&HookPeekMessageA),
-      g_peek_message_hook);
-  if (peek_message) {
-    g_original_peek_message_a = reinterpret_cast<PeekMessageAFn>(
-        g_peek_message_hook.original);
-  }
-
-  const bool get_message = FindAndPatchMainExeIAT(
-      "user32.dll",
-      "GetMessageA",
-      reinterpret_cast<void*>(&HookGetMessageA),
-      g_get_message_hook);
-  if (get_message) {
-    g_original_get_message_a = reinterpret_cast<GetMessageAFn>(
-        g_get_message_hook.original);
-  }
-
-  const bool complete =
-      got_cursor && set_cursor && peek_message && get_message;
+  const bool complete = got_cursor && set_cursor;
   if (!complete) {
-    RestoreIATHook(g_get_message_hook);
-    RestoreIATHook(g_peek_message_hook);
     RestoreIATHook(g_set_cursor_hook);
     RestoreIATHook(g_get_cursor_hook);
     g_original_get_cursor_pos = nullptr;
     g_original_set_cursor_pos = nullptr;
-    g_original_peek_message_a = nullptr;
-    g_original_get_message_a = nullptr;
 
     if (!g_logged_install_failure.exchange(true, std::memory_order_acq_rel)) {
       LogWarning(
-          "[CoDWaW Raw Input] Could not find all four stock user32 IAT entries (GetCursorPos/SetCursorPos/PeekMessageA/GetMessageA); Raw Input left disabled rather than partially hooking input.");
+          "[CoDWaW Raw Input] Could not find stock user32 IAT entries (GetCursorPos/SetCursorPos); Raw Input left disabled.");
     }
     return false;
   }
 
   g_hooks_installed.store(true, std::memory_order_release);
   LogInfo(
-      "[CoDWaW Raw Input] Hooks installed: WM_INPUT accumulation + native cursor-delta bridge. Legacy buttons/wheel remain handled by WaW.");
+      "[CoDWaW Raw Input] Cursor hooks installed with dedicated HWND_MESSAGE raw-input sink thread.");
   return true;
 }
 
@@ -741,7 +788,7 @@ void Update(HWND hwnd, bool enabled, bool overlay_capturing_mouse) {
           std::memory_order_acq_rel);
 
   if (!enabled || hwnd == nullptr) {
-    if (g_raw_registered.load(std::memory_order_acquire)) {
+    if (g_raw_thread != nullptr) {
       RestoreRawMouseRegistration();
     }
     return;
@@ -749,16 +796,17 @@ void Update(HWND hwnd, bool enabled, bool overlay_capturing_mouse) {
 
   if (!InstallHooks()) return;
 
-  if (!g_raw_registered.load(std::memory_order_acquire)
+  if (g_raw_thread == nullptr
       || previous_hwnd != reinterpret_cast<uintptr_t>(hwnd)
       || g_registered_hwnd != hwnd) {
-    if (g_raw_registered.load(std::memory_order_acquire)) {
-      RestoreRawMouseRegistration();
-    }
-    if (!RegisterRawMouse(hwnd)) {
-      LogWarning(
-          "[CoDWaW Raw Input] RegisterRawInputDevices failed; native mouse path remains active.");
-      return;
+    if (g_raw_thread == nullptr) {
+      if (!RegisterRawMouse(hwnd)) {
+        LogWarning(
+            "[CoDWaW Raw Input] Could not start raw-input sink thread; native mouse path remains active.");
+        return;
+      }
+    } else {
+      g_registered_hwnd = hwnd;
     }
 
     g_raw_total_x.store(0, std::memory_order_relaxed);
@@ -5745,7 +5793,7 @@ renodx::utils::settings::Settings settings = {
         .label = "Tone Mapper",
         .section = "Tone Mapping",
         .tooltip = "Sets the tone mapper type",
-        .labels = {"Vanilla", "RenoDRT", "Psycho", "Pragmap"},
+        .labels = {"Vanilla", "RenoDRT", "PsychoV35", "PrismTM"},
         .parse = [](float value) {
           if (value < 0.5f) return TONE_MAP_TYPE_VANILLA;
           if (value < 1.5f) return TONE_MAP_TYPE_RENODRT;
@@ -5825,7 +5873,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 0.f,
         .label = "HDR Boost",
         .section = "Tone Mapping",
-        .tooltip = "Applies the common.hlsl HDRBoost power curve before RenoDRT, Psycho, or Pragmap. 0 disables it; 20 matches the common.hlsl default power of 0.20. Values above 50 are intentionally unavailable because the original curve can extrapolate above that point.",
+        .tooltip = "Applies the common.hlsl HDRBoost power curve before RenoDRT, PsychoV35, or PrismTM. 0 disables it; 20 matches the common.hlsl default power of 0.20. Values above 50 are intentionally unavailable because the original curve can extrapolate above that point.",
         .min = 0.f,
         .max = 50.f,
         .format = "%.0f%%",
@@ -5979,15 +6027,15 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.02f; },
     },
     // ---------------------------------------------------------------------
-    // Psycho
+    // PsychoV35
     // ---------------------------------------------------------------------
     new renodx::utils::settings::Setting{
         .key = "PsychoCompression",
         .binding = &shader_injection.psycho_compression,
         .default_value = 0.f,
-        .label = "Psycho Compression",
+        .label = "PsychoV35 Compression",
         .section = "Color Grading",
-        .tooltip = "Psycho response compression. 0 = automatic; positive values select a manual response power.",
+        .tooltip = "PsychoV35 response compression. 0 = automatic; positive values select a manual response power.",
         .min = 0.f,
         .max = 400.f,
         .format = "%.2f",
@@ -5999,9 +6047,9 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoConeResponse",
         .binding = &shader_injection.psycho_cone_response,
         .default_value = 50.f,
-        .label = "Psycho Cone Response",
+        .label = "PsychoV35 Cone Response",
         .section = "Color Grading",
-        .tooltip = "Scales Psycho cone response. 50 = 1.00 neutral.",
+        .tooltip = "Scales PsychoV35 cone response. 50 = 1.00 neutral.",
         .min = 0.f,
         .max = 100.f,
         .format = "%.2f",
@@ -6013,9 +6061,9 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoPurity",
         .binding = &shader_injection.psycho_purity,
         .default_value = 100.f,
-        .label = "Psycho Purity",
+        .label = "PsychoV35 Purity",
         .section = "Color Grading",
-        .tooltip = "Controls Psycho adaptation-relative LMS purity. 100% = neutral.",
+        .tooltip = "Controls PsychoV35 adaptation-relative LMS purity. 100% = neutral.",
         .min = 0.f,
         .max = 200.f,
         .format = "%.0f%%",
@@ -6027,9 +6075,9 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoGamutCompression",
         .binding = &shader_injection.psycho_gamut_compression,
         .default_value = 100.f,
-        .label = "Psycho Gamut Compression",
+        .label = "PsychoV35 Gamut Compression",
         .section = "Color Grading",
-        .tooltip = "Controls Psycho target-gamut projection strength.",
+        .tooltip = "Controls PsychoV35 target-gamut projection strength.",
         .min = 0.f,
         .max = 100.f,
         .format = "%.0f%%",
@@ -6042,29 +6090,26 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.psycho_gamut_mode,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
-        .label = "Psycho Gamut Mode",
+        .label = "PsychoV35 Gamut Mode",
         .section = "Color Grading",
         .labels = {"BT709", "BT2020"},
         .is_enabled = []() { return IsPsychoEnabled(); },
         .is_visible = []() { return current_settings_mode >= 2; },
     },
 
-    // ---------------------------------------------------------------------
-    // Pragmap
-    // ---------------------------------------------------------------------
+    // Legacy Pragmap keys retained hidden for config compatibility (PrismTM uses no extra sliders).
     new renodx::utils::settings::Setting{
         .key = "PragmapHueStrength",
         .binding = &shader_injection.pragmap_hue_strength,
         .default_value = 75.f,
         .label = "Pragmap Hue Strength",
         .section = "Color Grading",
-        .tooltip = "Controls Pragmap's Bezold-Brucke hue shift. 75% matches the supplied default.",
         .min = 0.f,
         .max = 100.f,
         .format = "%.0f%%",
-        .is_enabled = []() { return IsPragmapEnabled(); },
+        .is_enabled = []() { return false; },
         .parse = [](float value) { return value * 0.01f; },
-        .is_visible = []() { return current_settings_mode >= 1; },
+        .is_visible = []() { return false; },
     },
     new renodx::utils::settings::Setting{
         .key = "PragmapBlowoutStrength",
@@ -6072,13 +6117,12 @@ renodx::utils::settings::Settings settings = {
         .default_value = 75.f,
         .label = "Pragmap Blowout Strength",
         .section = "Color Grading",
-        .tooltip = "Controls Pragmap's highlight blowout/desaturation. 75% matches the supplied default.",
         .min = 0.f,
         .max = 100.f,
         .format = "%.0f%%",
-        .is_enabled = []() { return IsPragmapEnabled(); },
+        .is_enabled = []() { return false; },
         .parse = [](float value) { return value * 0.01f; },
-        .is_visible = []() { return current_settings_mode >= 1; },
+        .is_visible = []() { return false; },
     },
 
     new renodx::utils::settings::Setting{
@@ -6256,81 +6300,89 @@ const auto UPGRADE_TYPE_ANY = 3.f;
 // This keeps the game's D3D9 presentation/readback dimensions coherent and does
 // not modify any of the DX9 CPU blit/readback handlers below.
 
+HMODULE borderless_module = nullptr;
+HHOOK borderless_message_hook = nullptr;
+DWORD borderless_window_thread = 0u;
+UINT borderless_update_message = 0u;
+std::atomic_bool borderless_update_pending = false;
+
 void ApplyWindowedBorderless(
     HWND hwnd,
     uint32_t backbuffer_width,
     uint32_t backbuffer_height) {
-  if (force_windowed_borderless < 0.5f) return;
-  if (hwnd == nullptr || !IsWindow(hwnd)) return;
+  if (force_windowed_borderless < 0.5f
+      && !renodx::mods::swapchain::force_borderless
+      && !renodx::mods::swapchain::prevent_full_screen) return;
+  if (hwnd == nullptr || !IsWindow(hwnd) || IsIconic(hwnd)) return;
   if (backbuffer_width == 0u || backbuffer_height == 0u) return;
+  if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) return;
 
   const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
   const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-
-  // Never touch child windows.
   if ((style & WS_CHILD) != 0) return;
 
-  // Only convert a normal framed/windowed HWND.
-  // An exclusive/fullscreen popup normally has none of these frame bits, so it
-  // remains completely untouched.
-  constexpr LONG_PTR WINDOWED_FRAME_BITS =
-      WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME;
-
-  if ((style & WINDOWED_FRAME_BITS) == 0) return;
-
-  HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-
-  MONITORINFO monitor_info = {};
-  monitor_info.cbSize = sizeof(monitor_info);
-  if (!GetMonitorInfoW(monitor, &monitor_info)) return;
-
+  // D3D9 backbuffer dimensions are physical pixels, even for DPI-unaware games.
+  const auto previous_dpi_context = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  MONITORINFO monitor_info = {.cbSize = sizeof(MONITORINFO)};
+  if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor_info)) {
+    if (previous_dpi_context != nullptr) {
+      SetThreadDpiAwarenessContext(previous_dpi_context);
+    }
+    return;
+  }
   const RECT& monitor_rect = monitor_info.rcMonitor;
-  const int monitor_width = monitor_rect.right - monitor_rect.left;
-  const int monitor_height = monitor_rect.bottom - monitor_rect.top;
-
   const int target_width = static_cast<int>(backbuffer_width);
   const int target_height = static_cast<int>(backbuffer_height);
+  const int target_x = monitor_rect.left + ((monitor_rect.right - monitor_rect.left - target_width) / 2);
+  const int target_y = monitor_rect.top + ((monitor_rect.bottom - monitor_rect.top - target_height) / 2);
 
-  // Full native-resolution windowed mode becomes monitor-filling borderless.
-  // Smaller D3D9 backbuffers stay at their actual render size and are centered.
-  const int target_x =
-      (target_width == monitor_width)
-          ? monitor_rect.left
-          : monitor_rect.left + ((monitor_width - target_width) / 2);
-
-  const int target_y =
-      (target_height == monitor_height)
-          ? monitor_rect.top
-          : monitor_rect.top + ((monitor_height - target_height) / 2);
-
-  LONG_PTR borderless_style = style;
-  borderless_style &= ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME |
-                        WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
-  borderless_style |= WS_POPUP | WS_VISIBLE;
-
-  LONG_PTR borderless_ex_style = ex_style;
-  borderless_ex_style &= ~(WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE |
-                           WS_EX_STATICEDGE | WS_EX_WINDOWEDGE);
-
+  const LONG_PTR borderless_style =
+      (style & ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX))
+      | WS_POPUP;
+  const LONG_PTR borderless_ex_style =
+      ex_style & ~(WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE);
+  const bool frame_changed = borderless_style != style || borderless_ex_style != ex_style;
   if (borderless_style != style) {
     SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style);
   }
-
   if (borderless_ex_style != ex_style) {
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, borderless_ex_style);
   }
+  if (frame_changed) {
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_ASYNCWINDOWPOS | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  }
 
-  // Do not force Z-order/focus changes. Only apply the frame change, position,
-  // and dimensions that correspond to the real D3D9 backbuffer.
-  SetWindowPos(
-      hwnd,
-      nullptr,
-      target_x,
-      target_y,
-      target_width,
-      target_height,
-      SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE |
-          SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+  RECT window_rect = {};
+  RECT client_rect = {};
+  POINT client_origin = {};
+  if (GetWindowRect(hwnd, &window_rect) && GetClientRect(hwnd, &client_rect)
+      && ClientToScreen(hwnd, &client_origin)
+      && (client_origin.x != target_x || client_origin.y != target_y
+          || client_rect.right != target_width || client_rect.bottom != target_height)) {
+    SetWindowPos(hwnd, nullptr,
+                 target_x - (client_origin.x - window_rect.left),
+                 target_y - (client_origin.y - window_rect.top),
+                 target_width + (window_rect.right - window_rect.left - client_rect.right),
+                 target_height + (window_rect.bottom - window_rect.top - client_rect.bottom),
+                 SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  }
+  if (previous_dpi_context != nullptr) {
+    SetThreadDpiAwarenessContext(previous_dpi_context);
+  }
+}
+
+LRESULT CALLBACK OnBorderlessWindowMessage(int code, WPARAM wparam, LPARAM lparam) {
+  if (code == HC_ACTION && wparam == PM_REMOVE) {
+    const auto* message = reinterpret_cast<const MSG*>(lparam);
+    if (message->message == borderless_update_message) {
+      ApplyWindowedBorderless(message->hwnd,
+                             static_cast<uint32_t>(message->wParam),
+                             static_cast<uint32_t>(message->lParam));
+      borderless_update_pending.store(false, std::memory_order_relaxed);
+    }
+  }
+  return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
 void OnPresent(reshade::api::command_queue* queue,
@@ -6380,10 +6432,36 @@ void OnPresent(reshade::api::command_queue* queue,
     backbuffer_height = backbuffer_desc.texture.height;
   }
 
-  ApplyWindowedBorderless(
-      hwnd,
-      backbuffer_width,
-      backbuffer_height);
+  if (device->get_api() == reshade::api::device_api::d3d9) {
+    if (force_windowed_borderless < 0.5f
+        && !renodx::mods::swapchain::force_borderless
+        && !renodx::mods::swapchain::prevent_full_screen) return;
+    const DWORD window_thread = GetWindowThreadProcessId(hwnd, nullptr);
+    if (window_thread == GetCurrentThreadId()) {
+      ApplyWindowedBorderless(hwnd, backbuffer_width, backbuffer_height);
+    } else if (window_thread != 0u && borderless_update_message != 0u) {
+      if (borderless_window_thread != window_thread) {
+        if (borderless_message_hook != nullptr) {
+          UnhookWindowsHookEx(borderless_message_hook);
+          borderless_message_hook = nullptr;
+        }
+        borderless_window_thread = 0u;
+        borderless_update_pending.store(false, std::memory_order_relaxed);
+        borderless_message_hook = SetWindowsHookExW(
+            WH_GETMESSAGE, OnBorderlessWindowMessage, borderless_module, window_thread);
+        if (borderless_message_hook != nullptr) {
+          borderless_window_thread = window_thread;
+        }
+      }
+      if (borderless_message_hook != nullptr
+          && !borderless_update_pending.exchange(true, std::memory_order_relaxed)) {
+        if (!PostMessageW(hwnd, borderless_update_message,
+                          static_cast<WPARAM>(backbuffer_width), static_cast<LPARAM>(backbuffer_height))) {
+          borderless_update_pending.store(false, std::memory_order_relaxed);
+        }
+      }
+    }
+  }
 }
 
 bool initialized = false;
@@ -6397,6 +6475,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
+      borderless_module = h_module;
+      if (borderless_update_message == 0u) {
+        borderless_update_message = RegisterWindowMessageW(L"RenoDX.CODWAW.BorderlessUpdate");
+      }
 
       if (!initialized) {
         renodx::mods::shader::force_pipeline_cloning = true;
@@ -6857,6 +6939,12 @@ for (const auto old_format : scene_intermediate_formats) {
       }
       break;
     case DLL_PROCESS_DETACH:
+      if (borderless_message_hook != nullptr) {
+        UnhookWindowsHookEx(borderless_message_hook);
+        borderless_message_hook = nullptr;
+      }
+      borderless_window_thread = 0u;
+      borderless_update_pending.store(false, std::memory_order_relaxed);
       g_reshade_overlay_open.store(false, std::memory_order_release);
       codwaw_plutonium_mouse_fix::Shutdown();
       cod_high_polling_mouse::Shutdown();

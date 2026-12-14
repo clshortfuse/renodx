@@ -47,17 +47,20 @@ static_assert(
 
 namespace {
 
+// Direct scene allocations for this test; the HDR display proxy still uses clones.
+constexpr bool USE_SCENE_RESOURCE_CLONING = false;
+
 renodx::utils::resource::ResourceUpgradeInfo hdr_post_process_upgrade = {
     .new_format = reshade::api::format::r16g16b16a16_float,
-    .use_resource_view_cloning = true,
-    .use_resource_view_hot_swap = true,
+    .use_resource_view_cloning = USE_SCENE_RESOURCE_CLONING,
+    .use_resource_view_hot_swap = USE_SCENE_RESOURCE_CLONING,
 };
 
 // A distinct role lets the copy path discover scene writers across areas.
 renodx::utils::resource::ResourceUpgradeInfo hdr_scene_input_upgrade = {
     .new_format = reshade::api::format::r16g16b16a16_float,
-    .use_resource_view_cloning = true,
-    .use_resource_view_hot_swap = true,
+    .use_resource_view_cloning = USE_SCENE_RESOURCE_CLONING,
+    .use_resource_view_hot_swap = USE_SCENE_RESOURCE_CLONING,
 };
 
 constexpr uint32_t HDR_POST_PROCESS_SHADERS[] = {
@@ -72,6 +75,13 @@ constexpr uint32_t HDR_POST_PROCESS_SHADERS[] = {
     0xF57D77A7u,
     0x602B7150u,
     0x21D43B79u,  // HDR factor and subsequent color post-processing.
+    0x17908BC9u,  // Audited exposure variants with completed RGB intensity caps.
+    0x29A8D47Bu,
+    0x9806181Au,
+    0xADCEE88Eu,
+    0xD20B4032u,
+    0xEEE6BCC7u,
+    0xF45120D0u,
     0x1E06E6D1u,
     0x7CDC5FE0u,  // Motion blur color plus depth in alpha.
     0x253E8BA3u,
@@ -83,6 +93,7 @@ constexpr uint32_t HDR_POST_PROCESS_SHADERS[] = {
 bool ActivateHdrPostProcessTarget(reshade::api::device* device, reshade::api::resource_view view,
                                   uint32_t shader_hash,
                                   renodx::utils::resource::ResourceUpgradeInfo* upgrade = &hdr_post_process_upgrade) {
+  if constexpr (!USE_SCENE_RESOURCE_CLONING) return false;
   if (device->get_api() != reshade::api::device_api::d3d9 || view.handle == 0u) return false;
   reshade::api::resource resource = {};
   renodx::utils::resource::GetLiveResourceViewInfo(view, [&](const auto& info) {
@@ -207,6 +218,19 @@ constexpr auto HDR_POST_PROCESS_ACTION = []<typename Context>(Context& context)
 bool SelectHdrCopyTarget(reshade::api::device* device, reshade::api::resource source,
                          reshade::api::resource dest) {
   if (device->get_api() != reshade::api::device_api::d3d9 || source.handle == 0u || dest.handle == 0u) return false;
+  if constexpr (!USE_SCENE_RESOURCE_CLONING) {
+    if (source.handle == dest.handle) return false;
+    bool direct_hdr_target = false;
+    renodx::utils::resource::GetResourceInfo(dest, [&](const auto& info) {
+      direct_hdr_target = !info.destroyed && !info.is_clone && !info.is_swap_chain
+                          && info.desc.type == reshade::api::resource_type::texture_2d
+                          && info.desc.texture.format == reshade::api::format::r16g16b16a16_float
+                          && info.desc.texture.levels == 1u && info.desc.texture.samples == 1u
+                          && renodx::utils::bitwise::HasFlag(
+                              info.desc.usage, reshade::api::resource_usage::render_target);
+    });
+    return direct_hdr_target;
+  }
   bool is_scene_input = false;
   renodx::utils::resource::GetResourceInfo(dest, [&](const auto& info) {
     is_scene_input = !info.destroyed && info.clone_enabled && info.clone_target == &hdr_scene_input_upgrade;
@@ -245,6 +269,11 @@ bool SelectHdrCopyTarget(reshade::api::device* device, reshade::api::resource so
 bool OnCopyPostProcessResource(reshade::api::command_list* cmd, reshade::api::resource source,
                                reshade::api::resource dest) {
   if (!SelectHdrCopyTarget(cmd->get_device(), source, dest)) return false;
+  if constexpr (!USE_SCENE_RESOURCE_CLONING) {
+    return re6_hdr_copy::CopyColorRegion(
+        reinterpret_cast<IDirect3DDevice9*>(cmd->get_device()->get_native()),
+        source, 0u, nullptr, dest, 0u, nullptr, reshade::api::filter_mode::min_mag_mip_point);
+  }
   const auto source_clone = renodx::utils::resource::upgrade::GetResourceClone(source);
   const auto dest_clone = renodx::utils::resource::upgrade::GetResourceClone(dest);
   if (dest_clone.handle == 0u) return false;
@@ -262,6 +291,11 @@ bool OnCopyPostProcessTexture(reshade::api::command_list* cmd, reshade::api::res
                               reshade::api::resource dest, uint32_t dest_subresource,
                               const reshade::api::subresource_box* dest_box, reshade::api::filter_mode filter) {
   if (!SelectHdrCopyTarget(cmd->get_device(), source, dest)) return false;
+  if constexpr (!USE_SCENE_RESOURCE_CLONING) {
+    return re6_hdr_copy::CopyColorRegion(
+        reinterpret_cast<IDirect3DDevice9*>(cmd->get_device()->get_native()),
+        source, source_subresource, source_box, dest, dest_subresource, dest_box, filter);
+  }
   const auto source_clone = renodx::utils::resource::upgrade::GetResourceClone(source);
   const auto dest_clone = renodx::utils::resource::upgrade::GetResourceClone(dest);
   if (dest_clone.handle == 0u) return false;
@@ -285,14 +319,24 @@ bool OnCreatePostProcessResource(
       || desc.type != reshade::api::resource_type::texture_2d
       || desc.heap != reshade::api::memory_heap::gpu_only
       || desc.texture.depth_or_layers != 1u
-      || desc.texture.format != reshade::api::format::b8g8r8a8_unorm
       || desc.texture.levels != 1u || desc.texture.samples != 1u || initial_data != nullptr
       || renodx::utils::bitwise::HasFlag(desc.flags, reshade::api::resource_flags::shared)
       || !renodx::utils::bitwise::HasFlag(desc.usage, usage)) {
     return false;
   }
 
-  if (desc.texture.width != 1024u || desc.texture.height != 1u) return false;
+  switch (desc.texture.format) {
+    case reshade::api::format::b8g8r8a8_unorm:
+    case reshade::api::format::r8g8b8a8_unorm:
+    case reshade::api::format::r10g10b10a2_unorm:
+    case reshade::api::format::b10g10r10a2_unorm:
+      break;
+    default:
+      return false;
+  }
+  if constexpr (USE_SCENE_RESOURCE_CLONING) {
+    if (desc.texture.width != 1024u || desc.texture.height != 1u) return false;
+  }
 
   constexpr auto hdr_format = reshade::api::format::r16g16b16a16_float;
   if (!device->check_format_support(hdr_format, usage)) return false;
@@ -744,7 +788,7 @@ bool OnCameraExposureDraw(reshade::api::command_list* cmd) {
   if (state == nullptr || device->get_api() != reshade::api::device_api::d3d9) return true;
   std::unique_lock lock(state->mutex);
   if (shader_injection.tone_map_type <= 0.5f || shader_injection.diffuse_white_nits <= 0.f
-      || shader_injection.peak_white_nits <= shader_injection.diffuse_white_nits) {
+      || shader_injection.peak_white_nits <= 0.f) {
     state->initialized = false;
     return true;
   }
@@ -756,7 +800,7 @@ bool OnCameraExposureDraw(reshade::api::command_list* cmd) {
     return true;
   }
   if (!state->updated_this_frame || !state->initialized) {
-    // Preserve the native steady-state exposure and filter only its speed.
+    // Keep the native exposure target within a small metering-noise tolerance.
     // factor.z / factor.x is a separate authored brightness scale.
     const float target_stops = std::log2(std::max(factor[0], RE6_MIN_CAMERA_EXPOSURE));
     if (!state->initialized) {
@@ -764,15 +808,15 @@ bool OnCameraExposureDraw(reshade::api::command_list* cmd) {
       state->initialized = true;
     } else {
       const float difference = target_stops - state->filtered_stops;
-      if (std::abs(difference) > 0.03f) {
-        const float step = difference * -std::expm1(-state->frame_seconds / 1.5f);
-        const float max_step = 0.5f * state->frame_seconds;
-        state->filtered_stops += std::clamp(step, -max_step, max_step);
-      }
+      // Response reaches zero continuously at the noise boundary, avoiding
+      // repeated starts and stops as the meter fluctuates around that boundary.
+      const float response = std::copysign(std::max(std::abs(difference) - 0.05f, 0.f), difference);
+      const float step = response * -std::expm1(-state->frame_seconds / 10.f);
+      const float max_step = 0.05f * state->frame_seconds;
+      state->filtered_stops += std::clamp(step, -max_step, max_step);
     }
     state->updated_this_frame = true;
   }
-  // Bloom and scene draws consume one camera exposure for the whole frame.
   shader_injection.smoothed_camera_exposure = std::exp2(state->filtered_stops);
   shader_injection.camera_exposure_ready = 1.f;
   return true;
@@ -833,7 +877,7 @@ renodx::utils::settings::Settings settings = {
         .can_reset = false,
         .label = "Peak Brightness",
         .section = "Output",
-        .tooltip = "Sets the value of peak white in nits.",
+        .tooltip = "Sets peak white in nits and limits Game Brightness when it is higher.",
         .min = 48.f,
         .max = 4000.f,
     },
@@ -850,12 +894,13 @@ renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "ToneMapUINits",
         .binding = &shader_injection.graphics_white_nits,
-        .default_value = 203.f,
+        .default_value = RE6_MAX_UI_NITS,
         .label = "UI Brightness",
         .section = "Output",
-        .tooltip = "Sets the brightness of UI and HUD elements in nits.",
+        .tooltip = "Sets the HDR UI and HUD brightness ceiling in nits.",
         .min = 48.f,
-        .max = 500.f,
+        .max = RE6_MAX_UI_NITS,
+        .parse = [](float value) { return std::min(value, RE6_MAX_UI_NITS); },
     },
     new renodx::utils::settings::Setting{
         .key = "GammaCorrection",
@@ -881,24 +926,13 @@ renodx::utils::settings::Settings settings = {
         .can_reset = true,
         .label = "Tone Mapper",
         .section = "Grading",
-        .tooltip = "Vanilla keeps the original SDR final shader. With Match Original Curve off, RenoDRT uses RenoDX ToneMapPass and PsychoV30 calls psychotm_test30.",
+        .tooltip = "Vanilla uses the game's SDR curve. RenoDRT and PsychoV30 are the HDR tone mappers.",
         .labels = {"Vanilla", "RenoDRT", "PsychoV30"},
         .parse = [](float value) {
           if (value == 1.f) return TONE_MAP_TYPE_RENODRT;
           if (value == 2.f) return TONE_MAP_TYPE_PSYCHOV30;
           return TONE_MAP_TYPE_VANILLA;
         },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "OriginalCurveMatching",
-        .binding = &shader_injection.original_curve_matching,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 1.f,
-        .label = "Match Original Curve",
-        .section = "Grading",
-        .tooltip = "Preserves game exposure and the authored SDR curve, extending highlights toward Peak Brightness. Off uses the selected RenoDRT/Psycho curve and modified exposure.",
-        .is_enabled = []() { return IsCustomToneMapperEnabled(); },
-        .parse = [](float value) { return (value > 0.f ? 1.f : -1.f); },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeExposure",
@@ -1062,7 +1096,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 50.f,
         .label = "Midtone Separation",
         .section = "Grading",
-        .tooltip = "Spreads nearby brightness levels around 18% gray. Requires scene grading.",
+        .tooltip = "Adjusts contrast around 18% gray. 50 preserves the game's authored contrast. Requires scene grading.",
         .min = 0.f,
         .max = 100.f,
         .is_enabled = []() { return IsCustomToneMapperEnabled() && shader_injection.color_grade_strength > 0.f; },
@@ -1302,29 +1336,12 @@ renodx::utils::settings::Settings settings = {
     },
 };
 
-constexpr float SWAP_CHAIN_ENCODING_HDR10 = 4.f;
+constexpr float SWAP_CHAIN_ENCODING_SCRGB = 5.f;
 
-// Keeps the swapchain state in sync with the shader setting.
-// HDR10 needs both the shader-side HDR10 encoding flag and the swapchain-side HDR10 mode.
-// The original callback only changed shader_injection.swap_chain_encoding_color_space,
-// so changing the setting could leave the swapchain stuck in the previous output path.
 void ApplySwapChainEncoding(float encoding) {
-  const bool use_hdr10 = (encoding >= SWAP_CHAIN_ENCODING_HDR10);
-
-  // Force any old saved scRGB value back into the HDR10 path.
-  // This avoids stale configs where "5" used to mean scRGB.
-  if (use_hdr10) {
-    shader_injection.swap_chain_encoding = SWAP_CHAIN_ENCODING_HDR10;
-  }
-
-  renodx::mods::swapchain::SetUseHDR10(use_hdr10);
-
-  // SDR modes can use the resize-buffer path. HDR10 should stay on the HDR output/proxy path.
-  renodx::mods::swapchain::use_resize_buffer = !use_hdr10;
-
-  // 1 = HDR10 / BT.2020 container for the shader proxy path.
-  // 0 = non-HDR10/scRGB-style path.
-  shader_injection.swap_chain_encoding_color_space = use_hdr10 ? 1.f : 0.f;
+  renodx::mods::swapchain::SetUseHDR10(false);
+  renodx::mods::swapchain::use_resize_buffer = encoding < 4.f;
+  shader_injection.swap_chain_encoding_color_space = 0.f;
 }
 
 
@@ -1333,7 +1350,7 @@ void OnPresetOff() {
       {"ToneMapType", 0.f},
       {"ToneMapPeakNits", 203.f},
       {"ToneMapGameNits", 203.f},
-      {"ToneMapUINits", 203.f},
+      {"ToneMapUINits", RE6_MAX_UI_NITS},
       {"GammaCorrection", 0.f},
       {"ColorGradeExposure", 1.f},
       {"ColorGradeHighlights", 50.f},
@@ -1348,7 +1365,7 @@ void OnPresetOff() {
       {"PsychoV24GamutCompression", 100.f},
       {"PsychoV24GamutMode", 1.f},
       {"ColorGradeScene", 100.f},
-      {"MidtoneSeparation", 0.f},
+      {"MidtoneSeparation", 50.f},
   });
 }
 
@@ -1423,10 +1440,8 @@ void OnPresent(reshade::api::command_queue* queue,
     std::unique_lock lock(state->mutex);
     if (state->last_present != std::chrono::steady_clock::time_point{}) {
       state->frame_seconds = std::chrono::duration<float>(now - state->last_present).count();
-      if (state->frame_seconds > 1.f) {
-        state->initialized = false;
-      }
-      state->frame_seconds = std::clamp(state->frame_seconds, 0.f, 0.25f);
+      // Preserve exposure history through pauses and bound recovery after a hitch.
+      state->frame_seconds = std::clamp(state->frame_seconds, 0.f, 0.1f);
     }
     state->last_present = now;
     state->updated_this_frame = false;
@@ -1495,14 +1510,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         reshade::register_event<reshade::addon_event::init_device>(OnInitCameraExposure);
         reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyCameraExposure);
         custom_shaders.at(0x21D43B79u).on_draw = OnCameraExposureDraw;
-        custom_shaders.at(0x2A86EB6Au).on_draw = OnCameraExposureDraw;
+        custom_shaders.at(0xADCEE88Eu).on_draw = OnCameraExposureDraw;
         reshade::register_event<reshade::addon_event::create_resource>(OnCreatePostProcessResource);
         reshade::register_event<reshade::addon_event::copy_resource>(OnCopyPostProcessResource);
         reshade::register_event<reshade::addon_event::copy_texture_region>(OnCopyPostProcessTexture);
-        for (const auto shader_hash : HDR_POST_PROCESS_SHADERS) {
-          renodx::utils::command_action::Register(
-              HDR_POST_PROCESS_ACTION,
-              {.shader_hash = shader_hash, .command_types = renodx::utils::command_action::COMMAND_TYPE_DRAW});
+        if constexpr (USE_SCENE_RESOURCE_CLONING) {
+          for (const auto shader_hash : HDR_POST_PROCESS_SHADERS) {
+            renodx::utils::command_action::Register(
+                HDR_POST_PROCESS_ACTION,
+                {.shader_hash = shader_hash, .command_types = renodx::utils::command_action::COMMAND_TYPE_DRAW});
+          }
         }
 
         reshade::register_event<reshade::addon_event::init_device>(re6_scene_hud::OnInitDevice);
@@ -1516,7 +1533,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
             re6_scene_hud::COVERAGE_ACTION,
             {.command_types = renodx::utils::command_action::COMMAND_TYPE_DIRECT_DRAW});
         custom_shaders.at(0x69A8F7C1u).on_drawn = [](reshade::api::command_list* cmd) {
-          if (IsCustomToneMapperEnabled() && shader_injection.peak_white_nits > shader_injection.diffuse_white_nits) {
+          if (IsCustomToneMapperEnabled() && shader_injection.peak_white_nits > 0.f && shader_injection.diffuse_white_nits > 0.f) {
             re6_scene_hud::CaptureScene(cmd);
           }
         };
@@ -1593,11 +1610,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               .key = "SwapChainEncoding",
               .binding = &shader_injection.swap_chain_encoding,
               .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-              .default_value = SWAP_CHAIN_ENCODING_HDR10,
+              .default_value = SWAP_CHAIN_ENCODING_SCRGB,
               .label = "Encoding",
               .section = "Display Output",
-              .labels = {"None", "SRGB", "2.2", "2.4", "HDR10"},
+              .labels = {"None", "SRGB", "2.2", "2.4", "scRGB (Legacy)", "scRGB"},
               .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+              // Migrate saved HDR10 output settings to linear scRGB.
+              .parse = [](float value) { return value >= 4.f ? SWAP_CHAIN_ENCODING_SCRGB : value; },
               .on_change_value = [](float previous, float current) {
                 ApplySwapChainEncoding(current);
               },
@@ -1673,7 +1692,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyCameraExposure);
       reshade::unregister_event<reshade::addon_event::init_device>(OnInitCameraExposure);
       reshade::unregister_event<reshade::addon_event::create_resource>(OnCreatePostProcessResource);
-      renodx::utils::command_action::Unregister(HDR_POST_PROCESS_ACTION);
+      if constexpr (USE_SCENE_RESOURCE_CLONING) {
+        renodx::utils::command_action::Unregister(HDR_POST_PROCESS_ACTION);
+      }
       reshade::unregister_event<reshade::addon_event::copy_texture_region>(OnCopyPostProcessTexture);
       reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyPostProcessResource);
 

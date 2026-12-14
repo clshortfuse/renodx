@@ -63,3 +63,4 @@ tmp/*
 /AI_HANDOFF.md
 /AI_KICKOFF_PROMPT.md
 /.agents/skills/renodx-context-handoff/
+/scratch/

@@ -1,4 +1,4 @@
-#include "./shared.h"
+#include "./ui_brightness.hlsli"
 
 float4 CBROPTest__packed0 : register(c1);
 float fGUIAlphaMask : register(c2);
@@ -29,90 +29,6 @@ float3 LinearToSRGB3(float3 c)
         LinearToSRGB1(c.g),
         LinearToSRGB1(c.b)
     );
-}
-
-// ------------------------------------------------------------
-// Match the final full-screen HDR expansion shader
-// ------------------------------------------------------------
-
-float ExpandScalarLikeFinalPass(float x)
-{
-    float highlight = saturate((x - 0.18) / 0.82);
-    highlight *= highlight;
-
-    float peak_ratio = max(
-        1.0,
-        RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.0)
-    );
-
-    return x * lerp(1.0, peak_ratio, highlight);
-}
-
-float InverseExpandScalarLikeFinalPass(float target)
-{
-    float lo = 0.0;
-    float hi = 1.0;
-
-    float mid;
-    float expanded;
-
-    mid = (lo + hi) * 0.5;
-    expanded = ExpandScalarLikeFinalPass(mid);
-    if (expanded < target) lo = mid; else hi = mid;
-
-    mid = (lo + hi) * 0.5;
-    expanded = ExpandScalarLikeFinalPass(mid);
-    if (expanded < target) lo = mid; else hi = mid;
-
-    mid = (lo + hi) * 0.5;
-    expanded = ExpandScalarLikeFinalPass(mid);
-    if (expanded < target) lo = mid; else hi = mid;
-
-    mid = (lo + hi) * 0.5;
-    expanded = ExpandScalarLikeFinalPass(mid);
-    if (expanded < target) lo = mid; else hi = mid;
-
-    mid = (lo + hi) * 0.5;
-    expanded = ExpandScalarLikeFinalPass(mid);
-    if (expanded < target) lo = mid; else hi = mid;
-
-    mid = (lo + hi) * 0.5;
-    expanded = ExpandScalarLikeFinalPass(mid);
-    if (expanded < target) lo = mid; else hi = mid;
-
-    mid = (lo + hi) * 0.5;
-    expanded = ExpandScalarLikeFinalPass(mid);
-    if (expanded < target) lo = mid; else hi = mid;
-
-    mid = (lo + hi) * 0.5;
-    expanded = ExpandScalarLikeFinalPass(mid);
-    if (expanded < target) lo = mid; else hi = mid;
-
-    return hi;
-}
-
-float3 PreCompressUIForFinalHDRPass(float3 linear_color)
-{
-    linear_color = max(linear_color, 0.0);
-
-    // RenoDX UI / graphics white relative to game diffuse white.
-    float ui_white_relative = max(
-        1.0,
-        RENODX_GRAPHICS_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.0)
-    );
-
-    // Find the SDR value that will expand to the selected UI white
-    // after the final fullscreen HDR pass.
-    float allowed_input_peak = InverseExpandScalarLikeFinalPass(ui_white_relative);
-
-    float max_channel = max(max(linear_color.r, linear_color.g), linear_color.b);
-
-    if (max_channel > allowed_input_peak)
-    {
-        linear_color *= allowed_input_peak / max(max_channel, 0.000001);
-    }
-
-    return linear_color;
 }
 
 float4 main(PS_IN i) : COLOR
@@ -147,16 +63,9 @@ float4 main(PS_IN i) : COLOR
         discard;
     }
 
-    // ------------------------------------------------------------
-    // RenoDX white-point aware GUI pre-compression
-    //
-    // This makes this GUI shader respond to:
-    // RENODX_GRAPHICS_WHITE_NITS
-    // RENODX_DIFFUSE_WHITE_NITS
-    // RENODX_PEAK_WHITE_NITS
-    // ------------------------------------------------------------
-
-    gui.rgb = PreCompressUIForFinalHDRPass(gui.rgb);
+    if (UseSceneHDR()) {
+        gui.rgb = LimitGameUIColor(CompressGameGamut(gui.rgb), GameUIWhiteRelative());
+    }
 
     // Original linear to sRGB output
     gui.rgb = LinearToSRGB3(gui.rgb);

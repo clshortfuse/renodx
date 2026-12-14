@@ -125,6 +125,14 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_TONE_MAP_TYPE_PSYCHOV35       35.f
 #endif
 
+#ifndef RENODX_TONE_MAP_TYPE_PRISM
+#define RENODX_TONE_MAP_TYPE_PRISM           31.f
+#endif
+
+#ifndef RENODX_PSYCHOV35_PURITY
+#define RENODX_PSYCHOV35_PURITY              shader_injection.psychov24_highlight_saturation
+#endif
+
 #ifndef RENODX_PSYCHOV35_COMPRESSION
 #define RENODX_PSYCHOV35_COMPRESSION         shader_injection.psychov24_compression
 #endif

@@ -38,7 +38,7 @@ struct ShaderInjectData {
   float psychov35_compression;
   float psychov35_gamut_target;
   float graphics_white_nits;
-  float padding_2;
+  float gamma_correction;
   float reserved_sdr_match;
   float padding_0;
   float padding_1;
@@ -141,7 +141,8 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_RENO_DRT_TONE_MAP_METHOD \
   renodx::tonemap::renodrt::config::tone_map_method::REINHARD
 
-#define RENODX_GAMMA_CORRECTION 0.f
+#define RENODX_GAMMA_CORRECTION \
+  shader_injection.gamma_correction
 
 #ifndef GEARS5_SDR_CONTRAST_MATCH
 #define GEARS5_SDR_CONTRAST_MATCH 1.f

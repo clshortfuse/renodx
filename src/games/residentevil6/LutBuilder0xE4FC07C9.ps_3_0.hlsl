@@ -19,8 +19,7 @@ float3 LinearToSRGB(float3 c) {
     c.z <= kSRGBLinearThreshold ? linear_segment.z : power_segment.z);
 }
 
-float4 main(float texcoord : TEXCOORD) : COLOR {
-  float4 o;
+float EvaluateGameLutCurve(float texcoord) {
 
   float4 r0;
   float4 r1;
@@ -160,14 +159,16 @@ float4 main(float texcoord : TEXCOORD) : COLOR {
   r0.w = r0.w * r1.y;
   r0.z = r1.x * r0.w + r0.z;
   r0.x = r0.x * r1.y + r0.z;
-  float curve = r0.y + r0.x;
-  bool hdr = UseSceneHDR();
-  o.w = saturate(curve);
+  return r0.y + r0.x;
+}
 
-  float base_linear = max(hdr && !MatchOriginalCurve() ? curve : o.w, kEpsilon);
-  float3 gamma_linear = exp2(log2(base_linear) * fColorCorrectGamma.xyz);
-  float3 encoded = LinearToSRGB(gamma_linear);
-  o.xyz = hdr ? encoded : QuantizeGameLut(encoded);
+float3 ApplyGameLutGamma(float curve) {
+  return exp2(log2(max(curve, kEpsilon)) * fColorCorrectGamma);
+}
 
-  return o;
+float4 main(float texcoord : TEXCOORD) : COLOR {
+  float curve = saturate(EvaluateGameLutCurve(texcoord));
+  // Preserve the native table values on the upgraded float resource.
+  float3 encoded = QuantizeGameLut(LinearToSRGB(ApplyGameLutGamma(curve)));
+  return float4(encoded, curve);
 }

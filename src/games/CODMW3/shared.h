@@ -8,6 +8,7 @@
 #define RENODX_TONE_MAP_TYPE_VANILLA   0.f
 #define RENODX_TONE_MAP_TYPE_RENODRT   3.f
 #define RENODX_TONE_MAP_TYPE_PSYCHOV24 24.f
+#define RENODX_TONE_MAP_TYPE_PRISM     31.f
 
 
 // Must be 32-bit aligned.

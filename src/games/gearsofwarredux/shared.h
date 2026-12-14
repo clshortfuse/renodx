@@ -2,9 +2,8 @@
 #define SRC_GAMES_GEARSOFWARREDUX_SHARED_H_
 
 #define GEARS_TONE_MAP_VANILLA 0.f
-#define GEARS_TONE_MAP_SIMPLE 1.f
 #define GEARS_TONE_MAP_RENODRT 3.f
-#define GEARS_TONE_MAP_PSYCHOV30 30.f
+#define GEARS_TONE_MAP_PSYCHOV35 30.f
 #define GEARS_TONE_MAP_PRISM 31.f
 #define GEARS_INJECTION_LAYOUT_VERSION 4.f
 
@@ -21,7 +20,7 @@ struct ShaderInjectData {
   float psychov_cone_response;
   float psychov_gamut_compression;
   float psychov_compression;
-  float padding1;
+  float psychov_purity;
   float tone_map_highlights;
   float tone_map_shadows;
   float tone_map_highlight_saturation;
@@ -54,7 +53,7 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_INTERMEDIATE_ENCODING renodx::draw::ENCODING_GAMMA_2_2
 #define RENODX_SWAP_CHAIN_DECODING renodx::draw::ENCODING_GAMMA_2_2
 #define RENODX_SWAP_CHAIN_OUTPUT_PRESET shader_injection.swap_chain_output_preset
-#define RENODX_RENO_DRT_TONE_MAP_METHOD renodx::tonemap::renodrt::config::tone_map_method::REINHARD
+#define RENODX_RENO_DRT_TONE_MAP_METHOD renodx::tonemap::renodrt::config::tone_map_method::HERMITE_SPLINE
 
 #include "../../shaders/renodx.hlsl"
 #endif

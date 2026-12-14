@@ -3,6 +3,7 @@
 
 #include "./shared.h"
 #include "../../shaders/tonemap/psychov/test35.hlsl"
+#include "./prismTM.hlsl"
 
 float SafeFinite1(float value) {
   return isfinite(value) ? clamp(value, 0.f, 65504.f) : 0.f;
@@ -16,9 +17,14 @@ bool IsPsychoV35Mode() {
   return abs(RENODX_TONE_MAP_TYPE - RENODX_TONE_MAP_TYPE_PSYCHOV35) < 0.5f;
 }
 
+bool IsPrismMode() {
+  return abs(RENODX_TONE_MAP_TYPE - RENODX_TONE_MAP_TYPE_PRISM) < 0.5f;
+}
+
 bool IsCustomHDRMode() {
   return abs(RENODX_TONE_MAP_TYPE - renodx::draw::TONE_MAP_TYPE_RENO_DRT) < 0.5f
-      || IsPsychoV35Mode();
+      || IsPsychoV35Mode()
+      || IsPrismMode();
 }
 
 float3 ApplyPsychoV35HDRTonemap(float3 color, float native_gamma) {
@@ -50,6 +56,58 @@ float3 ApplyPsychoV35HDRTonemap(float3 color, float native_gamma) {
       isfinite(color.g) ? color.g : 0.f, isfinite(color.b) ? color.b : 0.f);
 }
 
+float3 ApplyPrismHDRTonemap(float3 color, float native_gamma) {
+  native_gamma = max(native_gamma, 1e-4f);
+  float peak = max(RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.f), 1.f);
+  if (RENODX_GAMMA_CORRECTION == 1.f) peak = renodx::color::correct::GammaSafe(peak, true, 2.2f);
+  if (RENODX_GAMMA_CORRECTION == 2.f) peak = renodx::color::correct::GammaSafe(peak, true, 2.4f);
+  peak = pow(peak, rcp(native_gamma));
+
+  renodx::color::grade::Config grade = renodx::color::grade::config::Create();
+  grade.exposure = RENODX_TONE_MAP_EXPOSURE;
+  grade.highlights = RENODX_TONE_MAP_HIGHLIGHTS;
+  grade.shadows = RENODX_TONE_MAP_SHADOWS;
+  grade.contrast = RENODX_TONE_MAP_CONTRAST;
+  grade.flare = 0.10f * pow(max(RENODX_TONE_MAP_FLARE, 0.f), 10.f);
+  grade.saturation = RENODX_TONE_MAP_SATURATION;
+  grade.dechroma = RENODX_TONE_MAP_BLOWOUT;
+  grade.blowout = 1.f - RENODX_TONE_MAP_HIGHLIGHT_SATURATION;
+  grade.hue_correction_strength = 0.f;
+
+  color = renodx::color::grade::config::ApplyUserColorGrading(SafePositive(color), grade);
+  color = prism(color, peak);
+  color = sign(color) * pow(abs(color), native_gamma);
+  return float3(isfinite(color.r) ? color.r : 0.f,
+      isfinite(color.g) ? color.g : 0.f, isfinite(color.b) ? color.b : 0.f);
+}
+
+float3 ApplyRenoDRTHDRTonemap(float3 color, float native_gamma) {
+  native_gamma = max(native_gamma, 1e-4f);
+  renodx::draw::Config config = renodx::draw::BuildConfig();
+  config.reno_drt_tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::REINHARD;
+  float peak = max(config.peak_white_nits / max(config.diffuse_white_nits, 1.f), 1.f);
+  if (RENODX_GAMMA_CORRECTION == 1.f) peak = renodx::color::correct::GammaSafe(peak, true, 2.2f);
+  if (RENODX_GAMMA_CORRECTION == 2.f) peak = renodx::color::correct::GammaSafe(peak, true, 2.4f);
+  float pre_gamma_peak = pow(peak, rcp(native_gamma));
+  if (RENODX_GAMMA_CORRECTION == 1.f) pre_gamma_peak = renodx::color::correct::GammaSafe(pre_gamma_peak, false, 2.2f);
+  if (RENODX_GAMMA_CORRECTION == 2.f) pre_gamma_peak = renodx::color::correct::GammaSafe(pre_gamma_peak, false, 2.4f);
+  config.peak_white_nits = pre_gamma_peak * max(config.diffuse_white_nits, 1.f);
+
+  color = renodx::draw::ToneMapPass(SafePositive(color), config);
+  color = sign(color) * pow(abs(color), native_gamma);
+  return float3(isfinite(color.r) ? color.r : 0.f,
+      isfinite(color.g) ? color.g : 0.f, isfinite(color.b) ? color.b : 0.f);
+}
+
+float3 FinalizeSkyrimHDRIntermediate(float3 color) {
+  if (CUSTOM_TAA_ACTIVE > 0.5f) {
+    // Encode to BT.2020 to preserve WCG through PQ TAA (0x675543CF converts back to BT.709).
+    color = renodx::color::bt2020::from::BT709(color);
+    color = max(0.f, color);
+  }
+  return renodx::draw::RenderIntermediatePass(color);
+}
+
 float3 CompositeSkyrimHDRBloom(float3 scene, float3 bloom, float exposure, float4 parameters) {
   // Vanilla gates bloom with its SDR-mapped luminance, not raw HDR brightness.
   // Use that exact reference for the mix while retaining the HDR scene signal.
@@ -65,17 +123,9 @@ float3 CompositeSkyrimHDRBloom(float3 scene, float3 bloom, float exposure, float
     mapped_y = exposed_y * (exposed_y * parameters.y + 1.f) / (exposed_y + 1.f);
   }
 
-  // Restore the native gamma-domain addition and receiver fade. Decode the
-  // completed grade later, before PsychoV35, without clipping the HDR scene.
+  // Restore the native gamma-domain addition and receiver fade at neutral vanilla strength.
   float bloom_mix = saturate(parameters.x - mapped_y);
-  float3 bloom_positive = SafePositive(bloom);
-  float bloom_y = renodx::color::y::from::BT709(renodx::color::gamma::DecodeSafe(bloom_positive));
-  // Leave the faint halo at vanilla strength. Boost only the brighter bloom
-  // texels, with one RGB gain and a smooth transition to avoid contours.
-  float core = smoothstep(0.05f, 0.5f, bloom_y);
-  float linear_gain = 1.f + 0.75f * core;
-  float encoded_gain = pow(linear_gain, 1.f / 2.2f);
-  return SafePositive(scene * exposure) + bloom_positive * (bloom_mix * encoded_gain);
+  return SafePositive(scene * exposure) + SafePositive(bloom) * bloom_mix;
 }
 
 #endif

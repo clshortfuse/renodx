@@ -48,6 +48,7 @@ float current_settings_mode = 0;
 constexpr float TONE_MAP_TYPE_VANILLA = 0.f;
 constexpr float TONE_MAP_TYPE_RENODRT = 3.f;
 constexpr float TONE_MAP_TYPE_PSYCHOV35 = 35.f;
+constexpr float TONE_MAP_TYPE_PRISM = 31.f;
 
 inline bool IsCustomToneMapperEnabled() {
   return shader_injection.tone_map_type != TONE_MAP_TYPE_VANILLA;
@@ -81,11 +82,12 @@ renodx::utils::settings::Settings settings = {
         .label = "Tone Mapper",
         .section = "Tone Mapping",
         .tooltip = "Sets the tone mapper type",
-        .labels = {"Vanilla", "RenoDRT", "PsychoV35"},
+        .labels = {"Vanilla", "RenoDRT", "PsychoV35", "PrismTM"},
         .parse = [](float value) {
           if (value < 0.5f) return TONE_MAP_TYPE_VANILLA;
           if (value < 1.5f) return TONE_MAP_TYPE_RENODRT;
-          return TONE_MAP_TYPE_PSYCHOV35;
+          if (value < 2.5f) return TONE_MAP_TYPE_PSYCHOV35;
+          return TONE_MAP_TYPE_PRISM;
         },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -353,6 +355,20 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return current_settings_mode >= 2; },
     },
     new renodx::utils::settings::Setting{
+        .key = "PsychoV35Purity",
+        .binding = &shader_injection.psychov24_highlight_saturation,
+        .default_value = 100.f,
+        .label = "PsychoV35 Purity",
+        .section = "Color Grading",
+        .tooltip = "Controls PsychoV35 adaptation-relative LMS purity. 100% = neutral.",
+        .min = 0.f,
+        .max = 200.f,
+        .format = "%.0f%%",
+        .is_enabled = []() { return IsPsychoV35Enabled(); },
+        .parse = [](float value) { return value * 0.01f; },
+        .is_visible = []() { return current_settings_mode >= 1; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "ColorGradeScene",
         .binding = &shader_injection.color_grade_strength,
         .default_value = 100.f,
@@ -453,18 +469,20 @@ const std::unordered_map<std::string, reshade::api::format> UPGRADE_TARGETS = {
 };
 
 void OnPresetOff() {
-  //   renodx::utils::settings::UpdateSetting("toneMapType", 0.f);
-  //   renodx::utils::settings::UpdateSetting("toneMapPeakNits", 203.f);
-  //   renodx::utils::settings::UpdateSetting("toneMapGameNits", 203.f);
-  //   renodx::utils::settings::UpdateSetting("toneMapUINits", 203.f);
-  //   renodx::utils::settings::UpdateSetting("toneMapGammaCorrection", 0);
-  //   renodx::utils::settings::UpdateSetting("colorGradeExposure", 1.f);
-  //   renodx::utils::settings::UpdateSetting("colorGradeHighlights", 50.f);
-  //   renodx::utils::settings::UpdateSetting("colorGradeShadows", 50.f);
-  //   renodx::utils::settings::UpdateSetting("colorGradeContrast", 50.f);
-  //   renodx::utils::settings::UpdateSetting("colorGradeSaturation", 50.f);
-  //   renodx::utils::settings::UpdateSetting("colorGradeLUTStrength", 100.f);
-  //   renodx::utils::settings::UpdateSetting("colorGradeLUTScaling", 0.f);
+  renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
+  renodx::utils::settings::UpdateSetting("ToneMapPeakNits", 203.f);
+  renodx::utils::settings::UpdateSetting("ToneMapGameNits", 203.f);
+  renodx::utils::settings::UpdateSetting("ToneMapUINits", 203.f);
+  renodx::utils::settings::UpdateSetting("GammaCorrection", 0.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeExposure", 1.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeHighlights", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeShadows", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeContrast", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeSaturation", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeHighlightSaturation", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeBlowout", 0.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeFlare", 0.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeScene", 100.f);
 }
 
 const auto UPGRADE_TYPE_NONE = 0.f;
@@ -602,8 +620,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           auto* setting = new renodx::utils::settings::Setting{
               .key = "SwapChainDeviceProxy",
               .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-              // BO2 currently requires the proxy shader for correct scRGB/nits scaling.
-              // The proxy-off direct test bypassed that scaling and peaked near 80 nits.
               .default_value = 0.f,
               .label = "Use Display Proxy",
               .section = "Display Proxy",
@@ -694,37 +710,27 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
             reshade::log::message(reshade::log::level::info, s.str().c_str());
           }
         }
-       // Upgrade BO2 scene render targets at supported aspect ratios.
-const reshade::api::format scene_intermediate_formats[] = {
-    reshade::api::format::r8g8b8a8_unorm,
-    reshade::api::format::r8g8b8a8_typeless,
-    reshade::api::format::r8g8b8a8_unorm_srgb,
-    reshade::api::format::b8g8r8a8_unorm,
-    reshade::api::format::r10g10b10a2_unorm,
-    reshade::api::format::b10g10r10a2_unorm,
-};
+        // Upgrade BO2 scene render targets at the active backbuffer aspect ratio.
+        const reshade::api::format scene_intermediate_formats[] = {
+            reshade::api::format::r8g8b8a8_unorm,
+            reshade::api::format::r8g8b8a8_typeless,
+            reshade::api::format::r8g8b8a8_unorm_srgb,
+            reshade::api::format::b8g8r8a8_unorm,
+            reshade::api::format::r10g10b10a2_unorm,
+            reshade::api::format::b10g10r10a2_unorm,
+        };
 
-const float scene_intermediate_aspect_ratios[] = {
-    16.f / 9.f,    // Standard widescreen
-    16.f / 10.f,
-    24.f / 10.f,   // 3840x1600
-    43.f / 18.f,   // 3440x1440
-    64.f / 27.f,   // 5120x2160
-};
-
-for (const auto old_format : scene_intermediate_formats) {
-  for (const float aspect_ratio : scene_intermediate_aspect_ratios) {
-    renodx::mods::swapchain::resource_upgrade_infos.push_back({
-        .old_format = old_format,
-        .new_format = reshade::api::format::r16g16b16a16_float,
-        .ignore_size = false,
-        .aspect_ratio = aspect_ratio,
-        .aspect_ratio_tolerance = 0.001f,
-        .usage_include = reshade::api::resource_usage::render_target,
-        .name = "Scene Intermediate",
-    });
-  }
-}
+        for (const auto old_format : scene_intermediate_formats) {
+          renodx::mods::swapchain::resource_upgrade_infos.push_back({
+              .old_format = old_format,
+              .new_format = reshade::api::format::r16g16b16a16_float,
+              .ignore_size = false,
+              .aspect_ratio = static_cast<float>(
+                  renodx::mods::swapchain::SwapChainUpgradeTarget::BACK_BUFFER),
+              .usage_include = reshade::api::resource_usage::render_target,
+              .name = "Scene Intermediate",
+          });
+        }
 
         initialized = true;
       }
@@ -732,13 +738,16 @@ for (const auto old_format : scene_intermediate_formats) {
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
-      reshade::unregister_addon(h_module);
       break;
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
+
+  if (fdw_reason == DLL_PROCESS_DETACH) {
+    reshade::unregister_addon(h_module);
+  }
 
   return TRUE;
 }

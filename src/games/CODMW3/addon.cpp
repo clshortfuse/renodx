@@ -315,43 +315,120 @@ void SaveExistingRawMouseRegistration() {
   }
 }
 
-bool RegisterRawMouse(HWND hwnd) {
-  if (hwnd == nullptr) return false;
+inline HANDLE g_raw_thread = nullptr;
+inline DWORD g_raw_thread_id = 0u;
+inline HWND g_raw_sink_hwnd = nullptr;
 
-  SaveExistingRawMouseRegistration();
+LRESULT CALLBACK RawInputSinkWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+  if (msg == WM_INPUT) {
+    alignas(RAWINPUT) std::array<uint8_t, 512u> storage = {};
+    UINT size = static_cast<UINT>(storage.size());
+    const UINT result = GetRawInputData(
+        reinterpret_cast<HRAWINPUT>(lparam),
+        RID_INPUT,
+        storage.data(),
+        &size,
+        sizeof(RAWINPUTHEADER));
+    if (result != static_cast<UINT>(-1) && result >= sizeof(RAWINPUTHEADER)) {
+      const auto* raw = reinterpret_cast<const RAWINPUT*>(storage.data());
+      if (raw->header.dwType == RIM_TYPEMOUSE
+          && (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u) {
+        if (raw->data.mouse.lLastX != 0) {
+          g_raw_total_x.fetch_add(static_cast<int64_t>(raw->data.mouse.lLastX), std::memory_order_relaxed);
+        }
+        if (raw->data.mouse.lLastY != 0) {
+          g_raw_total_y.fetch_add(static_cast<int64_t>(raw->data.mouse.lLastY), std::memory_order_relaxed);
+        }
+        g_raw_report_count.fetch_add(1u, std::memory_order_relaxed);
+      }
+    }
+    return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+DWORD WINAPI RawInputThreadProc(LPVOID) {
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = &RawInputSinkWndProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"RenoDX.CODMW3.RawInputSink";
+  RegisterClassExW(&wc);
+
+  HWND sink = CreateWindowExW(
+      0u, wc.lpszClassName, L"", 0u, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+  if (sink == nullptr) return 0u;
+  g_raw_sink_hwnd = sink;
 
   RAWINPUTDEVICE mouse = {};
-  mouse.usUsagePage = 0x01u;  // Generic desktop controls
-  mouse.usUsage = 0x02u;      // Mouse
-  // Match the established IW-family raw-input implementation: receive raw
-  // reports through the game window even if Windows momentarily changes focus.
-  // Actual camera injection still requires the game to be foreground.
+  mouse.usUsagePage = 0x01u;
+  mouse.usUsage = 0x02u;
   mouse.dwFlags = RIDEV_INPUTSINK;
-  mouse.hwndTarget = hwnd;
+  mouse.hwndTarget = sink;
+  if (!RegisterRawInputDevices(&mouse, 1u, sizeof(mouse))) {
+    DestroyWindow(sink);
+    g_raw_sink_hwnd = nullptr;
+    return 0u;
+  }
 
-  if (!RegisterRawInputDevices(&mouse, 1u, sizeof(mouse))) return false;
+  g_raw_registered.store(true, std::memory_order_release);
+  MSG msg = {};
+  while (GetMessageW(&msg, nullptr, 0u, 0u) > 0) {
+    DispatchMessageW(&msg);
+  }
+
+  RAWINPUTDEVICE remove = {};
+  remove.usUsagePage = 0x01u;
+  remove.usUsage = 0x02u;
+  remove.dwFlags = RIDEV_REMOVE;
+  remove.hwndTarget = nullptr;
+  RegisterRawInputDevices(&remove, 1u, sizeof(remove));
+
+  DestroyWindow(sink);
+  g_raw_sink_hwnd = nullptr;
+  g_raw_registered.store(false, std::memory_order_release);
+  return 0u;
+}
+
+bool RegisterRawMouse(HWND hwnd) {
+  if (hwnd == nullptr) return false;
+  if (g_raw_thread != nullptr) {
+    g_registered_hwnd = hwnd;
+    return true;
+  }
+
+  SaveExistingRawMouseRegistration();
+  g_raw_thread = CreateThread(
+      nullptr,
+      256u * 1024u,
+      &RawInputThreadProc,
+      nullptr,
+      STACK_SIZE_PARAM_IS_A_RESERVATION,
+      &g_raw_thread_id);
+  if (g_raw_thread == nullptr) return false;
 
   g_registered_hwnd = hwnd;
-  g_raw_registered.store(true, std::memory_order_release);
   RebaseRawDeltas();
   return true;
 }
 
 void RestoreRawMouseRegistration() {
-  if (!g_raw_registered.exchange(false, std::memory_order_acq_rel)) return;
+  if (g_raw_thread != nullptr) {
+    if (g_raw_thread_id != 0u) {
+      PostThreadMessageW(g_raw_thread_id, WM_QUIT, 0u, 0u);
+    }
+    WaitForSingleObject(g_raw_thread, 1000u);
+    CloseHandle(g_raw_thread);
+    g_raw_thread = nullptr;
+    g_raw_thread_id = 0u;
+  }
+  g_raw_registered.store(false, std::memory_order_release);
 
   if (g_saved_raw_registration_valid) {
     RegisterRawInputDevices(
         &g_saved_raw_registration,
         1u,
         sizeof(g_saved_raw_registration));
-  } else {
-    RAWINPUTDEVICE remove = {};
-    remove.usUsagePage = 0x01u;
-    remove.usUsage = 0x02u;
-    remove.dwFlags = RIDEV_REMOVE;
-    remove.hwndTarget = nullptr;
-    RegisterRawInputDevices(&remove, 1u, sizeof(remove));
   }
 
   g_registered_hwnd = nullptr;
@@ -687,17 +764,13 @@ bool InstallMessageHooks() {
 bool InstallHooks() {
   static std::atomic<bool> attempted{false};
   if (attempted.exchange(true, std::memory_order_acq_rel))
-    return g_iat_hooks_installed.load(std::memory_order_acquire) &&
-           g_cl_mouse_hook_installed.load(std::memory_order_acquire);
-  if (!InstallMessageHooks() || !InstallCLMouseEventHook()) {
-    RestoreIATHook(g_get_message_hook);
-    RestoreIATHook(g_peek_message_hook);
-    g_iat_hooks_installed.store(false, std::memory_order_release);
+    return g_cl_mouse_hook_installed.load(std::memory_order_acquire);
+  if (!InstallCLMouseEventHook()) {
     RemoveCLMouseEventHook();
 
     if (!g_logged_install_failure.exchange(true, std::memory_order_acq_rel)) {
       LogWarning(
-          "[MW3 Mouse Fix] Could not install the complete Plutonium-style mouse path; stock input left active rather than partially hooking it.");
+          "[MW3 Mouse Fix] Could not install CL_MouseEvent raw-delta hook; stock input left active.");
     }
     return false;
   }
@@ -729,7 +802,7 @@ void Update(HWND hwnd, bool enabled, bool overlay_capturing_mouse) {
       std::memory_order_acq_rel);
 
   if (!enabled || hwnd == nullptr) {
-    if (g_raw_registered.load(std::memory_order_acquire)) {
+    if (g_raw_thread != nullptr) {
       RestoreRawMouseRegistration();
     }
     RebaseRawDeltas();
@@ -738,17 +811,17 @@ void Update(HWND hwnd, bool enabled, bool overlay_capturing_mouse) {
 
   if (!InstallHooks()) return;
 
-  if (!g_raw_registered.load(std::memory_order_acquire)
+  if (g_raw_thread == nullptr
       || previous_hwnd != reinterpret_cast<uintptr_t>(hwnd)
       || g_registered_hwnd != hwnd) {
-    if (g_raw_registered.load(std::memory_order_acquire)) {
-      RestoreRawMouseRegistration();
-    }
-
-    if (!RegisterRawMouse(hwnd)) {
-      LogWarning(
-          "[MW3 Mouse Fix] RegisterRawInputDevices failed; stock mouse path remains active.");
-      return;
+    if (g_raw_thread == nullptr) {
+      if (!RegisterRawMouse(hwnd)) {
+        LogWarning(
+            "[MW3 Mouse Fix] Could not start raw-input sink thread; stock mouse path remains active.");
+        return;
+      }
+    } else {
+      g_registered_hwnd = hwnd;
     }
 
     g_raw_total_x.store(0, std::memory_order_relaxed);
@@ -758,7 +831,7 @@ void Update(HWND hwnd, bool enabled, bool overlay_capturing_mouse) {
     g_last_cl_mouse_tick.store(0u, std::memory_order_relaxed);
 
     LogInfo(
-        "[MW3 Mouse Fix] Raw mouse registered with RIDEV_INPUTSINK; high-rate reports will be accumulated and injected directly into CL_MouseEvent.");
+        "[MW3 Mouse Fix] Dedicated HWND_MESSAGE raw-input sink thread active; high-rate reports will be accumulated and injected directly into CL_MouseEvent.");
   }
 }
 
@@ -1543,6 +1616,7 @@ float force_windowed_borderless = 1.f;
 constexpr float TONE_MAP_TYPE_VANILLA = 0.f;
 constexpr float TONE_MAP_TYPE_RENODRT = 3.f;
 constexpr float TONE_MAP_TYPE_PSYCHOV24 = 24.f;
+constexpr float TONE_MAP_TYPE_PRISM = 31.f;
 
 inline bool IsCustomToneMapperEnabled() {
   return shader_injection.tone_map_type != TONE_MAP_TYPE_VANILLA;
@@ -4799,11 +4873,12 @@ renodx::utils::settings::Settings settings = {
         .label = "Tone Mapper",
         .section = "Tone Mapping",
         .tooltip = "Sets the tone mapper type",
-        .labels = {"Vanilla", "RenoDRT", "PsychoV24"},
+        .labels = {"Vanilla", "RenoDRT", "PsychoV35", "PrismTM"},
         .parse = [](float value) {
           if (value < 0.5f) return TONE_MAP_TYPE_VANILLA;
           if (value < 1.5f) return TONE_MAP_TYPE_RENODRT;
-          return TONE_MAP_TYPE_PSYCHOV24;
+          if (value < 2.5f) return TONE_MAP_TYPE_PSYCHOV24;
+          return TONE_MAP_TYPE_PRISM;
         },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -5035,9 +5110,9 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV24Compression",
         .binding = &shader_injection.psychov24_compression,
         .default_value = 0.f,
-        .label = "PsychoV24 Compression",
+        .label = "PsychoV35 Compression",
         .section = "Color Grading",
-        .tooltip = "PsychoV24 shoulder curve. 0 = auto compression, 50 = 1.00, 100 = 2.00, 200 = 4.00.",
+        .tooltip = "PsychoV35 shoulder curve. 0 = auto compression, 50 = 1.00, 100 = 2.00, 200 = 4.00.",
         .min = 0.f,
         .max = 400.f,
         .format = "%.2f",
@@ -5049,9 +5124,9 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV24ConeResponse",
         .binding = &shader_injection.psychov24_cone_response,
         .default_value = 50.f,
-        .label = "PsychoV24 Cone Response",
+        .label = "PsychoV35 Cone Response",
         .section = "Color Grading",
-        .tooltip = "Scales PsychoV24 cone response. 50 = 1.00 neutral. Higher values increase PsychoV24 contrast/purity response.",
+        .tooltip = "Scales PsychoV35 cone response. 50 = 1.00 neutral. Higher values increase PsychoV35 contrast/purity response.",
         .min = 0.f,
         .max = 100.f,
         .format = "%.2f",
@@ -5063,9 +5138,9 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV24GamutCompression",
         .binding = &shader_injection.psychov24_gamut_compression,
         .default_value = 100.f,
-        .label = "PsychoV24 Gamut Compression",
+        .label = "PsychoV35 Gamut Compression",
         .section = "Color Grading",
-        .tooltip = "PsychoV24 gamut compression strength.",
+        .tooltip = "PsychoV35 gamut compression strength.",
         .min = 0.f,
         .max = 100.f,
         .format = "%.2f",
@@ -5078,7 +5153,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.psychov24_gamut_mode,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
-        .label = "PsychoV24 Gamut Mode",
+        .label = "PsychoV35 Gamut Mode",
         .section = "Color Grading",
         .labels = {"BT709", "BT2020"},
         .is_enabled = []() { return IsPsychoV24Enabled(); },
@@ -5088,9 +5163,9 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV24HighlightSaturation",
         .binding = &shader_injection.psychov24_highlight_saturation,
         .default_value = 100.f,
-        .label = "PsychoV24 Highlight Saturation",
+        .label = "PsychoV35 Purity",
         .section = "Color Grading",
-        .tooltip = "Controls PsychoV24 highlight saturation inside the tonemapper. 100% is neutral; lower values reduce highlight color and higher values increase it.",
+        .tooltip = "Controls PsychoV35 adaptation-relative LMS purity. 100% is neutral.",
         .min = 0.f,
         .max = 200.f,
         .format = "%.0f%%",
@@ -5104,13 +5179,12 @@ renodx::utils::settings::Settings settings = {
         .default_value = 0.f,
         .label = "PsychoV24 Gamut Hue Restore",
         .section = "Color Grading",
-        .tooltip = "Restores the pre-gamut hue direction after PsychoV24 gamut compression. 0% disables it; 100% applies the full hue restoration.",
         .min = 0.f,
         .max = 100.f,
         .format = "%.0f%%",
-        .is_enabled = []() { return IsPsychoV24Enabled(); },
+        .is_enabled = []() { return false; },
         .parse = [](float value) { return value * 0.01f; },
-        .is_visible = []() { return current_settings_mode >= 2; },
+        .is_visible = []() { return false; },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeScene",

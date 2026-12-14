@@ -42,6 +42,7 @@ ShaderInjectData shader_injection = {
     .psychov_cone_response = 1.f,
     .psychov_gamut_compression = 1.f,
     .psychov_compression = 0.f,
+    .psychov_purity = 1.f,
     .tone_map_highlights = 1.f,
     .tone_map_shadows = 1.f,
     .tone_map_highlight_saturation = 1.f,
@@ -74,14 +75,13 @@ renodx::utils::settings::Settings settings = {
         .default_value = 1.f,
         .label = "Tone Mapper",
         .section = "Tone Mapping",
-        .tooltip = "Simple HDR keeps the game's grade and rolls off highlights with a lightweight curve. Vanilla keeps the original SDR clipping.",
-        .labels = {"Vanilla", "RenoDRT", "PsychoV30", "PrismTM", "Simple HDR"},
+        .tooltip = "Selects the HDR tonemapper. Vanilla keeps the original SDR clipping.",
+        .labels = {"Vanilla", "RenoDRT", "PsychoV35", "PrismTM"},
         .parse = [](float value) {
           if (value < 0.5f) return GEARS_TONE_MAP_VANILLA;
           if (value < 1.5f) return GEARS_TONE_MAP_RENODRT;
-          if (value < 2.5f) return GEARS_TONE_MAP_PSYCHOV30;
-          if (value < 3.5f) return GEARS_TONE_MAP_PRISM;
-          return GEARS_TONE_MAP_SIMPLE;
+          if (value < 2.5f) return GEARS_TONE_MAP_PSYCHOV35;
+          return GEARS_TONE_MAP_PRISM;
         },
     },
     new renodx::utils::settings::Setting{
@@ -230,34 +230,47 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.psychov_cone_response,
         .default_value = 1.f,
         .label = "Cone Response",
-        .section = "PsychoV30",
+        .section = "PsychoV35",
         .min = 0.1f,
         .max = 2.f,
         .format = "%.2f",
-        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type == GEARS_TONE_MAP_PSYCHOV30; },
+        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type == GEARS_TONE_MAP_PSYCHOV35; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PsychoVPurity",
+        .binding = &shader_injection.psychov_purity,
+        .default_value = 100.f,
+        .label = "Purity",
+        .section = "PsychoV35",
+        .tooltip = "Controls PsychoV35 adaptation-relative LMS purity. 100% = neutral.",
+        .min = 0.f,
+        .max = 200.f,
+        .format = "%.0f%%",
+        .parse = [](float value) { return value * 0.01f; },
+        .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type == GEARS_TONE_MAP_PSYCHOV35; },
     },
     new renodx::utils::settings::Setting{
         .key = "PsychoVGamutCompression",
         .binding = &shader_injection.psychov_gamut_compression,
         .default_value = 100.f,
         .label = "Gamut Compression",
-        .section = "PsychoV30",
+        .section = "PsychoV35",
         .min = 0.f,
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
-        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type == GEARS_TONE_MAP_PSYCHOV30; },
+        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type == GEARS_TONE_MAP_PSYCHOV35; },
     },
     new renodx::utils::settings::Setting{
         .key = "PsychoVCompression",
         .binding = &shader_injection.psychov_compression,
         .default_value = 0.f,
         .label = "Compression",
-        .section = "PsychoV30",
-        .tooltip = "Zero uses PsychoV30's automatic compression.",
+        .section = "PsychoV35",
+        .tooltip = "Zero uses PsychoV35's automatic compression.",
         .min = 0.f,
         .max = 4.f,
         .format = "%.2f",
-        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type == GEARS_TONE_MAP_PSYCHOV30; },
+        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type == GEARS_TONE_MAP_PSYCHOV35; },
     },
     new renodx::utils::settings::Setting{
         .key = "GearsShaderInjectionMode",

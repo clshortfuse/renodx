@@ -38,6 +38,7 @@ constexpr float TONE_MAP_TYPE_VANILLA = 0.f;
 constexpr float TONE_MAP_TYPE_RENODRT = 3.f;
 // Retain the existing preset ID for saved settings and live shader updates.
 constexpr float TONE_MAP_TYPE_PSYCHOV35 = 24.f;
+constexpr float TONE_MAP_TYPE_PRISM = 31.f;
 
 inline bool IsCustomToneMapperEnabled() {
   return shader_injection.tone_map_type != TONE_MAP_TYPE_VANILLA;
@@ -71,11 +72,12 @@ renodx::utils::settings::Settings settings = {
         .label = "Tone Mapper",
         .section = "Tone Mapping",
         .tooltip = "Sets the tone mapper type",
-        .labels = {"Vanilla", "RenoDRT", "PsychoV35"},
+        .labels = {"Vanilla", "RenoDRT", "PsychoV35", "PrismTM"},
         .parse = [](float value) {
           if (value < 0.5f) return TONE_MAP_TYPE_VANILLA;
           if (value < 1.5f) return TONE_MAP_TYPE_RENODRT;
-          return TONE_MAP_TYPE_PSYCHOV35;
+          if (value < 2.5f) return TONE_MAP_TYPE_PSYCHOV35;
+          return TONE_MAP_TYPE_PRISM;
         },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -109,18 +111,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the brightness of UI and HUD elements in nits",
         .min = 48.f,
         .max = 500.f,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapHDRBoost",
-        .binding = &shader_injection.hdr_boost,
-        .default_value = 35.f,
-        .label = "HDR Boost",
-        .section = "Tone Mapping",
-        .tooltip = "Expands bright scene values before tone mapping to create stronger HDR highlights. 0 disables the boost.",
-        .min = 0.f,
-        .max = 50.f,
-        .is_enabled = []() { return IsCustomToneMapperEnabled(); },
-        .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
         .key = "GammaCorrection",
@@ -474,15 +464,22 @@ const auto UPGRADE_TYPE_OUTPUT_SIZE = 1.f;
 const auto UPGRADE_TYPE_OUTPUT_RATIO = 2.f;
 const auto UPGRADE_TYPE_ANY = 3.f;
 
+std::atomic<bool> g_taa_drawn_this_frame{false};
+bool g_use_device_proxy = false;
+
 void OnPresent(reshade::api::command_queue* queue,
                reshade::api::swapchain* swapchain,
                const reshade::api::rect* source_rect,
                const reshade::api::rect* dest_rect,
                uint32_t dirty_rect_count,
                const reshade::api::rect* dirty_rects) {
-  auto* device = queue->get_device();
-  if (device->get_api() == reshade::api::device_api::opengl) {
-    shader_injection.custom_flip_uv_y = 1.f;
+  shader_injection.custom_taa_active =
+      g_taa_drawn_this_frame.exchange(false, std::memory_order_relaxed) ? 1.f : 0.f;
+  if (g_use_device_proxy) {
+    auto* device = queue->get_device();
+    if (device->get_api() == reshade::api::device_api::opengl) {
+      shader_injection.custom_flip_uv_y = 1.f;
+    }
   }
 }
 
@@ -605,13 +602,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           };
           renodx::utils::settings::LoadSetting(renodx::utils::settings::global_name, setting);
           bool use_device_proxy = setting->GetValue() == 1.f;
+          g_use_device_proxy = use_device_proxy;
           renodx::mods::swapchain::use_device_proxy = use_device_proxy;
           renodx::mods::swapchain::set_color_space = !use_device_proxy;
-          if (use_device_proxy) {
-            reshade::register_event<reshade::addon_event::present>(OnPresent);
-          } else {
+          if (!use_device_proxy) {
             shader_injection.custom_flip_uv_y = 0.f;
           }
+          reshade::register_event<reshade::addon_event::present>(OnPresent);
           settings.push_back(setting);
         }
 
@@ -735,6 +732,14 @@ for (const auto old_format : scene_intermediate_formats) {
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    if (auto it = custom_shaders.find(0x675543CFu); it != custom_shaders.end()) {
+      it->second.on_draw = [](reshade::api::command_list* cmd_list) {
+        g_taa_drawn_this_frame.store(true, std::memory_order_relaxed);
+        return true;
+      };
+    }
+  }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
   return TRUE;

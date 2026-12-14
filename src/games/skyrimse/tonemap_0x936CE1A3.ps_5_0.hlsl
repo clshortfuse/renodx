@@ -94,9 +94,7 @@ void main(
 
     // Push through swapchain pass for HDR scaling/encoding
     r0.xyz = renodx::color::gamma::DecodeSafe(r0.xyz);
-    r0.xyz = renodx::color::bt2020::from::BT709(r0.xyz);
-    r0.xyz = max(0, r0.xyz);
-    r0.xyz = renodx::draw::RenderIntermediatePass(r0.xyz);
+    r0.xyz = FinalizeSkyrimHDRIntermediate(r0.xyz);
 
     o0.xyz = r0.xyz;
     o0.w = r0.w;
@@ -108,9 +106,6 @@ void main(
     // Apply eye adaptation once, consistently in both HDR variants.
     float exposure = SafeFinite1(r2.y / max(r2.x, 1e-5f));
     r0.xyz = CompositeSkyrimHDRBloom(r0.xyz, r1.xyz, exposure, cb2[2]);
-
-    renodx::draw::Config config = renodx::draw::BuildConfig();
-    config.reno_drt_tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::HERMITE_SPLINE;
 
     // Native bloom composition and grading use the same gamma domain.
     // Color grading (in gamma space)
@@ -131,29 +126,15 @@ void main(
     // Linearize
     r0.xyz = renodx::color::gamma::DecodeSafe(r0.xyz);
 
-    // Optional grading brightness trial: smoothly extend highlights only.
-    // Neutral through reference white; approaches +25% linear luminance.
-    // Shared RGB gain preserves chromaticity; display mapping follows.
-    float gradeY = renodx::color::y::from::BT709(r0.xyz);
-    float gradeExcess = max(gradeY - 1.0f, 0.0f);
-    float gradeExtensionGain = 1.0f + 0.25f *
-        (gradeExcess * gradeExcess) / max(gradeY * gradeY, 1e-8f);
-    r0.xyz *= gradeExtensionGain;
-
-    // HDR Boost / inverse tone mapping. Applied only to the custom HDR path,
-    // after eye adaptation and before either HDR tone mapper.
-    r0.xyz = HDRBoost(r0.xyz, CUSTOM_HDR_BOOST);
-
     if (IsPsychoV35Mode()) {
       r0.xyz = ApplyPsychoV35HDRTonemap(r0.xyz, cb12[42].x);
+    } else if (IsPrismMode()) {
+      r0.xyz = ApplyPrismHDRTonemap(r0.xyz, cb12[42].x);
     } else {
-      r0.xyz = renodx::draw::ToneMapPass(r0.xyz, config);
+      r0.xyz = ApplyRenoDRTHDRTonemap(r0.xyz, cb12[42].x);
     }
 
-    // Encode to BT2020 to preserve WCG before TAA
-    r0.xyz = renodx::color::bt2020::from::BT709(r0.xyz);
-    r0.xyz = max(0, r0.xyz);
-    r0.xyz = renodx::draw::RenderIntermediatePass(r0.xyz);
+    r0.xyz = FinalizeSkyrimHDRIntermediate(r0.xyz);
 
     o0.xyz = r0.xyz;
     o0.w = r0.w;

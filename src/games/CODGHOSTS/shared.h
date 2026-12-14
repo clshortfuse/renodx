@@ -121,6 +121,30 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_TONE_MAP_TYPE_PRISM 4.f
 #endif
 
+#ifndef RENODX_TONE_MAP_TYPE_PSYCHOV35
+#define RENODX_TONE_MAP_TYPE_PSYCHOV35 35.f
+#endif
+
+#ifndef RENODX_PSYCHOV35_COMPRESSION
+#define RENODX_PSYCHOV35_COMPRESSION shader_injection.psychov24_compression
+#endif
+
+#ifndef RENODX_PSYCHOV35_GAMUT_COMPRESSION
+#define RENODX_PSYCHOV35_GAMUT_COMPRESSION shader_injection.psychov24_gamut_compression
+#endif
+
+#ifndef RENODX_PSYCHOV35_GAMUT_MODE
+#define RENODX_PSYCHOV35_GAMUT_MODE shader_injection.psychov24_gamut_mode
+#endif
+
+#ifndef RENODX_PSYCHOV35_CONE_RESPONSE
+#define RENODX_PSYCHOV35_CONE_RESPONSE shader_injection.psychov24_cone_response
+#endif
+
+#ifndef RENODX_PSYCHOV35_PURITY
+#define RENODX_PSYCHOV35_PURITY shader_injection.psychov24_highlight_saturation
+#endif
+
 // Legacy definitions support the inactive archived Pragmap source.
 #ifndef RENODX_TONE_MAP_TYPE_PRAGMAP
 #define RENODX_TONE_MAP_TYPE_PRAGMAP 4.f

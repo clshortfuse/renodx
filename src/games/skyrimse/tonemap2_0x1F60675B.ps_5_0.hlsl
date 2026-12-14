@@ -96,9 +96,7 @@ void main(
 
     // Push through swapchain pass for HDR scaling/encoding
     r0.xyz = renodx::color::gamma::DecodeSafe(r0.xyz);
-    r0.xyz = renodx::color::bt2020::from::BT709(r0.xyz);
-    r0.xyz = max(0, r0.xyz);
-    r0.xyz = renodx::draw::RenderIntermediatePass(r0.xyz);
+    r0.xyz = FinalizeSkyrimHDRIntermediate(r0.xyz);
 
     o0.xyz = r0.xyz;
     o0.w = r0.w;
@@ -110,9 +108,6 @@ void main(
     // Apply eye adaptation once, consistently in both HDR variants.
     float exposure = SafeFinite1(r2.y / max(r2.x, 1e-5f));
     r0.xyz = CompositeSkyrimHDRBloom(r0.xyz, r1.xyz, exposure, cb2[2]);
-
-    renodx::draw::Config config = renodx::draw::BuildConfig();
-    config.reno_drt_tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::HERMITE_SPLINE;
 
     // Native bloom composition and grading use the same gamma domain.
     // Color grading
@@ -133,38 +128,23 @@ void main(
     // Linearize and encode
     r0.xyz = renodx::color::gamma::DecodeSafe(r0.xyz);
 
-    // Optional grading brightness trial: smoothly extend highlights only.
-    // Neutral through reference white; approaches +25% linear luminance.
-    // Shared RGB gain preserves chromaticity; display mapping follows.
-    float gradeY = renodx::color::y::from::BT709(r0.xyz);
-    float gradeExcess = max(gradeY - 1.0f, 0.0f);
-    float gradeExtensionGain = 1.0f + 0.25f *
-        (gradeExcess * gradeExcess) / max(gradeY * gradeY, 1e-8f);
-    r0.xyz *= gradeExtensionGain;
-
-    // HDR Boost / inverse tone mapping. Applied only to the custom HDR path,
-    // after eye adaptation and before either HDR tone mapper.
-    r0.xyz = HDRBoost(r0.xyz, CUSTOM_HDR_BOOST);
-
     if (IsPsychoV35Mode()) {
       r0.xyz = ApplyPsychoV35HDRTonemap(r0.xyz, cb12[42].x);
+    } else if (IsPrismMode()) {
+      r0.xyz = ApplyPrismHDRTonemap(r0.xyz, cb12[42].x);
     } else {
-      r0.xyz = renodx::draw::ToneMapPass(r0.xyz, config);
+      r0.xyz = ApplyRenoDRTHDRTonemap(r0.xyz, cb12[42].x);
     }
 
-    r0.xyz = renodx::color::bt2020::from::BT709(r0.xyz);
-    r0.xyz = max(0, r0.xyz);
-
-    // Vanilla fade/tint blend — reduce strength to prevent washout
-    float blendStrength = cb2[5].w * 0;  // TUNE: 0 = disable entirely, 1 = full vanilla
-    float4 preBlend = float4(r0.xyz, r0.w);
-    r1.xyzw = cb2[5].xyzw - preBlend;
-    preBlend = blendStrength * r1.xyzw + preBlend;
-    r0.xyz = preBlend.xyz;
-    r0.w = preBlend.w;
+    // Apply Skyrim's screen fade/tint cleanly in linear BT.709 space.
+    float blendStrength = saturate(cb2[5].w);
+    if (blendStrength > 0.f) {
+      float3 fadeColor = renodx::color::gamma::DecodeSafe(saturate(cb2[5].xyz));
+      r0.xyz = lerp(r0.xyz, fadeColor, blendStrength);
+    }
 
     // Final output
-    r0.xyz = renodx::draw::RenderIntermediatePass(r0.xyz);
+    r0.xyz = FinalizeSkyrimHDRIntermediate(r0.xyz);
 
     o0.xyz = r0.xyz;
     o0.w = r0.w;

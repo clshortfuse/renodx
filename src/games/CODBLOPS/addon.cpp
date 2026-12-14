@@ -16,17 +16,18 @@
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 #include <d3d9.h>
-#include <d3dcompiler.h>
 
 #include <embed/shaders.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <iomanip>
 #include <iterator>
 #include <limits>
@@ -41,6 +42,7 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/platform.hpp"
 #include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
 #include "./shared.h"
@@ -327,46 +329,118 @@ void SnapshotExistingRawMouseRegistration() {
   }
 }
 
-bool RegisterRawMouse(HWND hwnd) {
-  if (hwnd == nullptr) return false;
+inline HANDLE g_raw_thread = nullptr;
+inline DWORD g_raw_thread_id = 0u;
+inline HWND g_raw_sink_hwnd = nullptr;
 
-  if (!g_raw_registered.load(std::memory_order_acquire)) {
-    SnapshotExistingRawMouseRegistration();
+LRESULT CALLBACK RawInputSinkWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+  if (msg == WM_INPUT) {
+    alignas(RAWINPUT) std::array<uint8_t, 512u> storage = {};
+    UINT size = static_cast<UINT>(storage.size());
+    const UINT result = GetRawInputData(
+        reinterpret_cast<HRAWINPUT>(lparam),
+        RID_INPUT,
+        storage.data(),
+        &size,
+        sizeof(RAWINPUTHEADER));
+    if (result != static_cast<UINT>(-1) && result >= sizeof(RAWINPUTHEADER)) {
+      const auto* raw = reinterpret_cast<const RAWINPUT*>(storage.data());
+      if (raw->header.dwType == RIM_TYPEMOUSE
+          && (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u) {
+        if (raw->data.mouse.lLastX != 0) {
+          g_raw_total_x.fetch_add(static_cast<int64_t>(raw->data.mouse.lLastX), std::memory_order_relaxed);
+        }
+        if (raw->data.mouse.lLastY != 0) {
+          g_raw_total_y.fetch_add(static_cast<int64_t>(raw->data.mouse.lLastY), std::memory_order_relaxed);
+        }
+      }
+    }
+    return 0;
   }
+  return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+DWORD WINAPI RawInputThreadProc(LPVOID) {
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = &RawInputSinkWndProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"RenoDX.CODBLOPS.RawInputSink";
+  RegisterClassExW(&wc);
+
+  HWND sink = CreateWindowExW(
+      0u, wc.lpszClassName, L"", 0u, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+  if (sink == nullptr) return 0u;
+  g_raw_sink_hwnd = sink;
 
   RAWINPUTDEVICE mouse = {};
   mouse.usUsagePage = 0x01u;
   mouse.usUsage = 0x02u;
-  // Deliberately DO NOT use RIDEV_NOLEGACY. The native engine continues to get
-  // button/wheel messages; only high-rate movement messages are filtered while
-  // relative gameplay capture is active.
-  mouse.dwFlags = 0u;
-  mouse.hwndTarget = hwnd;
-
+  mouse.dwFlags = RIDEV_INPUTSINK;
+  mouse.hwndTarget = sink;
   if (!RegisterRawInputDevices(&mouse, 1u, sizeof(mouse))) {
-    return false;
+    DestroyWindow(sink);
+    g_raw_sink_hwnd = nullptr;
+    return 0u;
   }
 
-  g_registered_hwnd = hwnd;
   g_raw_registered.store(true, std::memory_order_release);
+  MSG msg = {};
+  while (GetMessageW(&msg, nullptr, 0u, 0u) > 0) {
+    DispatchMessageW(&msg);
+  }
+
+  RAWINPUTDEVICE remove = {};
+  remove.usUsagePage = 0x01u;
+  remove.usUsage = 0x02u;
+  remove.dwFlags = RIDEV_REMOVE;
+  remove.hwndTarget = nullptr;
+  RegisterRawInputDevices(&remove, 1u, sizeof(remove));
+
+  DestroyWindow(sink);
+  g_raw_sink_hwnd = nullptr;
+  g_raw_registered.store(false, std::memory_order_release);
+  return 0u;
+}
+
+bool RegisterRawMouse(HWND hwnd) {
+  if (hwnd == nullptr) return false;
+  if (g_raw_thread != nullptr) {
+    g_registered_hwnd = hwnd;
+    return true;
+  }
+
+  SnapshotExistingRawMouseRegistration();
+  g_raw_thread = CreateThread(
+      nullptr,
+      256u * 1024u,
+      &RawInputThreadProc,
+      nullptr,
+      STACK_SIZE_PARAM_IS_A_RESERVATION,
+      &g_raw_thread_id);
+  if (g_raw_thread == nullptr) return false;
+
+  g_registered_hwnd = hwnd;
   return true;
 }
 
 void RestoreRawMouseRegistration() {
-  if (!g_raw_registered.exchange(false, std::memory_order_acq_rel)) return;
+  if (g_raw_thread != nullptr) {
+    if (g_raw_thread_id != 0u) {
+      PostThreadMessageW(g_raw_thread_id, WM_QUIT, 0u, 0u);
+    }
+    WaitForSingleObject(g_raw_thread, 1000u);
+    CloseHandle(g_raw_thread);
+    g_raw_thread = nullptr;
+    g_raw_thread_id = 0u;
+  }
+  g_raw_registered.store(false, std::memory_order_release);
 
   if (g_saved_raw_registration_valid) {
     RegisterRawInputDevices(
         &g_saved_raw_registration,
         1u,
         sizeof(g_saved_raw_registration));
-  } else {
-    RAWINPUTDEVICE remove = {};
-    remove.usUsagePage = 0x01u;
-    remove.usUsage = 0x02u;
-    remove.dwFlags = RIDEV_REMOVE;
-    remove.hwndTarget = nullptr;
-    RegisterRawInputDevices(&remove, 1u, sizeof(remove));
   }
 
   g_registered_hwnd = nullptr;
@@ -662,48 +736,23 @@ bool InstallHooks() {
         g_set_cursor_hook.original);
   }
 
-  const bool peek_message = FindAndPatchMainExeIAT(
-      "user32.dll",
-      "PeekMessageA",
-      reinterpret_cast<void*>(&HookPeekMessageA),
-      g_peek_message_hook);
-  if (peek_message) {
-    g_original_peek_message_a = reinterpret_cast<PeekMessageAFn>(
-        g_peek_message_hook.original);
-  }
-
-  const bool get_message = FindAndPatchMainExeIAT(
-      "user32.dll",
-      "GetMessageA",
-      reinterpret_cast<void*>(&HookGetMessageA),
-      g_get_message_hook);
-  if (get_message) {
-    g_original_get_message_a = reinterpret_cast<GetMessageAFn>(
-        g_get_message_hook.original);
-  }
-
-  const bool complete =
-      got_cursor && set_cursor && peek_message && get_message;
+  const bool complete = got_cursor && set_cursor;
   if (!complete) {
-    RestoreIATHook(g_get_message_hook);
-    RestoreIATHook(g_peek_message_hook);
     RestoreIATHook(g_set_cursor_hook);
     RestoreIATHook(g_get_cursor_hook);
     g_original_get_cursor_pos = nullptr;
     g_original_set_cursor_pos = nullptr;
-    g_original_peek_message_a = nullptr;
-    g_original_get_message_a = nullptr;
 
     if (!g_logged_install_failure.exchange(true, std::memory_order_acq_rel)) {
       LogWarning(
-          "[CoD Mouse Fix] Could not find all four stock user32 IAT entries (GetCursorPos/SetCursorPos/PeekMessageA/GetMessageA); high-polling fix left disabled rather than partially hooking input.");
+          "[CoD Mouse Fix] Could not find stock user32 IAT entries (GetCursorPos/SetCursorPos); high-polling fix left disabled.");
     }
     return false;
   }
 
   g_hooks_installed.store(true, std::memory_order_release);
   LogInfo(
-      "[CoD Mouse Fix] High-polling-rate input hooks installed: Raw Input accumulation + gameplay-only WM_INPUT/WM_MOUSEMOVE burst draining + native cursor-delta bridge.");
+      "[CoD Mouse Fix] High-polling-rate cursor hooks installed with dedicated HWND_MESSAGE raw-input sink thread.");
   return true;
 }
 
@@ -740,7 +789,7 @@ void Update(HWND hwnd, bool enabled, bool overlay_capturing_mouse) {
           std::memory_order_acq_rel);
 
   if (!enabled || hwnd == nullptr) {
-    if (g_raw_registered.load(std::memory_order_acquire)) {
+    if (g_raw_thread != nullptr) {
       RestoreRawMouseRegistration();
     }
     return;
@@ -748,16 +797,17 @@ void Update(HWND hwnd, bool enabled, bool overlay_capturing_mouse) {
 
   if (!InstallHooks()) return;
 
-  if (!g_raw_registered.load(std::memory_order_acquire)
+  if (g_raw_thread == nullptr
       || previous_hwnd != reinterpret_cast<uintptr_t>(hwnd)
       || g_registered_hwnd != hwnd) {
-    if (g_raw_registered.load(std::memory_order_acquire)) {
-      RestoreRawMouseRegistration();
-    }
-    if (!RegisterRawMouse(hwnd)) {
-      LogWarning(
-          "[CoD Mouse Fix] RegisterRawInputDevices failed; native mouse path remains active.");
-      return;
+    if (g_raw_thread == nullptr) {
+      if (!RegisterRawMouse(hwnd)) {
+        LogWarning(
+            "[CoD Mouse Fix] Could not start raw-input sink thread; native mouse path remains active.");
+        return;
+      }
+    } else {
+      g_registered_hwnd = hwnd;
     }
 
     g_raw_total_x.store(0, std::memory_order_relaxed);
@@ -905,6 +955,14 @@ constexpr std::array<uint8_t, 2> CODBO_FPS_WAIT_BRANCH_PATCHED = {0xEBu, 0x1Bu};
 constexpr uintptr_t CODBO_FPS_SLEEP_ARG_RVA = 0x0042C8F3u;
 constexpr std::array<uint8_t, 2> CODBO_FPS_SLEEP_ARG_ORIGINAL = {0x6Au, 0x01u};
 constexpr std::array<uint8_t, 2> CODBO_FPS_SLEEP_ARG_PATCHED = {0x6Au, 0x00u};
+// R_SyncGpu (VA 0x006EBB40) unconditionally stalls the Present thread on
+// IDirect3DQuery9::GetData every frame. With DXGI Flip Model (SwapChainDeviceProxy)
+// + Present-thread QPC pacing, this D3D9 fence stall double-blocks the CPU on
+// GPUWait. Patching `jz 0x6EBB88` at RVA 0x002EBB5E to `jmp 0x6EBB88` skips the
+// redundant CPU-side fence spin cleanly.
+constexpr uintptr_t CODBO_GPU_SYNC_SKIP_RVA = 0x002EBB5Eu;
+constexpr std::array<uint8_t, 2> CODBO_GPU_SYNC_SKIP_ORIGINAL = {0x74u, 0x28u};
+constexpr std::array<uint8_t, 2> CODBO_GPU_SYNC_SKIP_PATCHED = {0xEBu, 0x28u};
 
 // Retail T5 command buffer (verified in the supplied Steam t5sp/BlackOps build).
 // VA 0x0049B930 / RVA 0x0009B930: Cbuf_AddText(int localClientNum, const char* text).
@@ -967,7 +1025,9 @@ constexpr std::array<uint8_t, 8> CODBO_DVAR_FIND_VAR_PROLOGUE = {
     0x8Bu, 0x44u, 0x24u, 0x04u, 0x85u, 0xC0u, 0x74u, 0x1Au};
 
 float codbo_renderer_sync_fix = 1.f;
+float codbo_custom_fps_limit = 0.f;
 std::atomic<bool> g_codbo_renderer_sync_enabled{true};
+std::atomic<int> g_codbo_custom_fps_limit{0};
 std::atomic<bool> g_codbo_fps_patch_installed{false};
 std::atomic<bool> g_codbo_fps_patch_attempted{false};
 std::atomic<uint64_t> g_codbo_fps_state_repairs{0u};
@@ -993,6 +1053,7 @@ using BlackOpsCbufAddTextFn = void(__cdecl*)(int, const char*);
 
 std::atomic<bool> g_codbo_startup_commands_submitted{false};
 std::atomic<bool> g_codbo_last_foreground{false};
+std::atomic<uint32_t> g_codbo_pacing_focus_epoch{0u};
 std::atomic<uint64_t> g_codbo_focus_reasserts{0u};
 bool g_codbo_cbuf_signature_error_logged = false;
 
@@ -1196,12 +1257,6 @@ void MaintainBlackOpsHardUnlimitedCode() {
       CODBO_FPS_WAIT_BRANCH_PATCHED, "R_WaitEndTime final wait-branch bypass");
 }
 
-bool ReadBlackOpsBoolDvar(void* dvar) {
-  if (dvar == nullptr) return false;
-  const auto* bytes = reinterpret_cast<const uint8_t*>(dvar);
-  return bytes[CODBO_DVAR_CURRENT_OFFSET] != 0u;
-}
-
 int ReadBlackOpsIntDvar(void* dvar) {
   if (dvar == nullptr) return 0;
   const auto* bytes = reinterpret_cast<const uint8_t*>(dvar);
@@ -1240,12 +1295,9 @@ bool EnsureBlackOpsPlutoniumBusyWaitDvar() {
 
   const auto register_bool = reinterpret_cast<BlackOpsDvarRegisterBoolFn>(
       base + CODBO_DVAR_REGISTER_BOOL_RVA);
-  // V7 enables the smooth limiter from the first frame when this dvar has not
-  // already been created. The delayed command pass still reasserts the setting
-  // after config loading without touching com_maxfps itself.
   g_codbo_busy_wait_dvar = register_bool(
-      "com_busyWait", true, CODBO_PLUTO_BUSYWAIT_FLAGS,
-      "Uses the RenoDX smooth internal frame limiter instead of the stock Sleep(1) loop.");
+      "com_busyWait", g_codbo_renderer_sync_enabled.load(std::memory_order_acquire), CODBO_PLUTO_BUSYWAIT_FLAGS,
+      "Mirrors the RenoDX Smooth Frame Pacing setting.");
   return g_codbo_busy_wait_dvar != nullptr;
 }
 
@@ -1256,17 +1308,16 @@ bool EnsureBlackOpsPlutoniumBusyWaitDvar() {
 // Stock T5/BO1 paces com_maxfps with a millisecond clock plus a Sleep(1) retry
 // loop. V7 keeps com_maxfps as the user-facing target, but replaces that coarse
 // wait with an absolute QPC schedule. Most of the wait is spent in a high-
-// resolution waitable timer; only the final few hundred microseconds use
-// Sleep(0)/SwitchToThread and a very small YieldProcessor finish. Deadlines are
-// advanced from the previous deadline rather than from the current time, which
-// prevents accumulated drift and the long/short sawtooth common to relative
-// Sleep(1) frame caps.
+// resolution waitable timer; a bounded spin finishes the wait without yielding
+// into another thread's time slice. Normal frames preserve absolute phase.
+// Focus changes and significant overruns restart the phase without catching up.
 struct BlackOpsSmoothLimiterState {
   uint64_t qpc_frequency = 0u;
   double next_deadline = 0.0;
   int target_fps = 0;
   HANDLE timer = nullptr;
   double wake_error_us = 250.0;
+  uint32_t focus_epoch = 0u;
   bool initialized = false;
 };
 thread_local BlackOpsSmoothLimiterState g_codbo_smooth_limiter;
@@ -1317,12 +1368,24 @@ void BlackOpsSmoothLimitFrame(int target_fps) {
 
   const double period_ticks = static_cast<double>(frequency)
       / static_cast<double>(target_fps);
+  const double ticks_per_us = static_cast<double>(frequency) / 1000000.0;
+  constexpr double LATE_REANCHOR_US = 250.0;
   uint64_t now = BlackOpsQpcNow();
 
   auto& state = g_codbo_smooth_limiter;
+  const uint32_t focus_epoch = g_codbo_pacing_focus_epoch.load(std::memory_order_acquire);
+  if (state.initialized && state.focus_epoch != focus_epoch) {
+    state.focus_epoch = focus_epoch;
+    state.target_fps = target_fps;
+    state.wake_error_us = 250.0;
+    state.next_deadline = static_cast<double>(now);
+    return;
+  }
   if (!state.initialized || state.target_fps != target_fps) {
     state.initialized = true;
+    state.focus_epoch = focus_epoch;
     state.target_fps = target_fps;
+    state.wake_error_us = 250.0;
     state.next_deadline = static_cast<double>(now) + period_ticks;
   } else {
     const double candidate_deadline = state.next_deadline + period_ticks;
@@ -1342,54 +1405,44 @@ void BlackOpsSmoothLimitFrame(int target_fps) {
     state.next_deadline = candidate_deadline;
   }
 
-  const double ticks_per_us = static_cast<double>(frequency) / 1000000.0;
-  const double coarse_floor_us = 650.0;
-  const double spin_finish_us = 100.0;
-
+  HANDLE timer = GetBlackOpsSmoothLimiterTimer();
   for (;;) {
     now = BlackOpsQpcNow();
     const double remaining_ticks = state.next_deadline - static_cast<double>(now);
-    if (remaining_ticks <= 0.0) break;
+    if (remaining_ticks <= 0.0) {
+      // A late timer or preemption during the final wait can miss the deadline
+      // even when the frame originally arrived on time.
+      if (-remaining_ticks > LATE_REANCHOR_US * ticks_per_us) {
+        state.next_deadline = static_cast<double>(now);
+      }
+      return;
+    }
     const double remaining_us = remaining_ticks / ticks_per_us;
 
-    // Use a kernel wait for the long portion. The adaptive headroom absorbs
-    // normal timer wake jitter without permanently busy-spinning a CPU core.
     const double adaptive_headroom_us = std::clamp(
-        state.wake_error_us + 200.0, coarse_floor_us, 1800.0);
-    if (remaining_us > adaptive_headroom_us + 250.0) {
-      HANDLE timer = GetBlackOpsSmoothLimiterTimer();
-      if (timer != nullptr) {
-        const double sleep_us = remaining_us - adaptive_headroom_us;
-        LARGE_INTEGER due = {};
-        due.QuadPart = -static_cast<LONGLONG>(sleep_us * 10.0);
-        const uint64_t before = BlackOpsQpcNow();
-        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-          WaitForSingleObject(timer, INFINITE);
-          const uint64_t after = BlackOpsQpcNow();
-          const double actual_us = static_cast<double>(after - before) / ticks_per_us;
-          const double error = std::max(0.0, actual_us - sleep_us);
-          state.wake_error_us = state.wake_error_us * 0.90 + error * 0.10;
-          continue;
-        }
+        state.wake_error_us + 150.0, 250.0, 650.0);
+    if (timer != nullptr && remaining_us > adaptive_headroom_us + 100.0) {
+      const double sleep_us = remaining_us - adaptive_headroom_us;
+      LARGE_INTEGER due = {};
+      due.QuadPart = -static_cast<LONGLONG>(sleep_us * 10.0);
+      if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)
+          && WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0) {
+        const double actual_us = static_cast<double>(BlackOpsQpcNow() - now) / ticks_per_us;
+        const double overshoot_us = actual_us - sleep_us;
+        state.wake_error_us = std::clamp(std::max(state.wake_error_us * 0.92, overshoot_us), 0.0, 500.0);
+        continue;
       }
-      // Compatibility fallback if a waitable timer is unavailable.
-      Sleep(0);
+      timer = nullptr;
       continue;
     }
 
-    if (remaining_us > 300.0) {
-      if (!SwitchToThread()) Sleep(0);
+    if (timer == nullptr && remaining_us > 750.0) {
+      if (!SwitchToThread()) {
+        Sleep(0);
+      }
       continue;
     }
 
-    if (remaining_us > spin_finish_us) {
-      Sleep(0);
-      continue;
-    }
-
-    // Keep the pure spin tiny. At 100 us this is at most ~1.2% of one logical
-    // core at 120 FPS, and usually much less because scheduler yields consume
-    // most of the final phase.
     YieldProcessor();
   }
 }
@@ -1399,23 +1452,15 @@ int __cdecl BlackOpsPlutoniumWaitDecision(
   (void)current_time;
   (void)target_time;
 
-  // V7 keeps com_maxfps as the actual internal cap. com_maxfps <= 0 remains
-  // unlimited. We no longer hard-force the renderer read to zero and no longer
-  // patch the final wait branch.
-  if (!EnsureBlackOpsPlutoniumBusyWaitDvar()
-      || !ReadBlackOpsBoolDvar(g_codbo_busy_wait_dvar)) {
+  // V7 keeps com_maxfps as the actual internal cap. When Smooth Frame Pacing is
+  // enabled, bypass the stock main-thread Sleep(1) loop here and pace on the
+  // D3D9 Present thread instead so async render-thread jitter cannot sawtooth
+  // MsBetweenPresents.
+  if (!g_codbo_renderer_sync_enabled.load(std::memory_order_acquire)) {
     return 0;  // exact retail path when the smooth limiter is disabled
   }
 
-  const int max_fps = ReadBlackOpsIntDvar(
-      ReadBlackOpsDvarGlobal(CODBO_COM_MAXFPS_DVAR_PTR_RVA));
-  if (max_fps <= 0 || max_fps > 1000) {
-    ResetBlackOpsSmoothLimiter();
-    return 1;
-  }
-
-  BlackOpsSmoothLimitFrame(max_fps);
-  return 1;  // our absolute-time limiter completed the frame wait
+  return 1;
 }
 
 bool InstallBlackOpsPlutoniumWaitHook() {
@@ -1726,37 +1771,37 @@ bool SubmitBlackOpsCommandText(const char* text) {
   return true;
 }
 
+const char* BlackOpsBusyWaitCommand(bool enabled) {
+  return enabled ? "com_busyWait 1\nr_gpuSync 0\n" : "com_busyWait 0\nr_gpuSync 1\n";
+}
+
 void SubmitBlackOpsPlutoniumStartupCommands(bool focus_reassert) {
-  // Run through the engine command buffer, not raw dvar writes. The delayed
-  // initial submission is intentionally after config initialization, and focus
-  // regain gets a tiny reassert because this retail build can restore its
-  // foreground max-FPS state when activation changes.
-  static constexpr const char* kInitialCommands =
-      "com_busyWait 1\n"
-      "ui_allowConsole 1\n"
-      "monkeytoy 0\n"
-      "sv_disableClientConsole 0\n"
-      "bind ~ \"toggleconsole\"\n"
-      "bind ` \"toggleconsole\"\n";
-  static constexpr const char* kFocusCommands =
-      "com_busyWait 1\n"
+  // Mirror the saved RenoDX mode after config initialization and on focus regain.
+  static constexpr const char* CONSOLE_COMMANDS =
       "ui_allowConsole 1\n"
       "monkeytoy 0\n"
       "sv_disableClientConsole 0\n";
+  const bool smooth_pacing_enabled = g_codbo_renderer_sync_enabled.load(std::memory_order_acquire);
+  std::string commands = BlackOpsBusyWaitCommand(smooth_pacing_enabled);
+  commands += CONSOLE_COMMANDS;
+  if (!focus_reassert) {
+    commands += "bind ~ \"toggleconsole\"\n"
+                "bind ` \"toggleconsole\"\n";
+  }
 
-  if (!SubmitBlackOpsCommandText(focus_reassert ? kFocusCommands : kInitialCommands))
-    return;
+  if (!SubmitBlackOpsCommandText(commands.c_str())) return;
 
   if (focus_reassert) {
     const uint64_t count = g_codbo_focus_reasserts.fetch_add(
         1u, std::memory_order_relaxed) + 1u;
     if (count <= 2u) {
       LogBlackOpsSync(reshade::log::level::info,
-          "[BlackOps Commands] foreground focus regained: queued com_busyWait 1 and console-state reassert through Cbuf_AddText; com_maxfps is left at the user-selected value.");
+          smooth_pacing_enabled ? "[BlackOps Frame Pacing] Focus regained with smooth pacing enabled."
+                                : "[BlackOps Frame Pacing] Focus regained with smooth pacing disabled.");
     }
   } else {
     LogBlackOpsSync(reshade::log::level::info,
-        "[BlackOps Commands] post-config command pass queued through Cbuf_AddText: com_busyWait 1 + native console binds/state; com_maxfps is preserved as the smooth internal cap target.");
+        "[BlackOps Commands] Queued the saved Smooth Frame Pacing mode and the native console binds.");
   }
 }
 
@@ -1906,10 +1951,22 @@ bool InstallBlackOpsSmoothFPSFix() {
   if (g_codbo_fps_patch_attempted.exchange(true, std::memory_order_acq_rel)) return false;
   if (!VerifyBlackOpsSyncTargetBuild(false)) return false;
 
-  // V7 deliberately restores stock com_maxfps semantics. We do not patch the
-  // registration default, renderer read or final branch. Only the timing method
-  // inside R_WaitEndTime is replaced.
+  // Patch the stock com_maxfps read at RVA 0x42C875 (`mov ecx, [edx+0x18]` ->
+  // `xor ecx, ecx; nop`) so the engine computes minMsec = 1 instead of
+  // `1000 / 85 = 11 ms`. Without this, even bypassing R_WaitEndTime's Sleep
+  // loop still advances the engine frame clock in 11 ms (~88-90 FPS) steps.
+  PatchBlackOpsBytes(
+      CODBO_FPS_READ_RVA, CODBO_FPS_READ_ORIGINAL, CODBO_FPS_READ_PATCHED);
+  PatchBlackOpsBytes(
+      CODBO_GPU_SYNC_SKIP_RVA, CODBO_GPU_SYNC_SKIP_ORIGINAL,
+      CODBO_GPU_SYNC_SKIP_PATCHED);
+
   if (!InstallBlackOpsPlutoniumWaitHook()) {
+    PatchBlackOpsBytes(
+        CODBO_GPU_SYNC_SKIP_RVA, CODBO_GPU_SYNC_SKIP_PATCHED,
+        CODBO_GPU_SYNC_SKIP_ORIGINAL);
+    PatchBlackOpsBytes(
+        CODBO_FPS_READ_RVA, CODBO_FPS_READ_PATCHED, CODBO_FPS_READ_ORIGINAL);
     LogBlackOpsSync(reshade::log::level::warning,
         "[BlackOps Frame Pacing] V7 could not install the smooth R_WaitEndTime hook.");
     return false;
@@ -1922,7 +1979,8 @@ bool InstallBlackOpsSmoothFPSFix() {
 
   g_codbo_fps_patch_installed.store(true, std::memory_order_release);
   LogBlackOpsSync(reshade::log::level::info,
-      "[BlackOps Frame Pacing] V7.0 SMOOTH INTERNAL CAP active: com_maxfps remains the user-facing game cap, but stock Sleep(1) pacing is replaced by an absolute QPC deadline limiter with high-resolution coarse waits, scheduler yields near the deadline, a <=100us fine finish, and MW3-style immediate late-frame re-anchoring. No hard-unlimited byte patches or per-Present dvar rewrites are active.");
+      "[BlackOps Frame Pacing] Installed the smooth internal limiter. Uses com_maxfps, high-resolution waits, "
+      "and a bounded spin. The pacing phase resets on focus changes and late wakes.");
   return true;
 }
 
@@ -1930,6 +1988,11 @@ void ShutdownBlackOpsSmoothFPSFix() {
   g_codbo_fps_patch_installed.store(false, std::memory_order_release);
   ShutdownBlackOpsSetClientDvarGuard();
   ShutdownBlackOpsPlutoniumWaitHook();
+  PatchBlackOpsBytes(
+      CODBO_GPU_SYNC_SKIP_RVA, CODBO_GPU_SYNC_SKIP_PATCHED,
+      CODBO_GPU_SYNC_SKIP_ORIGINAL);
+  PatchBlackOpsBytes(
+      CODBO_FPS_READ_RVA, CODBO_FPS_READ_PATCHED, CODBO_FPS_READ_ORIGINAL);
   ResetBlackOpsSmoothLimiter();
 }
 
@@ -2131,11 +2194,11 @@ DWORD WINAPI HookBlackOpsWaitForSingleObject(HANDLE handle, DWORD milliseconds) 
   }
   if (hv != learned) return original(handle, milliseconds);
 
-  // V7 ports only the producer-scheduling lesson from MW3 V8. BO1's profiled
-  // site is a real 0 ms poll, so changing it to 1/2/4 ms can itself alter frame
-  // pacing. Preserve the exact retail timeout and use the correlated SetEvent
-  // solely to enroll the producer in MMCSS Games / ABOVE_NORMAL fallback.
-  const DWORD result = original(handle, 0u);
+  // RB_RenderThread (0x6EBE8F) polls this event with 0 ms and falls through to
+  // a blind Sys_Sleep(1) at 0x6EBFB9 on timeout, quantizing frame times to
+  // 0.5-1.0 ms ticks even after SetEvent fires. A 1 ms kernel event wait wakes
+  // immediately on SetEvent while still returning within 1 ms for idle tasks.
+  const DWORD result = original(handle, CODBO_V8_WAIT_BASE_MS);
   if (result == WAIT_OBJECT_0) {
     if (g_codbo_producer_burst.load(std::memory_order_relaxed)) {
       const uint32_t successes = g_codbo_successes_since_timeout.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -2205,19 +2268,45 @@ void ShutdownBlackOpsSyncFix() {
 }
 
 void NotifyBlackOpsD3D9Present() {
-  g_codbo_present_thread_id.store(GetCurrentThreadId(), std::memory_order_relaxed);
+  const DWORD present_tid = GetCurrentThreadId();
+  g_codbo_present_thread_id.store(present_tid, std::memory_order_relaxed);
   const uint64_t present = g_codbo_present_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
 
   if (!g_codbo_fps_patch_installed.load(std::memory_order_acquire)
-      && !g_codbo_fps_patch_attempted.load(std::memory_order_acquire))
+      && !g_codbo_fps_patch_attempted.load(std::memory_order_acquire)) {
     InstallBlackOpsSmoothFPSFix();
-  // V7 leaves com_maxfps storage untouched. The R_WaitEndTime hook reads the
-  // actual user-selected value and paces it precisely.
-  if (g_codbo_renderer_sync_enabled.load(std::memory_order_acquire)
-      && present >= CODBO_SYNC_ARM_AFTER_PRESENTS
+  }
+  const bool smooth_pacing = g_codbo_renderer_sync_enabled.load(std::memory_order_acquire);
+  if (smooth_pacing) {
+    // Enroll the D3D9 Present/Renderer thread in MMCSS "Games" once so it is
+    // not left at Normal priority behind the MMCSS-elevated producer thread.
+    thread_local bool present_thread_enrolled = false;
+    if (!present_thread_enrolled) {
+      InitializeBlackOpsMmcss();
+      if (g_codbo_av_set_mm != nullptr) {
+        DWORD task_index = 0u;
+        if (g_codbo_av_set_mm(L"Games", &task_index) != nullptr) {
+          present_thread_enrolled = true;
+        }
+      }
+      if (!present_thread_enrolled) {
+        const int current_priority = GetThreadPriority(GetCurrentThread());
+        if (current_priority != THREAD_PRIORITY_ERROR_RETURN
+            && current_priority < THREAD_PRIORITY_ABOVE_NORMAL) {
+          SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+        present_thread_enrolled = true;
+      }
+    }
+  }
+  // V7 leaves com_maxfps storage untouched. Pace directly on the Present thread
+  // right before submission so MsBetweenPresents locks without render-thread
+  // sawtooth jitter.
+  if (smooth_pacing && present >= CODBO_SYNC_ARM_AFTER_PRESENTS
       && !g_codbo_sync_hooks_installed.load(std::memory_order_acquire)
-      && !g_codbo_sync_install_attempted.load(std::memory_order_acquire))
+      && !g_codbo_sync_install_attempted.load(std::memory_order_acquire)) {
     InstallBlackOpsSyncHooks();
+  }
 
   if (present >= 180u
       && !g_codbo_startup_commands_submitted.exchange(true, std::memory_order_acq_rel)) {
@@ -2227,8 +2316,18 @@ void NotifyBlackOpsD3D9Present() {
   const bool foreground = IsBlackOpsForegroundProcess();
   const bool was_foreground = g_codbo_last_foreground.exchange(
       foreground, std::memory_order_acq_rel);
+  if (foreground != was_foreground) {
+    g_codbo_pacing_focus_epoch.fetch_add(1u, std::memory_order_release);
+  }
   if (foreground && !was_foreground && present >= 180u) {
     SubmitBlackOpsPlutoniumStartupCommands(true);
+  }
+
+  const bool overlay_open = g_reshade_overlay_open.load(std::memory_order_acquire);
+  thread_local bool was_overlay_open = false;
+  if (overlay_open != was_overlay_open) {
+    was_overlay_open = overlay_open;
+    g_codbo_pacing_focus_epoch.fetch_add(1u, std::memory_order_release);
   }
 }
 
@@ -2318,6 +2417,7 @@ float force_windowed_borderless = 1.f;
 constexpr float TONE_MAP_TYPE_VANILLA = RENODX_TONE_MAP_TYPE_VANILLA;
 constexpr float TONE_MAP_TYPE_RENODRT = RENODX_TONE_MAP_TYPE_RENODRT;
 constexpr float TONE_MAP_TYPE_PSYCHOV30 = RENODX_TONE_MAP_TYPE_PSYCHOV30;
+constexpr float TONE_MAP_TYPE_PRISM = RENODX_TONE_MAP_TYPE_PRISM;
 
 inline bool IsCustomToneMapperEnabled() {
   return shader_injection.tone_map_type != TONE_MAP_TYPE_VANILLA;
@@ -2403,6 +2503,7 @@ constexpr uint32_t DX9_AUTO_UNCLAMP_HEURISTIC_SQRT = 3u;
 constexpr uint32_t DX9_AUTO_UNCLAMP_HEURISTIC_ALL = 4u;
 
 constexpr uint32_t DX9_PS_3_0_VERSION = 0xFFFF0300u;
+constexpr uint32_t DX9_VS_3_0_VERSION = 0xFFFE0300u;
 constexpr uint32_t DX9_SHADER_END = 0x0000FFFFu;
 constexpr uint32_t DX9_SHADER_COMMENT_OPCODE = 0x0000FFFEu;
 constexpr uint32_t DX9_OPCODE_MASK = 0x0000FFFFu;
@@ -2423,6 +2524,7 @@ constexpr uint32_t DX9_DEST_PARTIAL_PRECISION = 0x00200000u;
 constexpr uint32_t DX9_SOURCE_SWIZZLE_MASK = 0x00FF0000u;
 constexpr uint32_t DX9_SOURCE_SWIZZLE_SHIFT = 16u;
 constexpr uint32_t DX9_SOURCE_MODIFIER_MASK = 0x0F000000u;
+constexpr uint32_t DX9_SOURCE_MOD_NEG = 0x01000000u;
 
 constexpr uint32_t DX9_REGISTER_TEMP = 0u;
 constexpr uint32_t DX9_REGISTER_INPUT = 1u;
@@ -2662,12 +2764,14 @@ uint32_t DX9MakeTempDest(
 
 uint32_t DX9MakeTempSource(
     uint32_t register_number,
-    uint32_t swizzle = DX9_SWIZZLE_XYZW) {
+    uint32_t swizzle = DX9_SWIZZLE_XYZW,
+    uint32_t source_modifier = 0u) {
   uint32_t token = DX9_PARAMETER_TOKEN;
   token |= DX9EncodeRegisterType(DX9_REGISTER_TEMP);
   token |= register_number & DX9_REGISTER_NUMBER_MASK;
   token |= (swizzle << DX9_SOURCE_SWIZZLE_SHIFT)
       & DX9_SOURCE_SWIZZLE_MASK;
+  token |= source_modifier & DX9_SOURCE_MODIFIER_MASK;
   return token;
 }
 
@@ -2698,7 +2802,7 @@ bool DX9ParseShader(
   instructions.clear();
 
   if (tokens == nullptr || token_count < 2u) return false;
-  if (tokens[0] != DX9_PS_3_0_VERSION) return false;
+  if (tokens[0] != DX9_PS_3_0_VERSION && tokens[0] != DX9_VS_3_0_VERSION) return false;
 
   size_t token_offset = 1u;
   while (token_offset < token_count) {
@@ -3700,14 +3804,18 @@ bool DX9ApplyAutoUnclampPlan(
     // Remove only _sat from the original RGB-producing instruction.
     patched_tokens[dest_offset] = original_dest & ~DX9_DEST_SATURATE;
 
-    // rZero.rgb = rColor.rgb - rColor.rgb;  // exact 0 for finite input
-    inserted.push_back(DX9MakeInstruction(DX9_OP_SUB, 3u));
+    // rZero.rgb = rColor.rgb + (-rColor.rgb);  // exact 0 for finite input
+    // Use D3DSIO_ADD with D3DSPSM_NEG; native D3D9 ps_3_0 rejects D3DSIO_SUB.
+    inserted.push_back(DX9MakeInstruction(DX9_OP_ADD, 3u));
     inserted.push_back(DX9MakeTempDest(
         zero_temp,
         DX9_WRITE_RGB,
         partial_precision));
     inserted.push_back(DX9MakeTempSource(original_register));
-    inserted.push_back(DX9MakeTempSource(original_register));
+    inserted.push_back(DX9MakeTempSource(
+        original_register,
+        DX9_SWIZZLE_XYZW,
+        DX9_SOURCE_MOD_NEG));
 
     // rColor.rgb = max(rColor.rgb, rZero.rgb);
     inserted.push_back(DX9MakeInstruction(DX9_OP_MAX, 3u));
@@ -3788,14 +3896,17 @@ bool DX9ApplyAutoUnclampPlan(
     inserted.push_back(DX9MakeTempSource(raw_temp));
     inserted.push_back(DX9MakeTempSource(aux_temp));
 
-    // rAux.rgb = rColor.rgb - rColor.rgb;  // safe zero after the finite cap
-    inserted.push_back(DX9MakeInstruction(DX9_OP_SUB, 3u));
+    // rAux.rgb = rColor.rgb + (-rColor.rgb);  // safe zero after the finite cap
+    inserted.push_back(DX9MakeInstruction(DX9_OP_ADD, 3u));
     inserted.push_back(DX9MakeTempDest(
         aux_temp,
         DX9_WRITE_RGB,
         partial_precision));
     inserted.push_back(DX9MakeTempSource(original_register));
-    inserted.push_back(DX9MakeTempSource(original_register));
+    inserted.push_back(DX9MakeTempSource(
+        original_register,
+        DX9_SWIZZLE_XYZW,
+        DX9_SOURCE_MOD_NEG));
 
     // rColor.rgb = max(rColor.rgb, rAux.rgb);
     inserted.push_back(DX9MakeInstruction(DX9_OP_MAX, 3u));
@@ -3816,13 +3927,16 @@ bool DX9ApplyAutoUnclampPlan(
         DX9_REGISTER_TEMP,
         color_temp);
 
-    inserted.push_back(DX9MakeInstruction(DX9_OP_SUB, 3u));
+    inserted.push_back(DX9MakeInstruction(DX9_OP_ADD, 3u));
     inserted.push_back(DX9MakeTempDest(
         zero_temp,
         DX9_WRITE_RGB,
         partial_precision));
     inserted.push_back(DX9MakeTempSource(color_temp));
-    inserted.push_back(DX9MakeTempSource(color_temp));
+    inserted.push_back(DX9MakeTempSource(
+        color_temp,
+        DX9_SWIZZLE_XYZW,
+        DX9_SOURCE_MOD_NEG));
 
     // oC0.rgb = max(rColor.rgb, rZero.rgb);
     inserted.push_back(DX9MakeInstruction(DX9_OP_MAX, 3u));
@@ -4754,162 +4868,6 @@ bool TryAcquireDX9TextureContainer(
 }
 
 
-// Self-contained D3D9 readback blit shaders.
-// These are compiled once on demand through d3dcompiler_47.dll (or an older
-// compatible Windows compiler DLL) so this addon does not depend on RenoDX's
-// generated __dx9_readback_blit_* embed symbols.
-static constexpr char DX9_READBACK_BLIT_VERTEX_HLSL[] = R"hlsl(
-float4 gInvTargetSize : register(c0);
-
-struct VSInput {
-    float4 position : POSITION0;
-    float2 texcoord : TEXCOORD0;
-};
-
-struct VSOutput {
-    float4 position : POSITION0;
-    float2 texcoord : TEXCOORD0;
-};
-
-VSOutput main(VSInput input) {
-    VSOutput output;
-    output.position = input.position;
-    output.position.xy += float2(-gInvTargetSize.x, gInvTargetSize.y)
-                        * output.position.w;
-    output.texcoord = input.texcoord;
-    return output;
-}
-)hlsl";
-
-static constexpr char DX9_READBACK_BLIT_PIXEL_HLSL[] = R"hlsl(
-sampler2D gSource : register(s0);
-
-float3 LinearToSRGB(float3 linearColor) {
-    linearColor = saturate(linearColor);
-    const float3 low = linearColor * 12.92f;
-    const float3 high = 1.055f * pow(linearColor, 1.0f / 2.4f) - 0.055f;
-    const float3 useHigh = step(0.0031308f, linearColor);
-    return lerp(low, high, useHigh);
-}
-
-float4 main(float2 texcoord : TEXCOORD0) : COLOR0 {
-    const float4 source = tex2D(gSource, texcoord);
-    return float4(LinearToSRGB(source.rgb), saturate(source.a));
-}
-)hlsl";
-
-using DX9D3DCompileFn = HRESULT(WINAPI*)(
-    LPCVOID,
-    SIZE_T,
-    LPCSTR,
-    const D3D_SHADER_MACRO*,
-    ID3DInclude*,
-    LPCSTR,
-    LPCSTR,
-    UINT,
-    UINT,
-    ID3DBlob**,
-    ID3DBlob**);
-
-DX9D3DCompileFn LoadDX9D3DCompiler(HMODULE& module_out) {
-  module_out = nullptr;
-
-  static constexpr const wchar_t* COMPILER_DLLS[] = {
-      L"d3dcompiler_47.dll",
-      L"d3dcompiler_46.dll",
-      L"d3dcompiler_43.dll",
-  };
-
-  for (const wchar_t* dll_name : COMPILER_DLLS) {
-    HMODULE module = LoadLibraryW(dll_name);
-    if (module == nullptr) continue;
-
-    auto compile = reinterpret_cast<DX9D3DCompileFn>(
-        GetProcAddress(module, "D3DCompile"));
-    if (compile != nullptr) {
-      module_out = module;
-      return compile;
-    }
-
-    FreeLibrary(module);
-  }
-
-  return nullptr;
-}
-
-bool CompileDX9ReadbackShader(
-    const char* source,
-    const char* profile,
-    std::vector<DWORD>& bytecode_out) {
-  bytecode_out.clear();
-  if (source == nullptr || profile == nullptr) return false;
-
-  HMODULE compiler_module = nullptr;
-  DX9D3DCompileFn compile = LoadDX9D3DCompiler(compiler_module);
-  if (compile == nullptr || compiler_module == nullptr) {
-    LogDX9GPUBlitFailure(
-        "Could not load d3dcompiler_47/46/43.dll for the cached blit shader");
-    return false;
-  }
-
-  ID3DBlob* code_blob = nullptr;
-  ID3DBlob* error_blob = nullptr;
-  const HRESULT hr = compile(
-      source,
-      std::strlen(source),
-      "RenoDX DX9 readback blit",
-      nullptr,
-      nullptr,
-      "main",
-      profile,
-      D3DCOMPILE_OPTIMIZATION_LEVEL3,
-      0u,
-      &code_blob,
-      &error_blob);
-
-  if (FAILED(hr) || code_blob == nullptr) {
-    if (error_blob != nullptr && error_blob->GetBufferPointer() != nullptr) {
-      std::string message = "D3DCompile failed for ";
-      message += profile;
-      message += ": ";
-      message.append(
-          static_cast<const char*>(error_blob->GetBufferPointer()),
-          error_blob->GetBufferSize());
-      LogDX9GPUBlitFailure(message.c_str());
-    } else {
-      std::string message = "D3DCompile failed for ";
-      message += profile;
-      LogDX9GPUBlitFailure(message.c_str());
-    }
-
-    if (error_blob != nullptr) error_blob->Release();
-    if (code_blob != nullptr) code_blob->Release();
-    FreeLibrary(compiler_module);
-    return false;
-  }
-
-  const size_t byte_size = code_blob->GetBufferSize();
-  if (byte_size == 0u || (byte_size % sizeof(DWORD)) != 0u) {
-    LogDX9GPUBlitFailure("D3DCompile returned invalid DX9 shader bytecode");
-    if (error_blob != nullptr) error_blob->Release();
-    code_blob->Release();
-    FreeLibrary(compiler_module);
-    return false;
-  }
-
-  bytecode_out.resize(byte_size / sizeof(DWORD));
-  std::memcpy(
-      bytecode_out.data(),
-      code_blob->GetBufferPointer(),
-      byte_size);
-
-  if (error_blob != nullptr) error_blob->Release();
-  code_blob->Release();
-  FreeLibrary(compiler_module);
-  return true;
-}
-
-
 bool EnsureDX9GPUReadbackPipelineLocked(IDirect3DDevice9* device) {
   if (device == nullptr) return false;
 
@@ -4922,14 +4880,8 @@ bool EnsureDX9GPUReadbackPipelineLocked(IDirect3DDevice9* device) {
   cache.device = device;
 
   if (cache.vertex_shader == nullptr) {
-    std::vector<DWORD> bytecode;
-    if (!CompileDX9ReadbackShader(
-            DX9_READBACK_BLIT_VERTEX_HLSL,
-            "vs_3_0",
-            bytecode)) {
-      return false;
-    }
-
+    static constexpr auto bytecode = std::bit_cast<std::array<DWORD, __0xF372A1CB.size() / sizeof(DWORD)>>(
+        __0xF372A1CB_base);
     const HRESULT hr = device->CreateVertexShader(
         bytecode.data(),
         &cache.vertex_shader);
@@ -4940,14 +4892,8 @@ bool EnsureDX9GPUReadbackPipelineLocked(IDirect3DDevice9* device) {
   }
 
   if (cache.pixel_shader == nullptr) {
-    std::vector<DWORD> bytecode;
-    if (!CompileDX9ReadbackShader(
-            DX9_READBACK_BLIT_PIXEL_HLSL,
-            "ps_3_0",
-            bytecode)) {
-      return false;
-    }
-
+    static constexpr auto bytecode = std::bit_cast<std::array<DWORD, __0xDD106F7D.size() / sizeof(DWORD)>>(
+        __0xDD106F7D_base);
     const HRESULT hr = device->CreatePixelShader(
         bytecode.data(),
         &cache.pixel_shader);
@@ -6065,11 +6011,12 @@ renodx::utils::settings::Settings settings = {
         .label = "Tone Mapper",
         .section = "Tone Mapping",
         .tooltip = "Sets the tone mapper type",
-        .labels = {"Vanilla", "RenoDRT", "PsychoV30"},
+        .labels = {"Vanilla", "RenoDRT", "PsychoV35", "PrismTM"},
         .parse = [](float value) {
           if (value < 0.5f) return TONE_MAP_TYPE_VANILLA;
           if (value < 1.5f) return TONE_MAP_TYPE_RENODRT;
-          return TONE_MAP_TYPE_PSYCHOV30;
+          if (value < 2.5f) return TONE_MAP_TYPE_PSYCHOV30;
+          return TONE_MAP_TYPE_PRISM;
         },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -6315,7 +6262,7 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV24Compression",
         .binding = &shader_injection.psychov30_compression,
         .default_value = 0.f,
-        .label = "PsychoV30 Compression",
+        .label = "PsychoV35 Compression",
         .section = "Color Grading",
         .tooltip = "PsychoV30 shoulder curve. 0 = auto compression, 50 = 1.00, 100 = 2.00, 200 = 4.00.",
         .min = 0.f,
@@ -6329,7 +6276,7 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV24ConeResponse",
         .binding = &shader_injection.psychov30_cone_response,
         .default_value = 50.f,
-        .label = "PsychoV30 Cone Response",
+        .label = "PsychoV35 Cone Response",
         .section = "Color Grading",
         .tooltip = "Scales PsychoV30 cone response. 50 = 1.00 neutral. Higher values increase contrast around the adaptation anchor.",
         .min = 0.f,
@@ -6343,7 +6290,7 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV24GamutCompression",
         .binding = &shader_injection.psychov30_gamut_compression,
         .default_value = 100.f,
-        .label = "PsychoV30 Gamut Compression",
+        .label = "PsychoV35 Gamut Compression",
         .section = "Color Grading",
         .tooltip = "PsychoV30 gamut compression strength.",
         .min = 0.f,
@@ -6358,7 +6305,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.psychov30_gamut_mode,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
-        .label = "PsychoV30 Gamut Mode",
+        .label = "PsychoV35 Gamut Mode",
         .section = "Color Grading",
         .labels = {"BT709", "BT2020"},
         .is_enabled = []() { return IsPsychoV30Enabled(); },
@@ -6368,7 +6315,7 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV30Purity",
         .binding = &shader_injection.psychov30_purity,
         .default_value = 100.f,
-        .label = "PsychoV30 Purity",
+        .label = "PsychoV35 Purity",
         .section = "Color Grading",
         .tooltip = "Controls PsychoV30 adaptation-relative cone purity. 100% is neutral. Use Highlight Saturation for highlight-only grading.",
         .min = 0.f,
@@ -6618,6 +6565,164 @@ void ApplyWindowedBorderless(
           SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 }
 
+enum class NativeShaderWarmup : uint8_t {
+  Idle,
+  Requested,
+  Submitting,
+  Submitted,
+  Failed,
+};
+
+std::atomic<NativeShaderWarmup> native_shader_warmup = NativeShaderWarmup::Idle;
+
+struct NativeShaderWarmupJob {
+  std::ifstream input;
+  uint32_t total = 0u;
+  uint32_t processed = 0u;
+  uint32_t submitted = 0u;
+  uint32_t patched = 0u;
+  bool active = false;
+
+  void Reset() {
+    if (input.is_open()) input.close();
+    total = 0u;
+    processed = 0u;
+    submitted = 0u;
+    patched = 0u;
+    active = false;
+  }
+};
+
+NativeShaderWarmupJob g_native_shader_warmup_job;
+
+void OnNativeShaderWarmupPresent(
+    reshade::api::command_queue* queue,
+    reshade::api::swapchain*,
+    const reshade::api::rect*,
+    const reshade::api::rect*,
+    uint32_t,
+    const reshade::api::rect*) {
+  const auto status = native_shader_warmup.load();
+  if ((status != NativeShaderWarmup::Requested && status != NativeShaderWarmup::Submitting)
+      || queue == nullptr) {
+    return;
+  }
+  auto* device = queue->get_device();
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d9) return;
+  auto* native_device = reinterpret_cast<IDirect3DDevice9*>(device->get_native());
+  if (native_device == nullptr) return;
+
+  const auto finish = [](NativeShaderWarmup next_status, const char* message) {
+    g_native_shader_warmup_job.Reset();
+    reshade::log::message(
+        next_status == NativeShaderWarmup::Failed ? reshade::log::level::warning : reshade::log::level::info,
+        message);
+    native_shader_warmup.store(next_status);
+  };
+
+  if (status == NativeShaderWarmup::Requested) {
+    auto expected = NativeShaderWarmup::Requested;
+    if (!native_shader_warmup.compare_exchange_strong(expected, NativeShaderWarmup::Submitting)) return;
+    g_native_shader_warmup_job.Reset();
+
+    const auto process_path = renodx::utils::platform::GetCurrentProcessPath();
+    g_native_shader_warmup_job.input.open(
+        process_path.parent_path() / L"renodx-dev" / L"native-shaders.bin", std::ios::binary);
+    if (process_path.empty() || !g_native_shader_warmup_job.input) {
+      finish(NativeShaderWarmup::Failed, "[BO1 Shader Warmup] Could not open renodx-dev/native-shaders.bin.");
+      return;
+    }
+
+    constexpr uint32_t PACK_MAGIC = 0x53584452u;  // RDXS
+    constexpr uint32_t PACK_VERSION = 1u;
+    std::array<uint32_t, 3> header{};
+    if (!g_native_shader_warmup_job.input.read(reinterpret_cast<char*>(header.data()), sizeof(header))
+        || header[0] != PACK_MAGIC || header[1] != PACK_VERSION || header[2] == 0u) {
+      finish(NativeShaderWarmup::Failed, "[BO1 Shader Warmup] Invalid shader pack header.");
+      return;
+    }
+    g_native_shader_warmup_job.total = header[2];
+    g_native_shader_warmup_job.active = true;
+  }
+
+  if (!g_native_shader_warmup_job.active) return;
+
+  // Warm in bounded per-frame batches so the UI/window message loop stays responsive,
+  // and route ps_3_0 shaders through OnCreatePipelineDX9AutoOutputUnclamp so DXVK
+  // compiles the exact auto-unclamped bytecode and populates g_dx9_auto_unclamp_cache.
+  constexpr uint32_t MAX_SHADER_BYTES = 1024u * 1024u;
+  constexpr uint32_t SHADERS_PER_FRAME = 64u;
+  std::vector<uint32_t> bytecode;
+  std::vector<DX9InstructionInfo> instructions;
+
+  const uint32_t batch_end = std::min(
+      g_native_shader_warmup_job.total,
+      g_native_shader_warmup_job.processed + SHADERS_PER_FRAME);
+
+  while (g_native_shader_warmup_job.processed < batch_end) {
+    uint32_t size = 0u;
+    if (!g_native_shader_warmup_job.input.read(reinterpret_cast<char*>(&size), sizeof(size))
+        || size < 2u * sizeof(uint32_t) || size > MAX_SHADER_BYTES || size % sizeof(uint32_t) != 0u) {
+      finish(NativeShaderWarmup::Failed, "[BO1 Shader Warmup] Invalid shader size in the pack.");
+      return;
+    }
+    bytecode.resize(size / sizeof(uint32_t));
+    if (!g_native_shader_warmup_job.input.read(reinterpret_cast<char*>(bytecode.data()), size)
+        || bytecode.back() != DX9_SHADER_END
+        || !DX9ParseShader(bytecode.data(), bytecode.size(), instructions)
+        || instructions.back().token_offset != bytecode.size() - 1u) {
+      finish(NativeShaderWarmup::Failed, "[BO1 Shader Warmup] Invalid D3D9 shader bytecode in the pack.");
+      return;
+    }
+
+    if (bytecode.front() == DX9_VS_3_0_VERSION) {
+      IDirect3DVertexShader9* shader = nullptr;
+      if (SUCCEEDED(native_device->CreateVertexShader(
+              reinterpret_cast<const DWORD*>(bytecode.data()), &shader))
+          && shader != nullptr) {
+        ++g_native_shader_warmup_job.submitted;
+      }
+      ReleaseDX9COM(shader);
+    } else {
+      reshade::api::shader_desc shader_desc = {
+          .code = bytecode.data(),
+          .code_size = bytecode.size() * sizeof(uint32_t),
+      };
+      reshade::api::pipeline_subobject subobject = {
+          .type = reshade::api::pipeline_subobject_type::pixel_shader,
+          .count = 1u,
+          .data = &shader_desc,
+      };
+      if (OnCreatePipelineDX9AutoOutputUnclamp(device, {0u}, 1u, &subobject)) {
+        ++g_native_shader_warmup_job.patched;
+      }
+      IDirect3DPixelShader9* shader = nullptr;
+      if (SUCCEEDED(native_device->CreatePixelShader(
+              reinterpret_cast<const DWORD*>(shader_desc.code), &shader))
+          && shader != nullptr) {
+        ++g_native_shader_warmup_job.submitted;
+      }
+      ReleaseDX9COM(shader);
+    }
+    ++g_native_shader_warmup_job.processed;
+  }
+
+  if (g_native_shader_warmup_job.processed < g_native_shader_warmup_job.total) return;
+
+  if (g_native_shader_warmup_job.input.peek() != std::char_traits<char>::eof()) {
+    finish(NativeShaderWarmup::Failed, "[BO1 Shader Warmup] Unexpected data after the last shader.");
+    return;
+  }
+
+  const uint32_t submitted = g_native_shader_warmup_job.submitted;
+  const uint32_t total = g_native_shader_warmup_job.total;
+  const uint32_t patched = g_native_shader_warmup_job.patched;
+  const auto message = "[BO1 Shader Warmup] Submitted " + std::to_string(submitted) + " of "
+                       + std::to_string(total) + " shaders (" + std::to_string(patched)
+                       + " auto-unclamped). The graphics driver may still be compiling.";
+  finish(submitted == total ? NativeShaderWarmup::Submitted : NativeShaderWarmup::Failed, message.c_str());
+}
+
 void OnPresent(reshade::api::command_queue* queue,
                reshade::api::swapchain* swapchain,
                const reshade::api::rect* source_rect,
@@ -6674,6 +6779,22 @@ void OnPresent(reshade::api::command_queue* queue,
       backbuffer_height);
 }
 
+void OnFinishPresent(reshade::api::command_queue* queue,
+                     reshade::api::swapchain* swapchain) {
+  (void)swapchain;
+  if (queue == nullptr) return;
+  auto* device = queue->get_device();
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d9) return;
+
+  if (g_codbo_renderer_sync_enabled.load(std::memory_order_acquire)
+      && g_codbo_fps_patch_installed.load(std::memory_order_acquire)) {
+    const int custom_fps = g_codbo_custom_fps_limit.load(std::memory_order_acquire);
+    BlackOpsSmoothLimitFrame(custom_fps);
+  } else {
+    ResetBlackOpsSmoothLimiter();
+  }
+}
+
 bool initialized = false;
 
 }  // namespace
@@ -6714,8 +6835,31 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         // Always register Present so Windowed Borderless works even when the
         // display proxy is disabled.
         reshade::register_event<reshade::addon_event::present>(OnPresent);
+        reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
+        reshade::register_event<reshade::addon_event::present>(OnNativeShaderWarmupPresent);
         reshade::register_event<reshade::addon_event::reshade_open_overlay>(
             OnReShadeOpenOverlay);
+        settings.push_back(new renodx::utils::settings::Setting{
+            .key = "BlackOpsNativeShaderWarmup",
+            .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+            .section = "Performance",
+            .tooltip = "Run from the main menu. Submits the locally extracted game shaders to the active D3D9 device.",
+            .on_draw = [] {
+              auto status = native_shader_warmup.load();
+              const bool busy = status == NativeShaderWarmup::Requested || status == NativeShaderWarmup::Submitting;
+              ImGui::BeginDisabled(busy);
+              if (ImGui::Button("Warm Native Shaders") && !busy) {
+                native_shader_warmup.compare_exchange_strong(status, NativeShaderWarmup::Requested);
+              }
+              ImGui::EndDisabled();
+              if (status == NativeShaderWarmup::Submitted) {
+                ImGui::TextWrapped("Shaders submitted. DXVK may still be compiling in the background.");
+              } else if (status == NativeShaderWarmup::Failed) {
+                ImGui::TextWrapped("Shader warm-up failed. See ReShade.log for details.");
+              }
+              return false;
+            },
+        });
         {
           auto* setting = new renodx::utils::settings::Setting{
               .key = "HighPollingMouseFix",
@@ -6797,7 +6941,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               .default_value = 1.f,
               .label = "Smooth Frame Pacing",
               .section = "Performance",
-              .tooltip = "Smooth BO1 internal FPS pacing. Keeps com_maxfps as the actual game cap, but replaces the stock millisecond Sleep(1) retry loop with absolute QPC deadlines, high-resolution coarse waits and a tiny fine finish. If a frame is late, MW3-style re-anchoring passes it immediately and prevents catch-up long/short cadence. The exact 0x211BE2 renderer poll remains 0ms.",
+              .tooltip = "Keeps com_maxfps as the cap and uses high-resolution waits with a short spin near each deadline. A late wake or focus change starts a fresh cadence. The selected mode survives alt-tab.",
               .labels = {
                   "Disabled",
                   "Enabled",
@@ -6809,9 +6953,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                     current >= 0.5f,
                     std::memory_order_release);
                 if (g_codbo_startup_commands_submitted.load(std::memory_order_acquire)) {
-                  SubmitBlackOpsCommandText(
-                      current >= 0.5f ? "com_busyWait 1\n"
-                                      : "com_busyWait 0\n");
+                  SubmitBlackOpsCommandText(BlackOpsBusyWaitCommand(current >= 0.5f));
                 }
               },
               .is_global = true,
@@ -6823,6 +6965,40 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           codbo_renderer_sync_fix = setting->GetValue();
           g_codbo_renderer_sync_enabled.store(
               codbo_renderer_sync_fix >= 0.5f,
+              std::memory_order_release);
+          settings.push_back(setting);
+        }
+
+        {
+          auto* setting = new renodx::utils::settings::Setting{
+              .key = "BlackOpsCustomFpsLimit",
+              .binding = &codbo_custom_fps_limit,
+              .default_value = 0.f,
+              .label = "FPS Cap (0 = Uncapped)",
+              .section = "Performance",
+              .tooltip = "Custom QPC frame-rate cap paced on the D3D9 Present thread. Overrides com_maxfps so the game cannot reset the cap back to 85 FPS. 0 = Uncapped.",
+              .min = 0.f,
+              .max = 500.f,
+              .format = "%.0f FPS",
+              .on_change_value = [](float previous, float current) {
+                (void)previous;
+                codbo_custom_fps_limit = std::clamp(std::round(current), 0.f, 500.f);
+                renodx::utils::swapchain::fps_limit = 0.f;
+                g_codbo_custom_fps_limit.store(
+                    static_cast<int>(codbo_custom_fps_limit),
+                    std::memory_order_release);
+                g_codbo_pacing_focus_epoch.fetch_add(1u, std::memory_order_release);
+              },
+              .is_global = true,
+              .is_visible = []() { return true; },
+          };
+          renodx::utils::settings::LoadSetting(
+              renodx::utils::settings::global_name,
+              setting);
+          codbo_custom_fps_limit = std::clamp(std::round(setting->GetValue()), 0.f, 500.f);
+          renodx::utils::swapchain::fps_limit = 0.f;
+          g_codbo_custom_fps_limit.store(
+              static_cast<int>(codbo_custom_fps_limit),
               std::memory_order_release);
           settings.push_back(setting);
         }
@@ -7046,6 +7222,8 @@ for (const auto old_format : scene_intermediate_formats) {
           OnDX9ReadbackDestroyDevice);
       reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(
           OnReShadeOpenOverlay);
+      reshade::unregister_event<reshade::addon_event::present>(OnNativeShaderWarmupPresent);
+      reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishPresent);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
       break;
   }
@@ -7053,6 +7231,9 @@ for (const auto old_format : scene_intermediate_formats) {
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
+    // The embedded readback shaders are only used by the native blit.
+    custom_shaders.erase(0xF372A1CBu);
+    custom_shaders.erase(0xDD106F7Du);
     custom_shaders.at(0xBE8C1926u).on_draw = CaptureBO1Film;
     custom_shaders.at(0x357DE7FDu).on_draw = InjectBO1Film;
     custom_shaders.at(0x357DE7FDu).on_drawn = MarkBO1ScopeScene;

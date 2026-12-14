@@ -75,6 +75,7 @@ float current_settings_mode = 0;
 constexpr float TONE_MAP_TYPE_VANILLA = 0.f;
 constexpr float TONE_MAP_TYPE_RENODRT = 3.f;
 constexpr float TONE_MAP_TYPE_PSYCHOV30 = 30.f;
+constexpr float TONE_MAP_TYPE_PRISM = 31.f;
 
 inline bool IsCustomToneMapperEnabled() {
   return shader_injection.tone_map_type != TONE_MAP_TYPE_VANILLA;
@@ -108,11 +109,12 @@ renodx::utils::settings::Settings settings = {
         .label = "Tone Mapper",
         .section = "Tone Mapping",
         .tooltip = "Sets the tone mapper type",
-        .labels = {"Vanilla", "RenoDRT", "PsychoV30"},
+        .labels = {"Vanilla", "RenoDRT", "PsychoV35", "PrismTM"},
         .parse = [](float value) {
           if (value < 0.5f) return TONE_MAP_TYPE_VANILLA;
           if (value < 1.5f) return TONE_MAP_TYPE_RENODRT;
-          return TONE_MAP_TYPE_PSYCHOV30;
+          if (value < 2.5f) return TONE_MAP_TYPE_PSYCHOV30;
+          return TONE_MAP_TYPE_PRISM;
         },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -370,7 +372,7 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV30Compression",
         .binding = &shader_injection.psychov30_compression,
         .default_value = 0.f,
-        .label = "PsychoV30 Compression",
+        .label = "PsychoV35 Compression",
         .section = "Color Grading",
         .tooltip = "PsychoV30 shoulder curve. 0 = auto compression, 50 = 1.00, 100 = 2.00, 200 = 4.00.",
         .min = 0.f,
@@ -384,7 +386,7 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV30ConeResponse",
         .binding = &shader_injection.psychov30_cone_response,
         .default_value = 50.f,
-        .label = "PsychoV30 Cone Response",
+        .label = "PsychoV35 Cone Response",
         .section = "Color Grading",
         .tooltip = "Scales PsychoV30 cone response. 50 = 1.00 neutral. Higher values increase PsychoV30 contrast/purity response.",
         .min = 0.f,
@@ -398,7 +400,7 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV30GamutCompression",
         .binding = &shader_injection.psychov30_gamut_compression,
         .default_value = 100.f,
-        .label = "PsychoV30 Gamut Compression",
+        .label = "PsychoV35 Gamut Compression",
         .section = "Color Grading",
         .tooltip = "PsychoV30 gamut compression strength.",
         .min = 0.f,
@@ -413,7 +415,7 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.psychov30_gamut_mode,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
-        .label = "PsychoV30 Gamut Mode",
+        .label = "PsychoV35 Gamut Mode",
         .section = "Color Grading",
         .labels = {"BT709", "BT2020"},
         .is_enabled = []() { return IsPsychoV30Enabled(); },

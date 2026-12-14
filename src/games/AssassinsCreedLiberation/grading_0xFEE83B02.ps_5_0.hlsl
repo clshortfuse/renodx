@@ -57,14 +57,27 @@ void main(float4 position : SV_Position0, float2 uv : TEXCOORD0, out float4 outp
     return;
   }
 
-  float3 color = max(renodx::color::srgb::DecodeSafe(encoded), 0.f);
-  // Identity throughout SDR range. Normalize HDR highlights by their maximum
-  // channel for the SDR LUT, then restore that range after the original grade.
-  float range = max(1.f, max(color.r, max(color.g, color.b)));
-  float3 neutral_sdr = color / range;
+  float3 signed_color = renodx::color::srgb::DecodeSafe(encoded);
+  float3 negative_excursion = min(signed_color, 0.f);
+  float3 color = max(signed_color, 0.f);
+
+  // Per-channel C-infinity rolloff LUT bridge (from RE6): keeps shadows and
+  // midtones <= 0.45 linear exact (1:1 vanilla LUT addressing), smoothly rolls
+  // each HDR channel into [0.45, 1.0) without dragging lower channels into the
+  // LUT's shadow toe, then reconstructs full linear HDR highlight range.
+  const float anchor = 0.45f;
+  float3 rolled = renodx::tonemap::CInfinityRollOff(
+      max(color, anchor + 1.e-6f), 1.f.xxx, anchor.xxx);
+  float3 neutral_sdr = (color > anchor) ? rolled : color;
   float3 graded_sdr = renodx::color::srgb::DecodeSafe(
       ApplyGameLUTAndGrade(renodx::color::srgb::EncodeSafe(neutral_sdr)));
-  color = lerp(color, graded_sdr * range, saturate(CUSTOM_GRADING_STRENGTH));
-  color = PostTonemapSliders(max(color, 0.f));
+
+  renodx::draw::Config config = renodx::draw::BuildConfig();
+  config.color_grade_strength = 1.f;
+  float3 graded = max(renodx::draw::ComputeUntonemappedGraded(
+      color, graded_sdr, neutral_sdr, config), 0.f);
+
+  color = lerp(color, graded, saturate(CUSTOM_GRADING_STRENGTH)) + negative_excursion;
+  color = PostTonemapSliders(color);
   output = float4(renodx::draw::RenderIntermediatePass(color), 0.f);
 }

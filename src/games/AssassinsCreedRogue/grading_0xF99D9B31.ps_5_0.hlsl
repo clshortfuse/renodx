@@ -1,7 +1,7 @@
 #include "./common.hlsl"
 #include "./finite.hlsli"
-#include "../../shaders/tonemap/psychov/psychov-24.hlsl"
-#include "../../shaders/tonemap/psychov/test30.hlsl"
+#include "../../shaders/tonemap/psychov/test35.hlsl"
+#include "./prismTM.hlsl"
 
 #ifndef RENODX_BLOOM_STRENGTH
 #define RENODX_BLOOM_STRENGTH 1.f
@@ -65,25 +65,33 @@ float3 ApplyGameLUTAndGrade(float3 encoded, bool extend_lut = false) {
   return graded * grade_range;
 }
 
+float GetRogueWorkingPeak(float peak) {
+  if (RENODX_GAMMA_CORRECTION == 1.f) {
+    return renodx::color::correct::GammaSafe(peak, true, 2.2f);
+  }
+  if (RENODX_GAMMA_CORRECTION == 2.f) {
+    return renodx::color::correct::GammaSafe(peak, true, 2.4f);
+  }
+  return peak;
+}
+
 float3 MapRogueDisplay(float3 scene, float mode) {
   renodx::draw::Config config = renodx::draw::BuildConfig();
-  float peak = max(config.peak_white_nits / max(config.diffuse_white_nits, 1.f), 1.f);
-  float3 mapped;
+  float peak = GetRogueWorkingPeak(max(config.peak_white_nits / max(config.diffuse_white_nits, 1.f), 1.f));
   if (mode == RENODX_TONE_MAP_TYPE_PSYCHOV30) {
-    mapped = renodx::tonemap::psychov::psychotm_test30(
+    return RogueFinite(renodx::tonemap::psychov::psychotm_test35(
         scene, peak, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 100.f, 1.f,
         1.f, 0, max(shader_injection.psychov30_cone_response, 0.01f), 0.18f.xxx, 0.18f.xxx,
         shader_injection.psychov30_gamut_compression, shader_injection.psychov30_gamut_mode > 0.5f ? 1 : 0,
-        1.f, shader_injection.psychov30_compression);
-  } else if (mode == RENODX_TONE_MAP_TYPE_PSYCHOV24) {
-    mapped = renodx::tonemap::psychov::psychotm_test24(
-        scene, peak, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 100.f, RENODX_TONE_MAP_HUE_CORRECTION,
-        1.f, 0, RENODX_PSYCHOV24_CONE_RESPONSE, 0.18f.xxx, 0.18f.xxx,
-        RENODX_PSYCHOV24_GAMUT_COMPRESSION, RENODX_PSYCHOV24_GAMUT_MODE > 0.5f ? 1 : 0,
-        1.f, RENODX_PSYCHOV24_COMPRESSION, RENODX_PSYCHOV24_HIGHLIGHT_SATURATION,
-        RENODX_PSYCHOV24_GAMUT_HUE_RESTORE);
+        1.f, shader_injection.psychov30_compression));
+  }
+  float3 mapped;
+  if (mode == RENODX_TONE_MAP_TYPE_PRISM) {
+    mapped = prism(scene, peak);
   } else {
     config.tone_map_type = renodx::draw::TONE_MAP_TYPE_RENO_DRT;
+    config.reno_drt_tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::REINHARD;
+    config.peak_white_nits = peak * max(config.diffuse_white_nits, 1.f);
     // This pass writes the game's gamma 2.2 encoding directly.
     config.gamma_correction = 0.f;
     // The shared scene controls already ran ahead of the LUT.
@@ -97,7 +105,8 @@ float3 MapRogueDisplay(float3 scene, float mode) {
     config.tone_map_flare = 0.f;
     mapped = renodx::draw::ToneMapPass(scene, config);
   }
-  float shoulder = smoothstep(0.75f, 2.f, renodx::color::y::from::BT709(scene));
+  float drive = max(renodx::color::y::from::BT709(scene), max(scene.r, max(scene.g, scene.b)));
+  float shoulder = smoothstep(0.75f, 2.f, drive);
   return lerp(scene, RogueFinite(mapped), shoulder);
 }
 
@@ -107,8 +116,8 @@ void main(float4 position : SV_Position0, float2 uv : TEXCOORD0, out float4 outp
   float mode = RENODX_TONE_MAP_TYPE;
   if (RENODX_PEAK_WHITE_NITS <= 0.f
       || (mode != renodx::draw::TONE_MAP_TYPE_RENO_DRT
-          && mode != RENODX_TONE_MAP_TYPE_PSYCHOV24
-          && mode != RENODX_TONE_MAP_TYPE_PSYCHOV30)) {
+          && mode != RENODX_TONE_MAP_TYPE_PSYCHOV30
+          && mode != RENODX_TONE_MAP_TYPE_PRISM)) {
     output = float4(ApplyGameLUTAndGrade(saturate(scene + bloom)), 0.f);
     return;
   }
@@ -117,6 +126,6 @@ void main(float4 position : SV_Position0, float2 uv : TEXCOORD0, out float4 outp
   float3 hdr = max(RogueFinite(PreTonemapSliders(renodx::color::gamma::DecodeSafe(source))), 0.f);
   float3 graded = renodx::color::gamma::DecodeSafe(ApplyGameLUTAndGrade(renodx::color::gamma::EncodeSafe(hdr), true));
   graded = max(RogueFinite(lerp(hdr, graded, saturate(RENODX_COLOR_GRADE_STRENGTH))), 0.f);
-  float3 mapped = max(RogueFinite(PostTonemapSliders(MapRogueDisplay(graded, mode))), 0.f);
-  output = float4(min(renodx::color::gamma::EncodeSafe(mapped), ROGUE_FP16_MAX), 0.f);
+  float3 mapped = RogueFinite(PostTonemapSliders(MapRogueDisplay(graded, mode)));
+  output = float4(clamp(renodx::color::gamma::EncodeSafe(mapped), -ROGUE_FP16_MAX, ROGUE_FP16_MAX), 0.f);
 }

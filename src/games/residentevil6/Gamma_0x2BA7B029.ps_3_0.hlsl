@@ -1,4 +1,5 @@
 #include "./display_mapping.hlsli"
+#include "./ui_brightness.hlsli"
 
 sampler2D SSPoint__tBaseMap : register(s0);
 sampler2D scene_before_hud : register(s12);
@@ -11,7 +12,8 @@ float3 GameGammaWithHeadroom(float3 color, float gamma) {
 
 float4 main(float2 texcoord : TEXCOORD0) : COLOR0 {
   float4 sample_color = tex2D(SSPoint__tBaseMap, texcoord);
-  float gamma = max(fGamma.x, 1.e-6f);
+  // HDR brightness is controlled by RenoDX. The game's slider drives fGamma.
+  float gamma = UseSceneHDR() ? 1.f : max(fGamma.x, 1.e-6f);
   [branch]
   if (!UseSceneHDR()) {
     float3 original = pow(max(DecodeGameSRGB(saturate(sample_color.rgb)), 0.f), gamma);
@@ -25,8 +27,8 @@ float4 main(float2 texcoord : TEXCOORD0) : COLOR0 {
     scene_encoded = tex2D(scene_before_hud, texcoord).rgb;
   }
   // Continue each channel at the white boundary with its local slope.
-  float3 scene = GameGammaWithHeadroom(max(DecodeGameSRGB(scene_encoded), 0.f), gamma);
-  float3 mapped = MapGameTone(scene, RENODX_TONE_MAP_TYPE);
+  float3 scene = GameGammaWithHeadroom(CompressGameGamut(DecodeGameSRGB(scene_encoded)), gamma);
+  float3 mapped = MapGameTone(scene, RENODX_TONE_MAP_TYPE, RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS);
 
   [branch]
   if (split) {
@@ -36,10 +38,16 @@ float4 main(float2 texcoord : TEXCOORD0) : COLOR0 {
       // Preserve the game's encoded blend domain. Its affine HUD contribution
       // is the composite minus the original scene times its transmission.
       float3 hud = sample_color.rgb - scene_encoded * transmission;
+      // Additive-only overlays have no coverage loss to un-premultiply.
+      float coverage = transmission < 1.f ? 1.f - transmission : 1.f;
+      float ui_white = EncodeGameSRGB(GameUIWhiteRelative().xxx).r;
+      hud = LimitGameUIColor(hud, ui_white * coverage);
       float3 mapped_pre_gamma = sign(mapped) * GameGammaWithHeadroom(abs(mapped), rcp(gamma));
       float3 recomposed = DecodeGameSRGB(EncodeGameSRGB(mapped_pre_gamma) * transmission + hud);
       mapped = sign(recomposed) * GameGammaWithHeadroom(abs(recomposed), gamma);
     }
   }
-  return float4(renodx::draw::RenderIntermediatePass(mapped), saturate(sample_color.a));
+  // Gamma/EOTF correction and transport encoding belong after PsychoV/RenoDRT
+  // and HUD composition. MapGameTone keeps PsychoV's input and peak linear.
+  return float4(renodx::draw::RenderIntermediatePass(CompressGameGamut(mapped)), saturate(sample_color.a));
 }

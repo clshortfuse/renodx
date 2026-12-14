@@ -3,8 +3,9 @@
 
 #define RENODX_PSYCHOV30_SLIDER_LAYOUT_VERSION 1
 
-// Limit HDR camera darkening to two stops below neutral exposure.
-#define RE6_MIN_CAMERA_EXPOSURE 0.25f
+// Limit HDR camera darkening to one stop below neutral exposure.
+#define RE6_MIN_CAMERA_EXPOSURE 0.5f
+#define RE6_MAX_UI_NITS 203.f
 
 
 // Preserve the injected Psycho preset ID for compatibility with the existing addon.
@@ -65,7 +66,7 @@ struct ShaderInjectData {
   float swap_chain_encoding;
   float swap_chain_encoding_color_space;
   float camera_exposure_ready;
-  float original_curve_matching;
+  float reserved_c57_w;
 
 
   // Existing extra value used by the swapchain proxy path.
@@ -92,6 +93,9 @@ struct ShaderInjectData {
 
 #ifndef __cplusplus
 
+#ifndef __SHADER_TARGET_MAJOR
+#error RE6 shaders require __SHADER_TARGET_MAJOR to select the HDR injection register layout.
+#endif
 
 #if (__SHADER_TARGET_MAJOR == 3)
 
@@ -105,7 +109,7 @@ float4 shader_injection[10] : register(c50);
 
 
 #define RENODX_PEAK_WHITE_NITS                 shader_injection[0][0]
-#define RENODX_DIFFUSE_WHITE_NITS              shader_injection[0][1]
+#define RENODX_DIFFUSE_WHITE_NITS              min(shader_injection[0][1], RENODX_PEAK_WHITE_NITS)
 #define RENODX_GRAPHICS_WHITE_NITS             shader_injection[0][2]
 #define RENODX_COLOR_GRADE_STRENGTH            shader_injection[0][3]
 
@@ -149,7 +153,6 @@ float4 shader_injection[10] : register(c50);
 #define RENODX_SWAP_CHAIN_ENCODING             shader_injection[7][0]
 #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE shader_injection[7][1]
 #define RENODX_CAMERA_EXPOSURE_READY            shader_injection[7][2]
-#define RENODX_ORIGINAL_CURVE_MATCHING          shader_injection[7][3]
 
 
 #define RENODX_CUSTOM_FLIP_UV_Y                shader_injection[8][0]
@@ -179,7 +182,7 @@ cbuffer shader_injection : register(b13) {
 
 
 #define RENODX_PEAK_WHITE_NITS                 shader_injection.peak_white_nits
-#define RENODX_DIFFUSE_WHITE_NITS              shader_injection.diffuse_white_nits
+#define RENODX_DIFFUSE_WHITE_NITS              min(shader_injection.diffuse_white_nits, RENODX_PEAK_WHITE_NITS)
 #define RENODX_GRAPHICS_WHITE_NITS             shader_injection.graphics_white_nits
 #define RENODX_COLOR_GRADE_STRENGTH            shader_injection.color_grade_strength
 
@@ -226,7 +229,6 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_SWAP_CHAIN_ENCODING             shader_injection.swap_chain_encoding
 #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE shader_injection.swap_chain_encoding_color_space
 #define RENODX_CAMERA_EXPOSURE_READY            shader_injection.camera_exposure_ready
-#define RENODX_ORIGINAL_CURVE_MATCHING          shader_injection.original_curve_matching
 
 
 #define RENODX_CUSTOM_FLIP_UV_Y                shader_injection.custom_flip_uv_y

@@ -31,9 +31,9 @@
 
 #include "./shared.h"
 
-// PsychoV30:
-//   src/shaders/tonemap/psychov/psychov.hlsl
-#include "../../shaders/tonemap/psychov/psychov.hlsl"
+// PsychoV35:
+//   src/shaders/tonemap/psychov/test35.hlsl
+#include "../../shaders/tonemap/psychov/test35.hlsl"
 
 // PrismTM remains beside the game shader:
 //   src/games/CODColdWar/prismTM.hlsl
@@ -415,46 +415,41 @@ float ShoulderKneeRelative()
 }
 
 
-// Reserve the range below the knee. Each mapper's 0.18 anchor is translated
-// to the knee so switching mappers does not compress midtones again. Shared
-// grading has already run once, so the mappers get neutral grading.
+// Scale uniformly by 0.18 / knee so each mapper's 0.18 anchor sits at the
+// knee while preserving exact RGB ratios (hue/chroma) and signed BT.709 WCG.
 float3 MapShoulder(float3 color, float knee)
 {
-    float peakRelative = max(
-        RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.0f) - knee + 0.18f,
-        0.180001f);
-
-    [branch]
-    if (IsPsychoV30Mode())
-    {
-        return renodx::tonemap::psychov::psychotm_test30(
-            color, peakRelative, 1.0f, 1.0f, 1.0f, 1.0f,
-            RENODX_PSYCHOV30_PURITY_SCALE, 1.0f, 100.0f, 1.0f, 1.0f, 0,
-            max(RENODX_PSYCHOV30_CONE_RESPONSE, 0.0001f), 0.18f.xxx, 0.18f.xxx,
-            RENODX_PSYCHOV30_GAMUT_COMPRESSION,
-            RENODX_PSYCHOV30_GAMUT_TARGET >= 0.5f ? 1 : 0, 1.0f,
-            RENODX_PSYCHOV30_COMPRESSION);
-    }
+    float scale = 0.18f / max(knee, 0.0001f);
+    float peakTotal = max(
+        RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.0f),
+        knee + 0.000001f);
+    float peakScaled = max(peakTotal * scale, 0.180001f);
+    float3 scaled = color * scale;
+    float3 mapped;
 
     [branch]
     if (IsPrismMode())
     {
-        return prism(color, peakRelative);
+        mapped = renodx::math::ZeroNaN(max(prism(max(scaled, 0.0f), peakScaled), 0.0f));
+    }
+    else
+    {
+        renodx::draw::Config config = renodx::draw::BuildConfig();
+        config.peak_white_nits = peakScaled * RENODX_DIFFUSE_WHITE_NITS;
+        config.reno_drt_tone_map_method =
+            renodx::tonemap::renodrt::config::tone_map_method::REINHARD;
+        config.tone_map_exposure = 1.0f;
+        config.tone_map_highlights = 1.0f;
+        config.tone_map_shadows = 1.0f;
+        config.tone_map_contrast = 1.0f;
+        config.tone_map_saturation = 1.0f;
+        config.tone_map_highlight_saturation = 1.0f;
+        config.tone_map_blowout = 0.0f;
+        config.tone_map_flare = 0.0f;
+        mapped = renodx::draw::ToneMapPass(scaled, config);
     }
 
-    renodx::draw::Config config = renodx::draw::BuildConfig();
-    config.peak_white_nits = peakRelative * RENODX_DIFFUSE_WHITE_NITS;
-    config.reno_drt_tone_map_method =
-        renodx::tonemap::renodrt::config::tone_map_method::REINHARD;
-    config.tone_map_exposure = 1.0f;
-    config.tone_map_highlights = 1.0f;
-    config.tone_map_shadows = 1.0f;
-    config.tone_map_contrast = 1.0f;
-    config.tone_map_saturation = 1.0f;
-    config.tone_map_highlight_saturation = 1.0f;
-    config.tone_map_blowout = 0.0f;
-    config.tone_map_flare = 0.0f;
-    return renodx::draw::ToneMapPass(color, config);
+    return renodx::math::ZeroNaN(mapped) / scale;
 }
 
 
@@ -504,7 +499,7 @@ float3 MapSceneHDR(float3 nativeLinear10000, float3 pixelLUTNits)
         gradedNits = lerp(neutralNits, nativeNits, gradeStrength) * (toneY / neutralY);
     }
 
-    float3 relative = gradedNits / diffuseNits;
+    float3 relative = renodx::color::bt709::from::BT2020(gradedNits) / diffuseNits;
 
     renodx::color::grade::Config grade = renodx::color::grade::config::Create();
     grade.exposure = RENODX_TONE_MAP_EXPOSURE;
@@ -516,20 +511,27 @@ float3 MapSceneHDR(float3 nativeLinear10000, float3 pixelLUTNits)
     grade.hue_correction_strength = 0.0f;
     relative = renodx::color::grade::config::ApplyUserColorGrading(relative, grade);
 
-    if (!IsPsychoV30Mode() && RENODX_TONE_MAP_PER_CHANNEL == 0.0f)
+    [branch]
+    if (IsPsychoV30Mode())
     {
-        float y = max(dot(relative, BT2020_LUMINANCE), 0.0f);
-        if (y > knee)
-        {
-            float mappedY = MapShoulder((y - knee + 0.18f).xxx, knee).x;
-            relative *= (knee + max(mappedY - 0.18f, 0.0f)) / y;
-        }
+        float peakTotal = max(RENODX_PEAK_WHITE_NITS / diffuseNits, 1.0f);
+        relative = renodx::math::ZeroNaN(renodx::tonemap::psychov::psychotm_test35(
+            relative, peakTotal, 1.0f, 1.0f, 1.0f, 1.0f,
+            RENODX_PSYCHOV30_PURITY_SCALE, 1.0f, 100.0f, 1.0f, 1.0f, 0,
+            max(RENODX_PSYCHOV30_CONE_RESPONSE, 0.0001f), 0.18f.xxx, 0.18f.xxx,
+            RENODX_PSYCHOV30_GAMUT_COMPRESSION,
+            RENODX_PSYCHOV30_GAMUT_TARGET >= 0.5f ? 1 : 0, 1.0f,
+            RENODX_PSYCHOV30_COMPRESSION));
     }
-    else if (Max3(relative) > knee)
+    else
     {
-        float3 aboveKnee = max(relative - knee, 0.0f);
-        relative = min(relative, knee)
-            + max(MapShoulder(aboveKnee + 0.18f, knee) - 0.18f, 0.0f);
+        float drive = max(renodx::color::y::from::BT709(relative), Max3(relative));
+        if (drive > knee * 0.8f)
+        {
+            float3 mapped = MapShoulder(relative, knee);
+            float blend = smoothstep(knee * 0.8f, knee, drive);
+            relative = lerp(relative, mapped, blend);
+        }
     }
 
     // Chroma controls use absolute luminance (100-nit library normalization).
@@ -540,11 +542,12 @@ float3 MapSceneHDR(float3 nativeLinear10000, float3 pixelLUTNits)
     relative = renodx::color::grade::config::ApplyUserColorGrading(
         relative * (diffuseNits / 100.0f), grade) * (100.0f / diffuseNits);
 
-    relative = SafePositive(renodx::draw::RenderIntermediatePass(SafePositive(relative)));
+    float3 bt2020Relative = SafePositive(renodx::color::bt2020::from::BT709(relative));
+    bt2020Relative = SafePositive(renodx::draw::RenderIntermediatePass(bt2020Relative));
 
     // PQ is physically defined only through 10,000 nits; the display-peak
     // limit is applied after the late output LUT in A93248D1.
-    return min(relative * diffuseNits, 10000.0f) / COLDWAR_GAME_UNIT_NITS;
+    return min(bt2020Relative * diffuseNits, 10000.0f) / COLDWAR_GAME_UNIT_NITS;
 }
 
 

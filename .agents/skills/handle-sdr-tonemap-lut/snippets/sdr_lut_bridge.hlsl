@@ -7,6 +7,34 @@
 
 #if 0
 
+// Preferred per-channel CInfinityRollOff SDR LUT bridge (leave 1D LUT as-is).
+// Keeps shadows/midtones <= 0.35 linear exact 1:1 into the LUT, smoothly rolls
+// each channel above 0.35 into [0.35, white_coordinate) before the LUT's flat
+// SDR shoulder, then reconstructs full linear HDR range via ComputeUntonemappedGraded.
+float lut_peak = max(white_coordinate, 1.e-6f);
+float lut_anchor = min(0.35f, lut_peak * 0.5f);
+float3 rolled = renodx::tonemap::CInfinityRollOff(
+    max(untonemapped_linear, lut_anchor + 1.e-6f), lut_peak.xxx, lut_anchor.xxx);
+float3 neutral_sdr = (untonemapped_linear > lut_anchor) ? rolled : untonemapped_linear;
+float3 graded_sdr = SampleGameLutLinear(LUTTexture, neutral_sdr);
+renodx::draw::Config config = renodx::draw::BuildConfig();
+config.color_grade_strength = 1.f;
+float3 untonemapped_graded = max(renodx::draw::ComputeUntonemappedGraded(
+    untonemapped_linear, graded_sdr, neutral_sdr, config), 0.f);
+
+// Alternative per-channel Neutwo SDR LUT bridge for LUTs with baked SDR shoulders
+// (e.g. 1D per-channel or Hermite/filmic LUTs that flatten skin/upper midtones).
+// Compresses each channel independently into [0, white_coordinate) before the
+// LUT's flat shoulder, then reconstructs full linear HDR range so the display
+// mapper (PsychoV35 / RenoDRT Neutwo) is the sole tonemapper.
+float3 neutral_sdr = renodx::tonemap::neutwo::PerChannel(
+    untonemapped_linear, max(white_coordinate, 1.e-6f).xxx);
+float3 graded_sdr = SampleGameLutLinear(LUTTexture, neutral_sdr);
+renodx::draw::Config config = renodx::draw::BuildConfig();
+config.color_grade_strength = 1.f;
+float3 untonemapped_graded = max(renodx::draw::ComputeUntonemappedGraded(
+    untonemapped_linear, graded_sdr, neutral_sdr, config), 0.f);
+
 // Around a vanilla sRGB LUT sample. Adapt texture/sampler/uv names.
 // Preferred shape for pushing HDR BT.709 through an SDR LUT:
 // compress saturated HDR into the SDR gamut if needed, max-channel scale into

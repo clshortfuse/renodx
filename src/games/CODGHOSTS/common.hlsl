@@ -149,6 +149,23 @@ float3 reinhardPiecewiseSmooth(float3 color, float peak, float anchor) {
 
 #include "./prismTM.hlsl"
 
+float GhostsPsychoFXCSafeAbs(float v) { uint b = asuint(v); b ^= (b >> 31u) << 31u; return asfloat(b); }
+float2 GhostsPsychoFXCSafeAbs(float2 v) { uint2 b = asuint(v); b ^= (b >> 31u) << 31u; return asfloat(b); }
+float3 GhostsPsychoFXCSafeAbs(float3 v) { uint3 b = asuint(v); b ^= (b >> 31u) << 31u; return asfloat(b); }
+float4 GhostsPsychoFXCSafeAbs(float4 v) { uint4 b = asuint(v); b ^= (b >> 31u) << 31u; return asfloat(b); }
+int GhostsPsychoFXCSafeAbs(int v) { int s = v >> 31; return (v ^ s) - s; }
+int2 GhostsPsychoFXCSafeAbs(int2 v) { int2 s = v >> 31; return (v ^ s) - s; }
+int3 GhostsPsychoFXCSafeAbs(int3 v) { int3 s = v >> 31; return (v ^ s) - s; }
+int4 GhostsPsychoFXCSafeAbs(int4 v) { int4 s = v >> 31; return (v ^ s) - s; }
+uint GhostsPsychoFXCSafeAbs(uint v) { return v; }
+uint2 GhostsPsychoFXCSafeAbs(uint2 v) { return v; }
+uint3 GhostsPsychoFXCSafeAbs(uint3 v) { return v; }
+uint4 GhostsPsychoFXCSafeAbs(uint4 v) { return v; }
+
+#define abs GhostsPsychoFXCSafeAbs
+#include "../../shaders/tonemap/psychov/test35.hlsl"
+#undef abs
+
 float3 GhostsPreControls(float3 scene) {
   scene = GhostsSafeColor(scene);
   float exposure = max(GhostsFiniteSigned(RENODX_TONE_MAP_EXPOSURE), 0.f);
@@ -184,38 +201,56 @@ float3 GhostsRestoreGrade(float3 proxy, float3 graded, float scale) {
   return GhostsSafeColor(lerp(proxy, GhostsSafeColor(graded), saturate(GhostsFiniteSigned(RENODX_COLOR_GRADE_STRENGTH)))
       / max(scale, GHOSTS_EPSILON));
 }
+float3 GhostsUpgradeGrade(float3 hdr_ungraded, float3 sdr_ungraded, float3 sdr_graded) {
+  hdr_ungraded = GhostsSafeColor(hdr_ungraded);
+  sdr_ungraded = GhostsSafeColor(sdr_ungraded);
+  sdr_graded = GhostsSafeColor(sdr_graded);
+  float strength = saturate(GhostsFiniteSigned(RENODX_COLOR_GRADE_STRENGTH));
+  // Preserve Ghosts' exact SDR toe, midtone contrast, and 3D LUT grade 1:1
+  // inside SDR while smoothly carrying the SDR hue/grade into HDR highlights.
+  return GhostsSafeColor(renodx::tonemap::UpgradeToneMap(
+      hdr_ungraded, sdr_ungraded, sdr_graded, strength));
+}
 float3 GhostsDisplayMap(float3 color) {
-  // Extend scene highlights before the display shoulder. Diffuse white and
-  // darker values keep their response; uniform RGB scaling preserves the
-  // reconstructed grade's chromaticity at this stage.
-  float maximum = max(color.r, max(color.g, color.b));
-  float excess = max(maximum - 1.f, 0.f);
-  color *= 1.f + GhostsSafeDivide(excess * excess, maximum);
   color = GhostsPostControls(color);
   // Keep the existing saturated-color gamut guard before perceptual transforms.
   color = GhostsSafeColor(renodx::color::bt709::clamp::AP1(color));
   float peak = GhostsDisplayPeak();
   float3 mapped = 0.f;
-  if (abs(RENODX_TONE_MAP_TYPE - RENODX_TONE_MAP_TYPE_PRISM) < 0.5f) {
+  if (abs(RENODX_TONE_MAP_TYPE - RENODX_TONE_MAP_TYPE_PSYCHOV35) < 0.5f) {
+    float purity = (RENODX_PSYCHOV35_PURITY > 0.f) ? RENODX_PSYCHOV35_PURITY : 1.f;
+    float cone = (RENODX_PSYCHOV35_CONE_RESPONSE > 0.f) ? RENODX_PSYCHOV35_CONE_RESPONSE : 1.f;
+    float gamut_comp = GhostsIsFinite(RENODX_PSYCHOV35_GAMUT_COMPRESSION) ? saturate(RENODX_PSYCHOV35_GAMUT_COMPRESSION) : 1.f;
+    int gamut_mode = (RENODX_PSYCHOV35_GAMUT_MODE > 0.5f) ? 1 : 0;
+    float compression = max(GhostsFiniteSigned(RENODX_PSYCHOV35_COMPRESSION), 0.f);
+    mapped = renodx::tonemap::psychov::psychotm_test35(
+        color, peak, 1.f, 1.f, 1.f, 1.f, purity,
+        1.f, 100.f, 1.f, 1.f, 0, max(cone, 0.01f),
+        0.18f.xxx, 0.18f.xxx, gamut_comp, gamut_mode, 1.f, compression,
+        renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
+        false, false, 3, 2.f);
+  } else if (abs(RENODX_TONE_MAP_TYPE - RENODX_TONE_MAP_TYPE_PRISM) < 0.5f) {
     // Keep the supplied Prism matrix/curve/matrix sequence. The outset can
     // overshoot peak: scale RGB together rather than clipping separate channels.
     mapped = GhostsSafeColor(prism(color, peak));
     float maximum = max(mapped.r, max(mapped.g, mapped.b));
     mapped *= min(1.f, GhostsSafeDivide(peak, maximum, 1.f));
   } else {
-    // Preserve brightness through diffuse white before entering the shoulder.
-    // This releases the earlier 0.18-anchor compression without changing the toe,
-    // exposure, UI white, or configured HDR peak.
-    float anchor = min(1.f, peak);
-    if (RENODX_TONE_MAP_PER_CHANNEL >= 0.5f) {
-      mapped = reinhardPiecewiseSmooth(color, peak, anchor);
-    } else {
-      float y = renodx::color::y::from::BT709(color);
-      mapped = color * GhostsSafeDivide(reinhardPiecewiseSmooth(y, peak, anchor), y);
-      // Limit RGB uniformly, keeping saturated highlight hue intact.
-      float maximum = max(mapped.r, max(mapped.g, mapped.b));
-      mapped *= min(1.f, GhostsSafeDivide(peak, maximum, 1.f));
-    }
+    renodx::tonemap::renodrt::Config drt = renodx::tonemap::renodrt::config::Create();
+    drt.nits_peak = peak * 100.f;
+    drt.mid_gray_value = 0.18f;
+    drt.mid_gray_nits = 18.f;
+    drt.exposure = 1.f;
+    drt.highlights = 1.f;
+    drt.shadows = 1.f;
+    drt.contrast = 1.f;
+    drt.saturation = 1.f;
+    drt.dechroma = 0.f;
+    drt.flare = 0.f;
+    drt.hue_correction_strength = 0.f;
+    drt.tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::HERMITE_SPLINE;
+    drt.per_channel = (RENODX_TONE_MAP_PER_CHANNEL >= 0.5f);
+    mapped = renodx::tonemap::renodrt::BT709(color, drt);
   }
   // Fall back as an RGB triplet, so an invalid saturated color cannot lose one channel.
   if (!GhostsIsFinite(mapped)) mapped = reinhardPiecewiseSmooth(color, peak, 0.18f);

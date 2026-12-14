@@ -294,43 +294,120 @@ void SaveExistingRawMouseRegistration() {
   }
 }
 
-bool RegisterRawMouse(HWND hwnd) {
-  if (hwnd == nullptr) return false;
+inline HANDLE g_raw_thread = nullptr;
+inline DWORD g_raw_thread_id = 0u;
+inline HWND g_raw_sink_hwnd = nullptr;
 
-  SaveExistingRawMouseRegistration();
+LRESULT CALLBACK RawInputSinkWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+  if (msg == WM_INPUT) {
+    alignas(RAWINPUT) std::array<uint8_t, 512u> storage = {};
+    UINT size = static_cast<UINT>(storage.size());
+    const UINT result = GetRawInputData(
+        reinterpret_cast<HRAWINPUT>(lparam),
+        RID_INPUT,
+        storage.data(),
+        &size,
+        sizeof(RAWINPUTHEADER));
+    if (result != static_cast<UINT>(-1) && result >= sizeof(RAWINPUTHEADER)) {
+      const auto* raw = reinterpret_cast<const RAWINPUT*>(storage.data());
+      if (raw->header.dwType == RIM_TYPEMOUSE
+          && (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u) {
+        if (raw->data.mouse.lLastX != 0) {
+          g_raw_total_x.fetch_add(static_cast<int64_t>(raw->data.mouse.lLastX), std::memory_order_relaxed);
+        }
+        if (raw->data.mouse.lLastY != 0) {
+          g_raw_total_y.fetch_add(static_cast<int64_t>(raw->data.mouse.lLastY), std::memory_order_relaxed);
+        }
+        g_raw_report_count.fetch_add(1u, std::memory_order_relaxed);
+      }
+    }
+    return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+DWORD WINAPI RawInputThreadProc(LPVOID) {
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = &RawInputSinkWndProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"RenoDX.CODMW3x86.RawInputSink";
+  RegisterClassExW(&wc);
+
+  HWND sink = CreateWindowExW(
+      0u, wc.lpszClassName, L"", 0u, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+  if (sink == nullptr) return 0u;
+  g_raw_sink_hwnd = sink;
 
   RAWINPUTDEVICE mouse = {};
-  mouse.usUsagePage = 0x01u;  // Generic desktop controls
-  mouse.usUsage = 0x02u;      // Mouse
-  // Match the established IW-family raw-input implementation: receive raw
-  // reports through the game window even if Windows momentarily changes focus.
-  // Actual camera injection still requires the game to be foreground.
+  mouse.usUsagePage = 0x01u;
+  mouse.usUsage = 0x02u;
   mouse.dwFlags = RIDEV_INPUTSINK;
-  mouse.hwndTarget = hwnd;
+  mouse.hwndTarget = sink;
+  if (!RegisterRawInputDevices(&mouse, 1u, sizeof(mouse))) {
+    DestroyWindow(sink);
+    g_raw_sink_hwnd = nullptr;
+    return 0u;
+  }
 
-  if (!RegisterRawInputDevices(&mouse, 1u, sizeof(mouse))) return false;
+  g_raw_registered.store(true, std::memory_order_release);
+  MSG msg = {};
+  while (GetMessageW(&msg, nullptr, 0u, 0u) > 0) {
+    DispatchMessageW(&msg);
+  }
+
+  RAWINPUTDEVICE remove = {};
+  remove.usUsagePage = 0x01u;
+  remove.usUsage = 0x02u;
+  remove.dwFlags = RIDEV_REMOVE;
+  remove.hwndTarget = nullptr;
+  RegisterRawInputDevices(&remove, 1u, sizeof(remove));
+
+  DestroyWindow(sink);
+  g_raw_sink_hwnd = nullptr;
+  g_raw_registered.store(false, std::memory_order_release);
+  return 0u;
+}
+
+bool RegisterRawMouse(HWND hwnd) {
+  if (hwnd == nullptr) return false;
+  if (g_raw_thread != nullptr) {
+    g_registered_hwnd = hwnd;
+    return true;
+  }
+
+  SaveExistingRawMouseRegistration();
+  g_raw_thread = CreateThread(
+      nullptr,
+      256u * 1024u,
+      &RawInputThreadProc,
+      nullptr,
+      STACK_SIZE_PARAM_IS_A_RESERVATION,
+      &g_raw_thread_id);
+  if (g_raw_thread == nullptr) return false;
 
   g_registered_hwnd = hwnd;
-  g_raw_registered.store(true, std::memory_order_release);
   RebaseRawDeltas();
   return true;
 }
 
 void RestoreRawMouseRegistration() {
-  if (!g_raw_registered.exchange(false, std::memory_order_acq_rel)) return;
+  if (g_raw_thread != nullptr) {
+    if (g_raw_thread_id != 0u) {
+      PostThreadMessageW(g_raw_thread_id, WM_QUIT, 0u, 0u);
+    }
+    WaitForSingleObject(g_raw_thread, 1000u);
+    CloseHandle(g_raw_thread);
+    g_raw_thread = nullptr;
+    g_raw_thread_id = 0u;
+  }
+  g_raw_registered.store(false, std::memory_order_release);
 
   if (g_saved_raw_registration_valid) {
     RegisterRawInputDevices(
         &g_saved_raw_registration,
         1u,
         sizeof(g_saved_raw_registration));
-  } else {
-    RAWINPUTDEVICE remove = {};
-    remove.usUsagePage = 0x01u;
-    remove.usUsage = 0x02u;
-    remove.dwFlags = RIDEV_REMOVE;
-    remove.hwndTarget = nullptr;
-    RegisterRawInputDevices(&remove, 1u, sizeof(remove));
   }
 
   g_registered_hwnd = nullptr;
@@ -674,17 +751,12 @@ bool InstallMessageHooks() {
 }
 
 bool InstallHooks() {
-  if (!InstallMessageHooks() || !InstallCLMouseEventHook()) {
-    RestoreIATHook(g_get_message_hook);
-    RestoreIATHook(g_peek_message_hook);
-    g_original_peek_message_a = nullptr;
-    g_original_get_message_a = nullptr;
-    g_iat_hooks_installed.store(false, std::memory_order_release);
+  if (!InstallCLMouseEventHook()) {
     RemoveCLMouseEventHook();
 
     if (!g_logged_install_failure.exchange(true, std::memory_order_acq_rel)) {
       LogWarning(
-          "[MW3 x86 Mouse Fix] Could not install the complete Plutonium-style mouse path; stock input left active rather than partially hooking it.");
+          "[MW3 x86 Mouse Fix] Could not install CL_MouseEvent raw-delta hook; stock input left active.");
     }
     return false;
   }
@@ -716,7 +788,7 @@ void Update(HWND hwnd, bool enabled, bool overlay_capturing_mouse) {
       std::memory_order_acq_rel);
 
   if (!enabled || hwnd == nullptr) {
-    if (g_raw_registered.load(std::memory_order_acquire)) {
+    if (g_raw_thread != nullptr) {
       RestoreRawMouseRegistration();
     }
     RebaseRawDeltas();
@@ -725,17 +797,17 @@ void Update(HWND hwnd, bool enabled, bool overlay_capturing_mouse) {
 
   if (!InstallHooks()) return;
 
-  if (!g_raw_registered.load(std::memory_order_acquire)
+  if (g_raw_thread == nullptr
       || previous_hwnd != reinterpret_cast<uintptr_t>(hwnd)
       || g_registered_hwnd != hwnd) {
-    if (g_raw_registered.load(std::memory_order_acquire)) {
-      RestoreRawMouseRegistration();
-    }
-
-    if (!RegisterRawMouse(hwnd)) {
-      LogWarning(
-          "[MW3 x86 Mouse Fix] RegisterRawInputDevices failed; stock mouse path remains active.");
-      return;
+    if (g_raw_thread == nullptr) {
+      if (!RegisterRawMouse(hwnd)) {
+        LogWarning(
+            "[MW3 x86 Mouse Fix] Could not start raw-input sink thread; stock mouse path remains active.");
+        return;
+      }
+    } else {
+      g_registered_hwnd = hwnd;
     }
 
     g_raw_total_x.store(0, std::memory_order_relaxed);
@@ -745,7 +817,7 @@ void Update(HWND hwnd, bool enabled, bool overlay_capturing_mouse) {
     g_last_cl_mouse_tick.store(0u, std::memory_order_relaxed);
 
     LogInfo(
-        "[MW3 x86 Mouse Fix] Raw mouse registered with RIDEV_INPUTSINK; high-rate reports will be accumulated and injected directly into CL_MouseEvent.");
+        "[MW3 x86 Mouse Fix] Dedicated HWND_MESSAGE raw-input sink thread active; high-rate reports will be accumulated and injected directly into CL_MouseEvent.");
   }
 }
 

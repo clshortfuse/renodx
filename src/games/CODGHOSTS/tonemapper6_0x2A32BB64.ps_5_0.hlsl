@@ -23,10 +23,9 @@ void main(float4 position : SV_POSITION0, float2 uv : TEXCOORD0, out float4 outp
     return;
   }
   scene = GhostsPreControls(scene);
-  float scale = GhostsLUTScale(scene);
-  float3 proxy = scene * scale;
-  float3 encodedGrade = GhostsAnalyticGrade(renodx::color::srgb::EncodeSafe(proxy));
+  float3 sdr = saturate(scene);
+  float3 encodedGrade = GhostsAnalyticGrade(renodx::color::srgb::EncodeSafe(sdr));
   float3 graded = GhostsSafeColor(renodx::color::srgb::DecodeSafe(encodedGrade));
-  float3 color = GhostsRestoreGrade(proxy, graded, scale);
+  float3 color = GhostsUpgradeGrade(scene, sdr, graded);
   output.rgb = GhostsEncodeOutput(GhostsDisplayMap(color));
 }

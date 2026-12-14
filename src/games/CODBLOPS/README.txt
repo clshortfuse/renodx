@@ -34,6 +34,7 @@ Build and manual verification
 
 1. Close Black Ops, then build: cmake --build --preset clang-x86-debug --target CODBLOPS
 2. Check build32/CODBLOPS.include/embed/0x357DE7FD.cso and 0x357DE7FD.h were regenerated.
+   The same build embeds the DX9 readback blit shaders, 0xF372A1CB and 0xDD106F7D.
 3. Load build32/Debug/renodx-CODBLOPS.addon32 from the folder containing BlackOps.exe
    or BlackOpsMP.exe, restart the game, and check ReShade.log for the loaded addon.
 4. Select PsychoV30 and check Compression, Cone Response, Purity, and gamut controls.
@@ -41,3 +42,21 @@ Build and manual verification
    midtones, saturated highlights, and the HUD. Verify Vanilla and RenoDRT still work.
 6. Compare PsychoV30 and RenoDRT in the same bright scene at a high peak setting.
    PsychoV30 highlights should use comparable headroom while shadows stay unchanged.
+7. With HDR active, capture an SDR screenshot before and after a resolution change.
+   Verify both captures have the expected color and that the readback blit creates its shaders.
+8. Alt-tab out and back with Smooth Frame Pacing enabled, then repeat with it disabled.
+   Check that the selected mode and com_maxfps are preserved. Compare frame intervals
+   at the same FPS cap and in the same scene.
+
+Native shader warm-up
+
+Use OpenAssetTools Unlinker on the desired BO1 FastFiles with `--include-assets
+techniqueset` and `-o <dump-folder>`. Then build a local pack from the output:
+
+    python src/games/CODBLOPS/pack_native_shaders.py "<game-folder>/renodx-dev/native-shaders.bin" "<dump-folder>"
+
+At the main menu, open the RenoDX Performance section and click Warm Native
+Shaders. The game may pause briefly while RenoDX submits the selected shaders.
+If using DXVK, wait for its compiler HUD to become idle before starting gameplay.
+ReShade.log reports how many shaders were accepted by the D3D9 device. Pipeline
+variants that depend on the current draw state can still compile during play.

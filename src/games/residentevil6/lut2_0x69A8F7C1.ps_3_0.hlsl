@@ -89,14 +89,29 @@ float3 SampleGameGradeInput(float2 texcoord, float2 noise_uv, bool hdr) {
   float scanline = tex2D(SSWrapPoint__tTVNoiseMaskMap, noise_uv * fTVNoiseScanline.z).x;
   color *= 1.f - (1.f - scanline) * fTVNoiseScanline.y;
 
-  float3 bloom = tex2D(SSLinear__tFilterTempMap2, texcoord).rgb;
-  return color + DecodeGameSRGB(hdr ? bloom : saturate(bloom)) * CBBloomFilter__packed0.rgb;
+  return color;
 }
 
 float4 main(float2 texcoord : TEXCOORD0, float2 noise_uv : TEXCOORD1) : COLOR0 {
   bool hdr = UseSceneHDR();
   float3 color = SampleGameGradeInput(texcoord, noise_uv, hdr);
+  float3 bloom = tex2D(SSLinear__tFilterTempMap2, texcoord).rgb;
+  bloom = DecodeGameSRGB(hdr ? bloom : saturate(bloom)) * CBBloomFilter__packed0.rgb;
+  if (!hdr) color += bloom;
   float3 graded = ApplyGameColorGrade(color, fColorCorrectMatrix, SSPoint__tColorCorrectTableMap, fColorCorrectColor.w, hdr);
-  float3 encoded = EncodeGameSRGB(graded);
-  return float4(hdr ? max(encoded, 0.f) : saturate(encoded), 1.f);
+  if (hdr) {
+    // Leave the scene grade and the bloom signal independent. Softly limit the
+    // brightest halos with a common RGB scale so they retain the emitter's tint.
+    float maximum = max(bloom.r, max(bloom.g, bloom.b));
+    float scene_maximum = max(graded.r, max(graded.g, graded.b));
+    float knee = 0.15f + 0.15f * clamp(scene_maximum, 0.f, 2.f);
+    float excess = max(maximum - knee, 0.f);
+    const float headroom = 0.45f;
+    // Continue increasing with emitter intensity, with unit slope at the knee.
+    float compressed = min(maximum, knee) + headroom * log(1.f + excess / headroom);
+    float scale = compressed / max(maximum, 1.e-6f);
+    graded += bloom * scale;
+  }
+  if (hdr) return float4(EncodeGameSRGB(CompressGameGamut(graded)), 1.f);
+  return float4(saturate(EncodeGameSRGB(graded)), 1.f);
 }
