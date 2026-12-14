@@ -1,0 +1,31 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "CODMW2",
+  "title": "Call of Duty: Modern Warfare 2 (64-bit single-player)",
+  "status": "experimental",
+  "compatibility": "in-progress",
+  "summary": "MW3 x64 rendering port with captured MW2 color remap, gamma compensation, bloom and particle fixes; engine hook port in progress.",
+  "notes": [
+    "Targets the supplied x64 iw4sp.exe, not the original 32-bit release or multiplayer.",
+    "Mouse and native FPS addresses were identified offline and remain signature guarded; runtime verification is pending.",
+    "Ten captured MW2 shader replacements are enabled; other MW3 variants remain inactive .reference files.",
+    "Unported MW3 archive, sound-cache, renderer-wait and native filter profiles remain disabled.",
+    "Dedicated MW2 streamed-sound prefix caching targets trace-verified seek/read functions, with native fallback and bounded memory. Byte-fidelity, metadata and fallback checks pass; user addon build and runtime A/B validation pending.",
+    "Optional verified per-window-message wake-call suppression is included as a targeted stutter test, independent of raw input; runtime A/B validation pending."
+  ],
+  "deploy": {
+    "architecture": [
+      "x64"
+    ],
+    "game_exe": "iw4sp.exe",
+    "process_name": "iw4sp.exe",
+    "api": "d3d9",
+    "steam_appid": 10180,
+    "reshade_preferred_name": "d3d9.dll",
+    "detection": {
+      "default_install_paths": [
+        "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Call of Duty Modern Warfare 2"
+      ]
+    }
+  }
+}

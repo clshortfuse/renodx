@@ -60,6 +60,7 @@ Use this model to decide whether the mod needs a shader replacement, a resource 
 
 ## Boundaries
 
+- Apply the [user workflow preferences](../setup-game-mod-dev/SKILL.md#user-workflow-preferences) for addon builds, installation, computer use, and runtime verification.
 - Focus on DevKit draw/resource/swapchain analysis, render-target format decisions, and resource-upgrade planning.
 - Use this before `handle-sdr-tonemap-lut` when the shader capture point is unknown or when a final-output hack is being proposed.
 - After a shader-side tonemap/LUT target is proven, switch to `handle-sdr-tonemap-lut` for HLSL/Slang math.

@@ -1,6 +1,6 @@
 ---
 name: handle-sdr-tonemap-lut
-description: "RenoDX HLSL/Slang shader workflow for proven shader-side SDR tonemap, hard clip, LUT, color grade, and HDR bridge changes. Use when editing game shaders for neutral-by-default ToneMapPass/RenoDRT, vanilla/0 ToneMapPass user grading, Preset Off vanilla reset, PsychoV17, vanilla midgray/slope or inflection matching, UpgradeToneMap delta, SDR LUT bridges, N2 max-channel reconstruction, gamut compression, hue/saturation clip emulation, internal/user LUTs, or shader-side tonemap/LUT replacements after upstream HDR/SDR signals are identified."
+description: "RenoDX HLSL/Slang shader workflow for proven shader-side SDR tonemap, hard clip, LUT, color grade, and HDR bridge changes. Use when editing game shaders for neutral-by-default ToneMapPass/RenoDRT, vanilla/0 ToneMapPass user grading, Preset Off vanilla reset, PsychoV gamma/encoding order, PsychoV17, PsychoV35, vanilla midgray/slope or inflection matching, UpgradeToneMap delta, SDR LUT bridges, per-channel Neutwo LUT bridge, per-channel CInfinityRollOff LUT bridge, SDR LUT shoulder flattening, N2 max-channel reconstruction, gamut compression, hue/saturation clip emulation, internal/user LUTs, or shader-side tonemap/LUT replacements after upstream HDR/SDR signals are identified."
 argument-hint: "game shader, proven HDR/SDR signals, and goal, e.g. audit LUT bridge, add PsychoV17, fix hard-clip ToneMapPass, or verify Preset Off"
 ---
 
@@ -48,6 +48,7 @@ scene / post exposure / bloom / vignette / fade
 
 ## Boundaries
 
+- Apply the [user workflow preferences](../setup-game-mod-dev/SKILL.md#user-workflow-preferences) for addon builds, installation, computer use, and runtime verification.
 - Focus on HLSL/Slang shader changes and shared shader includes.
 - Read `shared.h` only to understand shader injection constants/macros used by the shader.
 - Put nontrivial reusable shader logic in the game's `common.hlsl`, `common.hlsli`, or an existing nearby purpose-specific `.hlsli` include when that fits the folder pattern.
@@ -156,6 +157,15 @@ Choose the shader output domain deliberately instead of assuming SDR `0..1` or f
 
 If the shader being edited is the swapchain proxy pixel shader, keep it thin: sample the proven proxy/intermediate color, call `SwapChainPass`, and drive SDR/HDR10/scRGB selection through the injected output preset cbuffer. Use `swapchain-resource-analysis` for the broader proxy/resource/color-space plan.
 
+### PsychoV gamma and output encoding order
+
+For every PsychoV version, keep the mapper's input, adaptation anchors, and peak in the proven linear working space. The order is **decode source -> linear grading -> PsychoV tonemap -> any required output peak calibration -> display gamma/EOTF correction -> intermediate/output encoding**. Do not gamma-encode the scene or gamma-adjust PsychoV's peak before the tonemap; that changes its response and can cause a brightness mismatch with the other mappers.
+
+- If a preliminary `ToneMapPass` supplies grading before PsychoV, use Vanilla/0 with gamma correction disabled. Apply the selected display gamma only after PsychoV.
+- If the downstream EOTF changes the physical display peak, calibrate the mapped result afterward rather than substituting a gamma-shaped peak into PsychoV. Verify the configured peak and midgray in the final output domain.
+- When `RenderIntermediatePass` already owns post-tonemap gamma/EOTF correction and encoding, keep that responsibility there and do not apply it a second time. Preserve the game's required HUD/composite domain.
+- Source decoding before PsychoV and temporary LUT address encoding are distinct from final gamma encoding; retain those when the source/LUT signal requires them.
+
 ### One-shot tonemap + LUT helper
 
 `renodx::tonemap::config::Apply(color_input, tm_config, lut_config, lut_texture)` exists in `src/shaders/tonemap.hlsl`. It applies HDR and SDR tonemaps, samples a LUT, then uses `UpgradeToneMap` for non-vanilla types. Treat it as compatibility shader code, not the modern default.
@@ -220,7 +230,13 @@ Most vanilla SDR LUTs are sampled in sRGB/gamma-encoded space and return encoded
 
 LUT centering, half-texel offsets, packed 2D strip addressing, and edge handling are sampling/addressing fidelity details, not the vanilla color grade itself. Preserve or deliberately replace them so the same LUT cells are sampled, but do not treat “centering” as a grade or as proof that the HDR bridge is correct.
 
-"Going to SDR" for a LUT means building a deliberate neutral SDR/LUT-domain proxy, not blindly clipping HDR to `[0, 1]`. Valid paths include RenoDRT neutral SDR, max-channel/N2 compression, adaptive-D65 gamut compression, gamma-gamut compression, smooth clamp, or a proven vanilla bounded signal. After the LUT sample, reconstruct the HDR/reference signal or pass the sampled grade as `graded_sdr` with the matching `neutral_sdr`.
+"Going to SDR" for a LUT means building a deliberate neutral SDR/LUT-domain proxy, not blindly clipping HDR to `[0, 1]`. Valid paths include RenoDRT neutral SDR, per-channel Neutwo compression (`renodx::tonemap::neutwo::PerChannel`), max-channel/N2 compression, adaptive-D65 gamut compression, gamma-gamut compression, smooth clamp, or a proven vanilla bounded signal. After the LUT sample, reconstruct the HDR/reference signal or pass the sampled grade as `graded_sdr` with the matching `neutral_sdr`.
+
+When an SDR LUT (especially a 1D per-channel LUT with a baked Hermite/filmic SDR shoulder) flattens skin tones and upper midtones even below `1.0`, feeding values `<= white_coordinate` straight into the LUT causes double tonemapping once the HDR display mapper runs. Leave the 1D LUT builder as-is and prefer a per-channel LUT bridge over max-channel scaling:
+- **Per-channel `CInfinityRollOff`** (`renodx::tonemap::CInfinityRollOff` anchored around `0.35` linear into `[anchor, white_coordinate)`): keeps shadows and midtones `<= 0.35` linear 1:1 identical to vanilla LUT addressing while smoothly rolling off highlights before the LUT's flat SDR shoulder, then reconstructs full HDR range with `ComputeUntonemappedGraded` / three-argument `ToneMapPass`.
+- **Per-channel `Neutwo`** (`renodx::tonemap::neutwo::PerChannel(address, white_coordinate.xxx)` → `SampleLut` → `ComputeUntonemappedGraded` / three-argument `ToneMapPass`): smooth compression from zero without cross-channel compression dragging darker channels into a different LUT slope region.
+
+In both cases, the display mapper (e.g. PsychoV35 or RenoDRT Neutwo) remains the sole tonemapper.
 
 When auditing a vanilla LUT path, inspect the code immediately before the LUT sample. A log shaper followed by `saturate`, `min(max(...), 1)`, or equivalent is a hard SDR LUT-domain clip even if the sampled result is later passed as `graded_sdr`. A small `saturate` after a proven tonemap may only trim overflow, and a Vanilla/0 path may intentionally restore an original RGBA8U/UNORM resource clamp, but a hard clip of `untonemapped`/HDR before the LUT is not a valid HDR bridge. In that case, two-argument `ToneMapPass(untonemapped, graded_sdr)` usually compares against the wrong neutral; fix it with a safe LUT-domain proxy/reconstruction path, or with three-argument `ToneMapPass` only when `neutral_sdr` is the same engineered/proven reference baseline used for the grade. Do not use a raw hard clip of `untonemapped` as that proof.
 
@@ -260,7 +276,9 @@ Use `renodx::lut::Config` and `renodx::lut::Sample`/`SampleTetrahedral` when rep
 |---|---|---|
 | `direct-sdr` | Simple | SDR values are bounded and gamut-safe. |
 | `neutral-sdr-baseline` | Preferred | `ToneMapPass(untonemapped, graded_sdr, neutral_sdr)` can preserve the grade. |
-| `n2-max-channel` | Preferred | HDR must be compressed through an SDR LUT while preserving peak/max-channel ratio. |
+| `c-infinity-per-channel` | Preferred | 1D per-channel or Hermite-shouldered SDR LUTs left as-is; keep `<= 0.35` linear exact 1:1, roll each channel above `0.35` into `[0.35, white_coord)` with `renodx::tonemap::CInfinityRollOff`, sample `graded_sdr`, and reconstruct via `ComputeUntonemappedGraded` / 3-arg `ToneMapPass`. |
+| `n2-per-channel` | Preferred | SDR LUTs (especially 1D per-channel or Hermite-shouldered LUTs) flatten skin/upper midtones; compress each channel with `neutwo::PerChannel(color, white_coord.xxx)` into `neutral_sdr`, sample `graded_sdr`, and reconstruct via `ComputeUntonemappedGraded` / 3-arg `ToneMapPass` without cross-channel compression. |
+| `n2-max-channel` | Situational | HDR must be compressed through an SDR LUT while preserving peak/max-channel ratio when per-channel Neutwo is not desired. |
 | `luminance-scale` | Situational | Luminance-preserving reconstruction is enough. |
 | `per-channel-scale` | Situational | Per-channel preservation is desired and hue shifts are acceptable. |
 | `adaptive-d65-gamut` | Preferred for saturated HDR | Compress/decompress BT.709 against an adaptive D65 state around the LUT. |
@@ -309,6 +327,7 @@ Use these as references, not as templates to copy blindly. A committed mod can b
 - Check that perceptual/gamut handling preserves the intended look rather than overcoloring or oversaturating it.
 - Check that default settings match the original look as closely as practical, with creative contrast/saturation changes disabled unless explicitly requested, exposed through sliders, or selected through a named preset such as `HDR Look`.
 - Verify any gamma/sRGB-shaped HDR output is intentional and compatible with later UI/composite/output passes.
+- For PsychoV, verify linear input/peak and post-tonemap gamma ordering; compare Off/2.2/2.4 brightness and final peak with the other mappers, including the intermediate/proxy path.
 - For inflection matching, verify the chosen pivot, derivative source, and output-space behavior.
 - For PsychoV matching, verify the anchor (`V(x)=0.18` or inflection) and slope source in viewer/output space when possible.
 - For LUT bridges, test neutral LUT, strong LUT, user LUT on/off, and saturated emissive colors.

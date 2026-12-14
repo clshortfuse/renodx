@@ -1,0 +1,22 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "gearstactics",
+  "title": "Gears Tactics",
+  "status": "experimental",
+  "compatibility": "in-progress",
+  "summary": "Native HDR with SDR filmic grading, Vanilla+, PsychoV35, PrismTM, and RenoDRT.",
+  "notes": [
+    "Enable native HDR. The addon covers the scene LUT variants captured with Async Compute on and off.",
+    "Custom modes cap the separate UI layer at 203 nits.",
+    "ReShade loads through the manual injector. Visual validation of the HDR replacement is in progress."
+  ],
+  "deploy": {
+    "steam_appid": 1184050,
+    "game_exe": "GearGame/Binaries/Steam/GearsTactics.exe",
+    "process_name": "GearsTactics.exe",
+    "api": "d3d12",
+    "architecture": [
+      "x64"
+    ]
+  }
+}
