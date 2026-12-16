@@ -92,7 +92,7 @@ struct ReconstructionRecording {
       hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&next.output));
       if (FAILED(hr)) return hr;
       desc.Format = DXGI_FORMAT_R32_FLOAT;
-      hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&next.depth));
+      hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&next.depth));
       if (FAILED(hr)) return hr;
       hr = host->CreateTexture(scene_desc.Width, scene_desc.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &next.resolved, nullptr);
       if (FAILED(hr)) return hr;
@@ -131,10 +131,60 @@ struct ReconstructionRecording {
     if (FAILED(hr)) return hr;
     hr = Begin(depth_shader);
     if (FAILED(hr)) return hr;
-    *evaluation = RecordDlaa(preset,
-        frame.color.modern.Get(), frame.depth.Get(), frame.motion.modern.Get(),
-        frame.output.Get(), frame.copyback.modern.Get(), width, height, jitter_x, jitter_y, reset);
-    hr = SubmitAndResolve(*evaluation, host, frame.copyback.host.Get(), frame.resolved.Get(), active);
+    const auto transition = [this](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+      const D3D12_RESOURCE_BARRIER barrier = {
+          .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+          .Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after}};
+      commands->ResourceBarrier(1, &barrier);
+    };
+    constexpr auto readable = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    transition(frame.color.modern.Get(), D3D12_RESOURCE_STATE_COMMON, readable);
+    transition(frame.depth.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto descriptor = depth_descriptors->GetCPUDescriptorHandleForHeapStart();
+    device->CreateShaderResourceView(frame.color.modern.Get(), nullptr, descriptor);
+    descriptor.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    device->CreateUnorderedAccessView(frame.depth.Get(), nullptr, nullptr, descriptor);
+    commands->SetDescriptorHeaps(1, depth_descriptors.GetAddressOf());
+    commands->SetComputeRootSignature(depth_root.Get());
+    commands->SetPipelineState(depth_pipeline.Get());
+    // One table: the shared color SRV (t0), followed by the private depth UAV (u0).
+    commands->SetComputeRootDescriptorTable(0, depth_descriptors->GetGPUDescriptorHandleForHeapStart());
+    commands->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
+    transition(frame.depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, readable);
+    *evaluation = dlaa.TryPrepare(commands.Get(), width, height, frame.color.modern->GetDesc().Format, preset);
+    if (NVSDK_NGX_SUCCEED(*evaluation)) {
+      transition(frame.motion.modern.Get(), D3D12_RESOURCE_STATE_COMMON, readable);
+      *evaluation = dlaa.TryEvaluate(commands.Get(), frame.color.modern.Get(), frame.depth.Get(), frame.motion.modern.Get(),
+                                     frame.output.Get(), jitter_x, jitter_y, 1.f, reset);
+      transition(frame.motion.modern.Get(), readable, D3D12_RESOURCE_STATE_COMMON);
+    }
+    transition(frame.depth.Get(), readable, D3D12_RESOURCE_STATE_COMMON);
+    transition(frame.color.modern.Get(), readable, D3D12_RESOURCE_STATE_COMMON);
+    if (NVSDK_NGX_SUCCEED(*evaluation)) {
+      transition(frame.output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      transition(frame.copyback.modern.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      commands->CopyResource(frame.copyback.modern.Get(), frame.output.Get());
+      transition(frame.copyback.modern.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+      transition(frame.output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    hr = commands->Close();
+    if (FAILED(hr)) return hr;
+    ID3D12CommandList* lists[] = {commands.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    hr = queue->Signal(fence.Get(), ++submitted);
+    if (FAILED(hr)) return hr;
+    hr = fence->SetEventOnCompletion(submitted, nullptr);
+    if (FAILED(hr)) return hr;
+    const auto completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+    if (completed < submitted) return E_UNEXPECTED;
+    if (NVSDK_NGX_FAILED(*evaluation)) return E_FAIL;
+    Microsoft::WRL::ComPtr<IDirect3DSurface9> source, destination;
+    hr = frame.copyback.host->GetSurfaceLevel(0, &source);
+    if (FAILED(hr)) return hr;
+    hr = frame.resolved->GetSurfaceLevel(0, &destination);
+    if (FAILED(hr)) return hr;
+    hr = host->StretchRect(source.Get(), nullptr, destination.Get(), &active, D3DTEXF_NONE);
     if (SUCCEEDED(hr)) last_resolved_frame = frame_index;
     return hr;
   }
@@ -181,69 +231,6 @@ struct ReconstructionRecording {
     const HRESULT hr = allocator->Reset();
     if (FAILED(hr)) return hr;
     return commands->Reset(allocator.Get(), nullptr);
-  }
-
-  [[nodiscard]] HRESULT SubmitAndResolve(NVSDK_NGX_Result evaluation, IDirect3DDevice9* host,
-                                        IDirect3DTexture9* shared, IDirect3DTexture9* resolved, const RECT& active) {
-    HRESULT hr = commands->Close();
-    if (FAILED(hr)) return hr;
-    ID3D12CommandList* lists[] = {commands.Get()};
-    queue->ExecuteCommandLists(1, lists);
-    hr = queue->Signal(fence.Get(), ++submitted);
-    if (FAILED(hr)) return hr;
-    hr = fence->SetEventOnCompletion(submitted, nullptr);
-    if (FAILED(hr)) return hr;
-    const auto completed = fence->GetCompletedValue();
-    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
-    if (completed < submitted) return E_UNEXPECTED;
-    if (NVSDK_NGX_FAILED(evaluation)) return E_FAIL;
-    Microsoft::WRL::ComPtr<IDirect3DSurface9> source, destination;
-    hr = shared->GetSurfaceLevel(0, &source);
-    if (FAILED(hr)) return hr;
-    hr = resolved->GetSurfaceLevel(0, &destination);
-    if (FAILED(hr)) return hr;
-    return host->StretchRect(source.Get(), nullptr, destination.Get(), &active, D3DTEXF_NONE);
-  }
-
-  [[nodiscard]] NVSDK_NGX_Result RecordDlaa(
-    renodx::utils::dlss::nvngx_host::RenderPreset preset,
-    ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* pixel_motion,
-    ID3D12Resource* output, ID3D12Resource* shared_output,
-    unsigned int width, unsigned int height, float jitter_x, float jitter_y, bool reset) {
-  const auto prepared = dlaa.TryPrepare(commands.Get(), width, height, color->GetDesc().Format, preset);
-  if (NVSDK_NGX_FAILED(prepared)) return prepared;
-  const auto transition = [this](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
-    const D3D12_RESOURCE_BARRIER barrier = {
-        .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        .Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after}};
-    commands->ResourceBarrier(1, &barrier);
-  };
-  constexpr auto readable = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
-  transition(color, D3D12_RESOURCE_STATE_COMMON, readable);
-  transition(pixel_motion, D3D12_RESOURCE_STATE_COMMON, readable);
-  auto descriptor = depth_descriptors->GetCPUDescriptorHandleForHeapStart();
-  device->CreateShaderResourceView(color, nullptr, descriptor);
-  descriptor.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-  device->CreateUnorderedAccessView(depth, nullptr, nullptr, descriptor);
-  commands->SetDescriptorHeaps(1, depth_descriptors.GetAddressOf());
-  commands->SetComputeRootSignature(depth_root.Get());
-  commands->SetPipelineState(depth_pipeline.Get());
-  // One table: the shared color SRV (t0), followed by the private depth UAV (u0).
-  commands->SetComputeRootDescriptorTable(0, depth_descriptors->GetGPUDescriptorHandleForHeapStart());
-  commands->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
-  transition(depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, readable);
-  const auto result = dlaa.TryEvaluate(commands.Get(), color, depth, pixel_motion, output, jitter_x, jitter_y, 1.f, reset);
-  if (NVSDK_NGX_SUCCEED(result)) {
-    transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    transition(shared_output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    commands->CopyResource(shared_output, output);
-    transition(shared_output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-    transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  }
-  transition(depth, readable, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  transition(pixel_motion, readable, D3D12_RESOURCE_STATE_COMMON);
-  transition(color, readable, D3D12_RESOURCE_STATE_COMMON);
-  return result;
   }
 };
 
