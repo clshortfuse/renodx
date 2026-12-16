@@ -1,4 +1,3 @@
-// ---- Created with 3Dmigoto v1.3.16 on Thu Oct 08 13:52:43 2026
 Texture2D<float4> t1 : register(t1);
 
 Texture2D<float4> t0 : register(t0);
@@ -17,10 +16,6 @@ cbuffer cb0 : register(b0)
   float4 cb0[8];
 }
 
-
-
-
-// 3Dmigoto declarations
 #define cmp -
 
 
@@ -51,9 +46,7 @@ void main(
   r1.xyzw = t1.Sample(s1_s, r0.yz).xyzw;
   o0.w = r1.x * r0.x;
 
-  // SFHologram opacity is unbounded (cb0[6].x scales it). UNORM targets
-  // clamped it before blending; float targets let 1-alpha go negative and
-  // subtract the background. Restore the original opacity, keep RGB glow.
+  // Floor negative RGB and bound opacity to [0, 1] before alpha blending; keep HDR glow.
   o0.xyz = max(0.f, o0.xyz);
   o0.w = saturate(o0.w);
   return;

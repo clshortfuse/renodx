@@ -1,6 +1,5 @@
 #include "./shared.h"
 
-// ---- Created with 3Dmigoto v1.3.16 on Fri Jul 31 20:11:28 2026
 Texture2D<float4> t4 : register(t4);
 
 Texture2D<float4> t3 : register(t3);
@@ -31,10 +30,6 @@ cbuffer cb0 : register(b0)
   float4 cb0[17];
 }
 
-
-
-
-// 3Dmigoto declarations
 #define cmp -
 
 
@@ -137,9 +132,7 @@ void main(
   r1.xyz = float3(1,1,1) + -cb0[14].xyz;
   r1.xyz = r0.www * r1.xyz + cb0[14].xyz;
   r0.xyz = r1.xyz * r0.xyz;
-  // Post FX v1 uber: scene + bloom + dirt + vignette in linear, then a hard
-  // clip before its LinearToGammaSpace approximation. Keep the clip only for
-  // Vanilla; the floor keeps log2 finite for signed float-target input.
+  // Keep the SDR clip for Vanilla only; floor negatives so LinearToGammaSpace log2 stays finite.
   r0.xyz = ((asuint(r0.xyz) & 0x7FFFFFFFu) >= 0x7F800000u) ? 0.f : (RENODX_TONE_MAP_TYPE == 0.f ? saturate(r0.xyz) : max(0.f, r0.xyz));
   r0.xyz = log2(r0.xyz);
   r0.xyz = float3(0.416666657,0.416666657,0.416666657) * r0.xyz;

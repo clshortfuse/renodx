@@ -1,4 +1,3 @@
-// ---- Created with 3Dmigoto v1.3.16 on Thu Oct 08 13:52:43 2026
 Texture2D<float4> t0 : register(t0);
 
 SamplerState s0_s : register(s0);
@@ -18,10 +17,6 @@ cbuffer cb0 : register(b0)
   float4 cb0[9];
 }
 
-
-
-
-// 3Dmigoto declarations
 #define cmp -
 
 
@@ -119,9 +114,7 @@ void main(
   r0.y = cb0[6].y * r0.y;
   o0.w = r0.y * r0.x;
 
-  // Shader Forge vertex fog: the depth-based fog factor is unbounded and the
-  // lighting sum can go negative. UNORM targets clamped both before blending;
-  // float targets blend them as-is and produce dark/inverted fog patches.
+  // Bound fog alpha to [0, 1] and floor negative lighting as UNORM targets did before blending.
   o0.rgb = max(0.f, o0.rgb);
   o0.w = saturate(o0.w);
   return;

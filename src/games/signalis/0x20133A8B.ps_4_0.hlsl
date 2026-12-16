@@ -1,10 +1,6 @@
 #include "./shared.h"
 #include "../../shaders/tonemap/psychov/test35.hlsl"
 
-// Vanilla copies encoded RGB into a non-sRGB backbuffer. The float resource
-// upgrades must preserve over-range through the CRT chain before this draw;
-// this pass cannot recover values already clipped in earlier UNORM targets.
-
 SamplerState BlitSampler_s : register(s0);
 Texture2D<float4> BlitTexture : register(t0);
 
@@ -33,10 +29,7 @@ void main(
     if (RENODX_GAMMA_CORRECTION != 0.f) {
       peak = renodx::color::correct::Gamma(peak, true, (RENODX_GAMMA_CORRECTION == 1.f) ? 2.2f : 2.4f);
     }
-    // ShortFuse's PsychoV35 anchored at mid gray. Vanilla is linear up to its UNORM clip, so its cone
-    // response x * V'(x) / V(x) is 1 and the Cone Response slider alone sets the slope. CRT/NTSC
-    // ringing leaves small negative channels, which can make a cone negative and its logarithm NaN;
-    // UNORM stored them as 0.
+    // Anchor PsychoV35 at mid gray and clamp negative CRT/NTSC ringing so cone logarithms stay finite.
     color.rgb = renodx::tonemap::psychov::psychotm_test35(
         max(0.f, color.rgb),
         peak,
@@ -57,9 +50,7 @@ void main(
   } else {
     color.rgb = renodx::draw::ToneMapPass(color.rgb);
   }
-  // fxc folds isnan() away, so reject NaN and inf by exponent bits. PsychoV35 shadows below 50
-  // can push the deepest blacks negative (NaN cone logarithms), and other tone mappers or
-  // upstream passes can also produce non-finite RGB before intermediate encoding.
+  // Reject NaN/Inf via exponent bits (fxc folds isnan() away) before intermediate encoding.
   color.rgb = any((asuint(color.rgb) & 0x7FFFFFFFu) >= 0x7F800000u) ? 0.f : color.rgb;
   color.rgb = renodx::draw::RenderIntermediatePass(color.rgb);
 

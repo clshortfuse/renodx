@@ -1,4 +1,3 @@
-// ---- Created with 3Dmigoto v1.3.16 on Fri Jul 31 20:11:27 2026
 Texture2D<float4> t0 : register(t0);
 
 SamplerState s0_s : register(s0);
@@ -13,10 +12,6 @@ cbuffer cb0 : register(b0)
   float4 cb0[6];
 }
 
-
-
-
-// 3Dmigoto declarations
 #define cmp -
 
 
@@ -297,11 +292,7 @@ void main(
   o0.xyz = r2.xyz * r0.xxx;
   o0.w = 1;
 
-  // NTSC luma/chroma filter. The negative kernel lobes ring below zero at edges,
-  // and chroma, filtered wider than luma, spills into dark neighbours with
-  // negative channels (red spill: R > 0, G and B < 0). UNORM clamped those to 0;
-  // float targets keep them and darken everything blurred or blended after this
-  // pass. Clamp only the black side so over-range highlights still pass.
+  // NTSC luma/chroma filter can ring negative at edges; clamp black side only.
   o0.xyz = max(0.f, o0.xyz);
   return;
 }

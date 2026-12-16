@@ -1,6 +1,5 @@
 #include "./shared.h"
 
-// ---- Created with 3Dmigoto v1.3.16 on Fri Jul 31 20:11:27 2026
 Texture2D<float4> t1 : register(t1);
 
 Texture2D<float4> t0 : register(t0);
@@ -14,10 +13,6 @@ cbuffer cb0 : register(b0)
   float4 cb0[3];
 }
 
-
-
-
-// 3Dmigoto declarations
 #define cmp -
 
 

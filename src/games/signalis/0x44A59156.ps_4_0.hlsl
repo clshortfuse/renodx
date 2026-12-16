@@ -16,10 +16,7 @@ void main(
                               * clip_position.zw);
   float4 color = UiTexture.Sample(UiSampler, uv.xy);
 
-  // Additive model lighting can accumulate alpha above one in float targets.
-  // Restore the original UNORM opacity before tinting/premultiplication; RGB
-  // stays unclipped. Otherwise 1-alpha subtracts the inventory background and
-  // the CRT gamma pass takes a power of the resulting negative colors.
+  // Bound float-target alpha to [0, 1] before premultiplication so 1-alpha stays non-negative; keep RGB unclipped.
   color.a = saturate(color.a);
   color = vertex_color * (color + cb0[3]);
   color.a *= clip_mask.x * clip_mask.y;

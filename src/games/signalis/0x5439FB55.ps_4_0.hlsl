@@ -14,9 +14,7 @@ void main(
     out float4 output : SV_Target0) {
   float4 color = UiTexture.Sample(UiSampler, uv.xy);
 
-  // Same UI/Default shader as 0x44A59156 without the clip rect. Float
-  // RenderTexture sources can carry alpha above one; restore the original
-  // UNORM opacity before tinting/premultiplication and keep RGB unclipped.
+  // Bound float-target alpha to [0, 1] before premultiplication so 1-alpha stays non-negative; keep RGB unclipped.
   color.a = saturate(color.a);
   color = vertex_color * (color + cb0[3]);
 

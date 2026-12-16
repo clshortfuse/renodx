@@ -31,7 +31,6 @@ void main(
                      + (color.rgb - sdr);
     output.rgb = lerp(color.rgb, overlay, shader_injection.fx_film_grain);
   } else {
-    // Match the generic addon's perceptual grain in linear light.
     output.rgb = renodx::color::srgb::EncodeSafe(renodx::effects::ApplyFilmGrain(
         renodx::color::srgb::DecodeSafe(color.rgb), uv, shader_injection.random,
         shader_injection.fx_film_grain * 0.03f, 1.f));

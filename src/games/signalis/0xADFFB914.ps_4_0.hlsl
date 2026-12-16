@@ -1,7 +1,5 @@
 #include "./shared.h"
 
-// ---- Created with 3Dmigoto v1.3.16 on Thu Oct 08 13:52:43 2026
-// CRT/Postprocess: the in-game CRT mode (absent unless that option is on).
 Texture2D<float4> t1 : register(t1);
 
 Texture2D<float4> t0 : register(t0);
@@ -15,10 +13,6 @@ cbuffer cb0 : register(b0)
   float4 cb0[17];
 }
 
-
-
-
-// 3Dmigoto declarations
 #define cmp -
 
 // The noise blends (including color / noise) and scanlines were bounded by

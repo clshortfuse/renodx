@@ -50,8 +50,7 @@ float active_swap_chain_encoding = 4.f;
 
 float current_settings_mode = 0;
 
-// Only Neutwo runs RenoDRT through ToneMapPass. None skips RenoDRT and PsychoV35 replaces
-// ToneMapPass, so the RenoDRT controls do not apply to them.
+// Only Neutwo (3) runs RenoDRT through ToneMapPass.
 bool UsesRenoDRT() {
   return shader_injection.tone_map_type == 3.f;
 }
@@ -79,8 +78,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the tone mapper type"
                    "\nPsychoV35 maps each cone response toward peak and fits color to BT.2020."
                    "\nNeutwo is RenoDRT's Neutwo curve.",
-        // Saved values from the earlier Vanilla/None/ACES/Reinhard/Neutwo/PsychoV35 list stay sensible:
-        // ACES (2) becomes PsychoV35, Reinhard (3) becomes Neutwo, and higher values clamp to Neutwo.
         .labels = {"Vanilla", "None", "PsychoV35", "Neutwo"},
         .tint = 0x38F6FC,
         .is_visible = []() { return current_settings_mode >= 1; },
@@ -530,7 +527,6 @@ void OnPresent(reshade::api::command_queue* queue,
 // through its reflection. UNORM targets held destination alpha at 1, but float targets let every opaque
 // ForwardAdd light add 1, which multiplies the scene behind the surface. All forward variants of that shader
 // output alpha 1, so drawing the same geometry first with an alpha-only MIN blend restores the UNORM bound.
-// Maps the game's One/DstAlpha blend state to that MIN blend state, created on the same device.
 renodx::utils::data::ParallelFlatHashMap<uint64_t, reshade::api::pipeline, std::shared_mutex>
     alpha_clamp_by_dest_alpha_blend;
 
@@ -770,10 +766,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           settings.push_back(setting);
         }
 
-        // Captures show 8-bit CRT targets and 16-bit UNORM MainScreen/bloom
-        // targets. Both clip before the final blit regardless of bit depth.
-        // Upgrade the whole render-target chain; the default view map changes
-        // UNORM views to float. The swapchain uses its own output proxy.
+        // Upgrade both 8-bit CRT and 16-bit UNORM MainScreen/bloom render-target
+        // chains to float so highlights survive until the final blit.
         for (const auto format : {reshade::api::format::r8g8b8a8_typeless,
                                   reshade::api::format::r16g16b16a16_typeless}) {
           renodx::mods::swapchain::resource_upgrade_infos.push_back({

@@ -1,4 +1,3 @@
-// ---- Created with 3Dmigoto v1.3.16 on Tue Nov 10 02:35:28 2026
 Texture2D<float4> t2 : register(t2);
 
 Texture2D<float4> t1 : register(t1);
@@ -16,10 +15,6 @@ cbuffer cb0 : register(b0)
   float4 cb0[7];
 }
 
-
-
-
-// 3Dmigoto declarations
 #define cmp -
 
 
@@ -42,21 +37,14 @@ void main(
   r0.xy = r0.xy * v1.zz + v1.xy;
   r0.xy = r0.xy / v1.ww;
   r0.xyzw = t1.Sample(s2_s, r0.xy).xyzw;
-  // MED_IncineratorGlass (BlendModes/Extra/GlassDistortion, BmMultiply) multiplies
-  // this GrabPass sample by its soot texture and blends it SrcAlpha/OneMinusSrcAlpha
-  // over the same scene. UNORM clipped the grab and the scene at 1, so the soot
-  // darkened a clipped fire. Float keeps the fire several times brighter: the
-  // translucent soot stops darkening it and the window clips to flat yellow with
-  // black specks. Clip the grab as UNORM did.
+  // Clamp GrabPass fire highlights to UNORM range so translucent soot darkens them as intended.
   r0.xyz = saturate(r0.xyz);
   r1.xyzw = t2.Sample(s0_s, w2.xy).xyzw;
   r2.xyzw = cb0[3].xyzw * r1.xyzw;
   r0.w = -cb0[3].w * r1.w + 1;
   r0.xyz = r2.xyz * r0.xyz;
-  // Blend against the clipped scene in the shader. The unnamed GrabPass copies the
-  // target just before this draw, so the grab texture at this pixel is the
-  // destination. With alpha 1, the fixed SrcAlpha/OneMinusSrcAlpha blend writes
-  // this color unchanged.
+  // Composite against the clamped GrabPass destination in-shader and output alpha 1 so the
+  // fixed SrcAlpha/OneMinusSrcAlpha blend writes the result unchanged.
   r1.xyzw = t1.Load(int3(int2(v0.xy), 0)).xyzw;
   r1.xyz = saturate(r1.xyz);
   r1.xyz = r1.xyz * r0.www;

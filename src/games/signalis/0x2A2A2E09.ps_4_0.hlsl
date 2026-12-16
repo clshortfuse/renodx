@@ -1,4 +1,3 @@
-// ---- Created with 3Dmigoto v1.3.16 on Wed Oct 28 02:22:05 2026
 Texture2D<float4> t1 : register(t1);
 
 Texture2D<float4> t0 : register(t0);
@@ -12,10 +11,6 @@ cbuffer cb0 : register(b0)
   float4 cb0[12];
 }
 
-
-
-
-// 3Dmigoto declarations
 #define cmp -
 
 
@@ -52,10 +47,7 @@ void main(
   r0.xzw = -r2.xyz * v4.xyz + r1.xyz;
   o0.xyz = r0.yyy * r0.xzw + r3.xyz;
 
-  // SpriteColorFX's colour-burn border divides by the sprite colour, so black
-  // and transparent texels give -inf, and the still-hidden region multiplies it
-  // by 0 into NaN. UNORM targets turned NaN into 0 and clamped before blending;
-  // float targets kept it and blacked out the face under the dissolve.
+  // SpriteColorFX dissolve border can produce -inf/NaN on zero texels; saturate as UNORM did.
   o0.xyzw = saturate(o0.xyzw);
   return;
 }
