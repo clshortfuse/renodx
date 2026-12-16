@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -17,6 +18,7 @@
 
 #include "../../../mods/dlss_settings.hpp"
 #include "../../../utils/dlss/d3d12_reconstruction.hpp"
+#include "../../../utils/dlss/temporal.hpp"
 #include "../../../utils/log.hpp"
 #include "../../../utils/path.hpp"
 #include "../../../utils/state.hpp"
@@ -61,6 +63,7 @@ struct Recording {
   bool failed = false;
   bool selected = false;
   bool reset = true;
+  renodx::utils::dlss::temporal::CameraState previous_camera;
 
   void ReleaseTextures() {
     for (auto& slot : bindings) {
@@ -145,14 +148,18 @@ inline void OnPresent(command_queue* queue, swapchain*, const rect*, const rect*
   state.executing_queue = nullptr;
 }
 
-inline bool ReadVector(device* dev, const buffer_range& range, uint32_t row, std::array<float, 4>* value) {
-  const uint64_t offset = row * sizeof(*value);
-  if (!range.buffer.handle || range.size < offset + sizeof(*value)) return false;
+template <size_t N>
+inline bool ReadRows(device* dev, const buffer_range& range, const uint32_t (&indexes)[N], std::array<std::array<float, 4>, N>* rows) {
+  constexpr auto stride = sizeof(std::array<float, 4>);
+  const auto length = (*std::ranges::max_element(indexes) + 1) * stride;
+  if (!range.buffer.handle || range.size < length) return false;
   const auto size = dev->get_resource_desc(range.buffer).buffer.size;
-  if (range.offset > size || size - range.offset < offset + sizeof(*value)) return false;
+  if (range.offset > size || size - range.offset < length) return false;
   void* bytes = nullptr;
-  if (!dev->map_buffer_region(range.buffer, range.offset + offset, sizeof(*value), map_access::read_only, &bytes)) return false;
-  std::memcpy(value->data(), bytes, sizeof(*value));
+  if (!dev->map_buffer_region(range.buffer, range.offset, length, map_access::read_only, &bytes)) return false;
+  for (size_t i = 0; i < N; ++i) {
+    std::memcpy((*rows)[i].data(), static_cast<const uint8_t*>(bytes) + indexes[i] * stride, stride);
+  }
   dev->unmap_buffer_region(range.buffer);
   return true;
 }
@@ -160,13 +167,13 @@ inline bool ReadVector(device* dev, const buffer_range& range, uint32_t row, std
 inline bool CaptureJitter(command_list* list, uint32_t slot) {
   if (!requested.load() || list->get_device()->get_api() != device_api::d3d12) return true;
   const auto range = renodx::utils::state::CopyBoundConstantBuffer(list, shader_stage::pixel, slot);
-  std::array<float, 4> value;
+  std::array<std::array<float, 4>, 1> value;
   const std::scoped_lock lock(mutex);
   if (!requested.load() || (capture_device && capture_device != list->get_device())) return true;
   capture_device = list->get_device();
   jitter.reset();
-  if (range && ReadVector(capture_device, *range, 118, &value) && std::isfinite(value[0]) && std::isfinite(value[1])) {
-    jitter = value;
+  if (range && ReadRows(capture_device, *range, {118}, &value) && std::isfinite(value[0][0]) && std::isfinite(value[0][1])) {
+    jitter = value[0];
   }
   return true;
 }
@@ -178,8 +185,11 @@ inline void AfterSceneTaa(command_list* list) {
   if (!jitter || capture_device != dev || observed_scene || (recording && (recording->pending || recording->failed))) return;
   const auto snapshot = renodx::utils::state::GetSnapshot(list);
   const auto view = renodx::utils::state::CopyBoundConstantBuffer(list, shader_stage::pixel, 1);
-  std::array<float, 4> exposure;
-  if (!snapshot || !view || !ReadVector(dev, *view, 128, &exposure) || !std::isfinite(exposure[0]) || exposure[0] <= 0.f) return;
+  std::array<std::array<float, 4>, 4> rows;
+  if (!snapshot || !view || !ReadRows(dev, *view, {44, 45, 46, 128}, &rows)) return;
+  const auto& [right, up, forward, exposure] = rows;
+  const float pre_exposure = exposure[0];
+  if (!std::isfinite(pre_exposure) || pre_exposure <= 0.f) return;
   const auto srv = [list](uint32_t slot) {
     return renodx::utils::state::GetBoundResourceView(list, shader_stage::pixel, descriptor_type::shader_resource_view, slot);
   };
@@ -246,6 +256,20 @@ inline void AfterSceneTaa(command_list* list) {
     state.failed = false;
   }
   auto& state = *recording;
+  renodx::utils::dlss::temporal::CameraState camera = {
+      .right = {right[0], right[1], right[2]},
+      .up = {up[0], up[1], up[2]},
+      .forward = {forward[0], forward[1], forward[2]},
+  };
+  if (renodx::utils::dlss::temporal::OrthonormalizeCamera(&camera) && state.previous_camera.valid && !state.reset) {
+    using renodx::utils::dlss::temporal::Dot;
+    const float trace = Dot(camera.right, state.previous_camera.right)
+                        + Dot(camera.up, state.previous_camera.up)
+                        + Dot(camera.forward, state.previous_camera.forward);
+    // The relative rotation has trace 1 + 2 cos(angle). Avoid acos for the cut test.
+    state.reset = trace <= 1.f + 2.f * std::cos(0.35f);
+  }
+  state.previous_camera = camera;
   auto& slot = state.bindings[state.submitted % state.bindings.size()];
   const auto model_hint = preset.load();
   const bool resize = w != state.width || h != state.height;
@@ -308,7 +332,7 @@ inline void AfterSceneTaa(command_list* list) {
     list->barrier(state.motion, write, read);
     const auto native = [](resource value) { return reinterpret_cast<ID3D12Resource*>(value.handle); };
     result = state.ngx.TryEvaluate(commands, native(color), native(depth), native(state.motion), native(state.output),
-                                   (*jitter)[0] * w * 0.5f, (*jitter)[1] * h * -0.5f, exposure[0], state.reset);
+                                   (*jitter)[0] * w * 0.5f, (*jitter)[1] * h * -0.5f, pre_exposure, state.reset);
     list->barrier(state.motion, read, write);
     list->barrier(color, read, pixel);
     list->barrier(packed, read, pixel);
