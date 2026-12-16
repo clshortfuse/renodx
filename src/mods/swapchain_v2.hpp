@@ -120,6 +120,7 @@ static bool& device_proxy_wait_idle_destination = utils::device_proxy::device_pr
 static bool upgrade_resource_views = true;
 static bool prevent_full_screen = true;
 static bool force_borderless = true;
+static bool force_borderless_fill = false;
 static bool force_screen_tearing = true;
 static bool swapchain_proxy_compatibility_mode = true;
 static bool swapchain_proxy_revert_state = false;
@@ -271,16 +272,18 @@ static void CheckSwapchainSize(
     s << ")";
     reshade::log::message(reshade::log::level::debug, s.str().c_str());
 
-    if (screen_width != buffer_desc.texture.width) return;
-    if (screen_height != buffer_desc.texture.height) return;
+    if (!force_borderless_fill) {
+      if (screen_width != buffer_desc.texture.width) return;
+      if (screen_height != buffer_desc.texture.height) return;
+    }
     // if (window_rect.top == 0 && window_rect.left == 0) return;
 
     utils::windowing::SetWindowPositionAndSize(
         output_window,
         monitor_info.rcMonitor.left,
         monitor_info.rcMonitor.top,
-        buffer_desc.texture.width,
-        buffer_desc.texture.height);
+        force_borderless_fill ? static_cast<uint32_t>(screen_width) : buffer_desc.texture.width,
+        force_borderless_fill ? static_cast<uint32_t>(screen_height) : buffer_desc.texture.height);
   }
 }
 
