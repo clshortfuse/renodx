@@ -395,6 +395,8 @@ extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Final Fantasy 7 REMAKE INTEGRADE";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
+  // Process termination can stop GPU workers and unload NGX before addon detach.
+  if (fdw_reason == DLL_PROCESS_DETACH && lpv_reserved != nullptr) return TRUE;
   if (fdw_reason == DLL_PROCESS_ATTACH && !reshade::register_addon(h_module)) return FALSE;
 
 #ifdef _WIN64
