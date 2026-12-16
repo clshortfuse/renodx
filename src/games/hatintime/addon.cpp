@@ -18,7 +18,10 @@
 #include "./shared.h"
 #ifdef _WIN64
 #include <atomic>
+#include <cmath>
+#include <utility>
 #include "../../mods/dlss_settings.hpp"
+#include "../../utils/dlss/temporal.hpp"
 #include "../../utils/path.hpp"
 #include "../../utils/resource.hpp"
 #include "./dlss/projection_jitter.hpp"
@@ -62,8 +65,9 @@ thread_local DrawUploads uploads;
 uint64_t projection_generation = 1;
 std::atomic_bool dlaa_requested = false;
 std::atomic_bool previous_frame_used_dlaa = false;
-struct __declspec(uuid("a7a32777-fac0-49e9-b55b-233ed24cc6dc")) DofCapture : hatintime::DofPreparationPass::DofPreparation {
+struct __declspec(uuid("78012e18-5a28-4703-bb2c-9185c1edb290")) DofCapture : hatintime::DofPreparationPass::DofPreparation {
   std::optional<hatintime::projection_jitter::FrameState> scene_projection;
+  renodx::utils::dlss::temporal::CameraState scene_camera, previous_camera;
   bool saw_scene_shader = false;
   std::array<bool, 4> reported_projection_states{};
   uint64_t last_attempt = 0;
@@ -152,11 +156,22 @@ void CaptureGeometry(reshade::api::command_list* list, bool indexed, uint32_t co
             const float w2 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
             return (m[axis] * m[3] + m[4 + axis] * m[7] + m[8 + axis] * m[11]) / w2;
           };
+          // VS c0-c3 transform camera-relative coordinates. Remove the projection center
+          // from X and Y before normalizing; the translation row is not a world position.
+          const float center_x = center(gpu, 0);
+          const float center_y = center(gpu, 1);
+          auto& camera = capture->scene_camera;
+          for (size_t i = 0; i < 3; ++i) {
+            camera.forward[i] = gpu[4 * i + 3];
+            camera.right[i] = gpu[4 * i] - center_x * camera.forward[i];
+            camera.up[i] = gpu[4 * i + 1] - center_y * camera.forward[i];
+          }
+          (void)renodx::utils::dlss::temporal::OrthonormalizeCamera(&camera);
           for (const auto& frame : hatintime::projection_jitter::CopyFrameHistory()) {
             if (!frame.generation || projection_generation - frame.generation > 1
                 || frame.width != capture->view_width || frame.height != capture->view_height) continue;
-            const float x = (center(gpu, 0) - center(frame.unjittered_projection, 0)) * (0.5f * frame.width);
-            const float y = (center(gpu, 1) - center(frame.unjittered_projection, 1)) * (-0.5f * frame.height);
+            const float x = (center_x - center(frame.unjittered_projection, 0)) * (0.5f * frame.width);
+            const float y = (center_y - center(frame.unjittered_projection, 1)) * (-0.5f * frame.height);
             if (std::abs(x - frame.jitter_pixels_x) <= 0.001f && std::abs(y - frame.jitter_pixels_y) <= 0.001f) {
               if (capture->scene_projection) {
                 // During recovery both generations may be unjittered. Only the offsets feed reconstruction.
@@ -329,10 +344,19 @@ void CaptureGeometry(reshade::api::command_list* list, bool indexed, uint32_t co
           if (reconstruction) {
             capture->last_attempt = projection_generation;
             NVSDK_NGX_Result ngx = NVSDK_NGX_Result_FAIL_NotInitialized;
+            bool reset = !previous_frame_used_dlaa.load();
+            const auto& current = capture->scene_camera;
+            const auto& previous = capture->previous_camera;
+            if (!reset && current.valid && previous.valid) {
+              using renodx::utils::dlss::temporal::Dot;
+              const float trace = Dot(current.right, previous.right) + Dot(current.up, previous.up)
+                                  + Dot(current.forward, previous.forward);
+              reset = trace <= 1.f + 2.f * std::cos(0.35f);
+            }
             const auto hr = reconstruction->EvaluateFrame(host, scene.Get(), capture->dense_motion.Get(), scene_desc, capture->view_width, capture->view_height,
                 {__extract_scene_depth_dx12.data(), __extract_scene_depth_dx12.size()}, requested_preset.load(std::memory_order_relaxed),
                 projection_generation, capture->scene_projection->jitter_pixels_x, capture->scene_projection->jitter_pixels_y,
-                !previous_frame_used_dlaa.load(), &ngx);
+                reset, &ngx);
             if (capture->last_evaluation != std::pair{hr, ngx}) {
               capture->last_evaluation = std::pair{hr, ngx};
               renodx::utils::log::i("Hat DLAA: evaluation/copyback hr=", hr, " NGX=", static_cast<unsigned>(ngx), " generation=", projection_generation);
@@ -1127,6 +1151,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       hatintime::projection_jitter::SetRenderSize(capture->view_width, capture->view_height);
       capture->passes.clear();
       capture->raw_written = false;
+      capture->previous_camera = std::exchange(capture->scene_camera, {});
       capture->scene_projection.reset();
       capture->final_inputs = {};
       previous_frame_used_dlaa.store(std::exchange(capture->used_dlaa_this_frame, false) && dlaa_requested.load());
@@ -1217,6 +1242,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         previous_frame_used_dlaa.store(false, std::memory_order_relaxed);
         capture->final_inputs = {};
         capture->restore_scene.Reset();
+        capture->scene_camera = {};
+        capture->previous_camera = {};
         capture->scene_projection.reset();
         capture->saw_scene_shader = false;
         hatintime::projection_jitter::SetRenderSize(0, 0);

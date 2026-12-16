@@ -17,7 +17,9 @@ With DLAA enabled, check a moving camera with both standard and complex
 depth of field. Projection jitter should start only after a final scene draw
 uses the reconstructed texture. Enter a menu or a scene without that draw,
 then return to gameplay. Check that jitter stops and reconstruction resumes
-without toggling DLAA. Preset Off must disable DLAA.
+without toggling DLAA. Check a sudden camera cut for trails from the previous
+view, then pan slowly to confirm stable reconstruction. Preset Off must
+disable DLAA.
 
 ## Checking brightness in gameplay
 
