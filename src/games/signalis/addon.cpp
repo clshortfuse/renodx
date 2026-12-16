@@ -548,7 +548,9 @@ void OnInitPipeline(
   const auto& blend = *static_cast<const reshade::api::blend_desc*>(blend_subobject->data);
   if (!blend.blend_enable[0]
       || blend.source_color_blend_factor[0] != reshade::api::blend_factor::one
-      || blend.dest_color_blend_factor[0] != reshade::api::blend_factor::dest_alpha) {
+      || blend.dest_color_blend_factor[0] != reshade::api::blend_factor::dest_alpha
+      || blend.color_blend_op[0] != reshade::api::blend_op::add
+      || (blend.render_target_write_mask[0] & 0x8) == 0) {
     return;
   }
   // D3D11 returns cached state objects, which re-run init_pipeline for the same handle.
@@ -795,6 +797,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
       reshade::unregister_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
       reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
+      alpha_clamp_by_dest_alpha_blend.clear();
       reshade::unregister_addon(h_module);
       break;
   }

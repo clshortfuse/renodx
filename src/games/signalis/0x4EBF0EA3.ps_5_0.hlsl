@@ -15,6 +15,7 @@ void main(
     out float4 output : SV_Target0) {
   float4 color = SceneTexture.Sample(SceneSampler, uv);
   color.a = saturate(color.a);
+  color.rgb = ((asuint(color.rgb) & 0x7FFFFFFFu) >= 0x7F800000u) ? 0.f : color.rgb;
 
   if (RENODX_TONE_MAP_TYPE == 0.f) {
     color.rgb = saturate(color.rgb);
@@ -22,10 +23,12 @@ void main(
 
   if (shader_injection.fx_film_grain_type == 0.f) {
     float3 grain = saturate(GrainTexture.Sample(GrainSampler, uv).rgb);
+    float3 sdr = saturate(color.rgb);
     // Keep noise bounded while preserving signed/over-range scene RGB.
-    float3 overlay = lerp(2.f * grain * color.rgb,
-                          1.f - 2.f * (1.f - grain) * (1.f - color.rgb),
-                          step(0.5f, color.rgb));
+    float3 overlay = lerp(2.f * grain * sdr,
+                          1.f - 2.f * (1.f - grain) * (1.f - sdr),
+                          step(0.5f, sdr))
+                     + (color.rgb - sdr);
     output.rgb = lerp(color.rgb, overlay, shader_injection.fx_film_grain);
   } else {
     // Match the generic addon's perceptual grain in linear light.

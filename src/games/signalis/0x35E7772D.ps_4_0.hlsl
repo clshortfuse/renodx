@@ -35,10 +35,12 @@ void main(
   r0.xy = r0.xy + r0.xy;
   r0.x = dot(r0.xy, r0.xy);
   r1.x = cb0[2].y * r0.x * shader_injection.fx_vignette_blur;
-  r0.x = -r0.x * cb0[2].x * shader_injection.fx_vignette + 1;
+  r0.x = max(0.f, -r0.x * cb0[2].x * shader_injection.fx_vignette + 1.f);
   r1.x = saturate(r1.x);
   r2.xyzw = t1.Sample(s1_s, w1.xy).xyzw;
+  r2.xyzw = ((asuint(r2.xyzw) & 0x7FFFFFFFu) >= 0x7F800000u) ? 0.f : r2.xyzw;
   r3.xyzw = t0.Sample(s0_s, v1.xy).xyzw;
+  r3.xyzw = ((asuint(r3.xyzw) & 0x7FFFFFFFu) >= 0x7F800000u) ? 0.f : r3.xyzw;
   r2.xyzw = -r3.xyzw + r2.xyzw;
   r1.xyzw = r1.xxxx * r2.xyzw + r3.xyzw;
   o0.xyzw = r1.xyzw * r0.xxxx;

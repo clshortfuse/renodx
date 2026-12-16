@@ -54,7 +54,7 @@ void main(
   r0.yz = v1.xy * float2(2,2) + float2(-1,-1);
   r0.w = dot(r0.yz, r0.yz);
   r0.yz = r0.yz * r0.ww;
-  r0.yz = cb0[7].xx * r0.yz;
+  r0.yz = (cb0[7].xx * shader_injection.fx_chromatic_aberration) * r0.yz;
   r1.xy = cb0[2].zw * -r0.yz;
   r1.xy = float2(0.5,0.5) * r1.xy;
   r0.w = dot(r1.xy, r1.xy);
@@ -76,6 +76,7 @@ void main(
     r2.x = r4.x / r1.x;
     r4.xy = r2.zw * cb0[3].xy + cb0[3].zw;
     r4.xyzw = t1.SampleLevel(s0_s, r4.xy, 0).xyzw;
+    r4.xyz = ((asuint(r4.xyz) & 0x7FFFFFFFu) >= 0x7F800000u) ? 0.f : r4.xyz;
     r5.xyzw = t2.SampleLevel(s2_s, r2.xy, 0).xyzw;
     r1.yzw = r4.xyz * r5.xyz + r1.yzw;
     r3.xyz = r5.xyz + r3.xyz;
@@ -84,6 +85,7 @@ void main(
   }
   r0.yzw = r1.yzw / r3.xyz;
   r0.xyz = r0.yzw * r0.xxx;
+  r0.xyz = ((asuint(r0.xyz) & 0x7FFFFFFFu) >= 0x7F800000u) ? 0.f : max(0.f, r0.xyz);
   r1.xyz = r0.xyz * float3(0.305306017,0.305306017,0.305306017) + float3(0.682171106,0.682171106,0.682171106);
   r1.xyz = r0.xyz * r1.xyz + float3(0.0125228781,0.0125228781,0.0125228781);
   r2.xyzw = float4(1,1,-1,0) * cb0[10].xyxy;
@@ -115,29 +117,30 @@ void main(
   r1.xyzw = t4.Sample(s4_s, v2.xy).xyzw;
   r1.xyz = cb0[11].zzz * r1.xyz;
   r0.xyz = r2.xyz * r1.xyz + r0.xyz;
-  r1.xy = -cb0[15].xy + v1.xy;
-  r1.xy = cb0[16].xx * abs(r1.xy);
-  r0.w = cb1[6].x / cb1[6].y;
-  r0.w = -1 + r0.w;
-  r0.w = cb0[16].w * r0.w + 1;
-  r0.w = r1.x * r0.w;
-  r2.x = log2(r0.w);
-  r2.y = log2(r1.y);
-  r1.xy = cb0[16].zz * r2.xy;
-  r1.xy = exp2(r1.xy);
-  r0.w = dot(r1.xy, r1.xy);
-  r0.w = 1 + -r0.w;
-  r0.w = max(0, r0.w);
-  r0.w = log2(r0.w);
-  r0.w = cb0[16].y * r0.w;
-  r0.w = exp2(r0.w);
+  [branch]
+  if (shader_injection.fx_vignette == 0.f) {
+    r0.w = 1.f;
+  } else {
+    r1.xy = -cb0[15].xy + v1.xy;
+    r1.xy = (cb0[16].xx * shader_injection.fx_vignette) * abs(r1.xy);
+    r0.w = cb1[6].x / cb1[6].y;
+    r0.w = -1 + r0.w;
+    r0.w = cb0[16].w * r0.w + 1;
+    r0.w = r1.x * r0.w;
+    r1.x = (r0.w > 0.f) ? exp2(cb0[16].z * log2(r0.w)) : (cb0[16].z == 0.f ? 1.f : 0.f);
+    r1.y = (r1.y > 0.f) ? exp2(cb0[16].z * log2(r1.y)) : (cb0[16].z == 0.f ? 1.f : 0.f);
+    r0.w = dot(r1.xy, r1.xy);
+    r0.w = 1 + -r0.w;
+    r0.w = max(0, r0.w);
+    r0.w = (r0.w > 0.f) ? exp2(cb0[16].y * log2(r0.w)) : (cb0[16].y == 0.f ? 1.f : 0.f);
+  }
   r1.xyz = float3(1,1,1) + -cb0[14].xyz;
   r1.xyz = r0.www * r1.xyz + cb0[14].xyz;
   r0.xyz = r1.xyz * r0.xyz;
   // Post FX v1 uber: scene + bloom + dirt + vignette in linear, then a hard
   // clip before its LinearToGammaSpace approximation. Keep the clip only for
   // Vanilla; the floor keeps log2 finite for signed float-target input.
-  r0.xyz = RENODX_TONE_MAP_TYPE == 0.f ? saturate(r0.xyz) : max(0.f, r0.xyz);
+  r0.xyz = ((asuint(r0.xyz) & 0x7FFFFFFFu) >= 0x7F800000u) ? 0.f : (RENODX_TONE_MAP_TYPE == 0.f ? saturate(r0.xyz) : max(0.f, r0.xyz));
   r0.xyz = log2(r0.xyz);
   r0.xyz = float3(0.416666657,0.416666657,0.416666657) * r0.xyz;
   r0.xyz = exp2(r0.xyz);

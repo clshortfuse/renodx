@@ -161,7 +161,7 @@ void main(
   r2.yzw = r3.xyz + r0.xyz;
   r4.xyz = -r3.xyz + r0.xyz;
   r5.xyz = r3.xyz * r0.xyz;
-  r6.xyz = r0.xyz / r3.xyz;
+  r6.xyz = r0.xyz / max(r3.xyz, 1e-6f);
   r7.xyzw = cmp(asint(cb0[6].yyyy) == int4(1,2,3,4));
   r8.xyz = max(r3.xyz, r0.xyz);
   r9.xyzw = cmp(asint(cb0[6].ywww) == int4(5,1,2,3));
@@ -171,14 +171,14 @@ void main(
   r1.xyz = r7.zzz ? r6.xyz : r1.xyz;
   r1.xyz = r7.yyy ? r5.xyz : r1.xyz;
   r1.xyz = r7.xxx ? r4.xyz : r1.xyz;
-  r1.xyz = clamp(cb0[6].yyy ? r1.xyz : r2.yzw, 0.f, UnormCeiling(1.f, r0.xyz));
+  r1.xyz = clamp(asuint(cb0[6].yyy) ? r1.xyz : r2.yzw, 0.f, UnormCeiling(1.f, r0.xyz));
   r2.yz = float2(1,1) + -cb0[6].zx;
   r0.xyz = r2.yyy * r0.xyz;
   r0.xyz = r1.xyz * cb0[6].zzz + r0.xyz;
   r3.yzw = r0.xyz + r3.xxx;
   r4.xyz = r0.xyz + -r3.xxx;
   r5.xyz = r0.xyz * r3.xxx;
-  r6.xyz = r0.xyz / r3.xxx;
+  r6.xyz = r0.xyz / max(r3.xxx, 1e-6f);
   r7.xyz = max(r3.xxx, r0.xyz);
   r2.yw = cmp(asint(cb0[6].ww) == int2(4,5));
   r8.xyz = min(r3.xxx, r0.xyz);
@@ -187,7 +187,7 @@ void main(
   r1.xyz = r9.www ? r6.xyz : r1.xyz;
   r1.xyz = r9.zzz ? r5.xyz : r1.xyz;
   r1.xyz = r9.yyy ? r4.xyz : r1.xyz;
-  r1.xyz = clamp(cb0[6].www ? r1.xyz : r3.yzw, 0.f, UnormCeiling(1.f, r0.xyz));
+  r1.xyz = clamp(asuint(cb0[6].www) ? r1.xyz : r3.yzw, 0.f, UnormCeiling(1.f, r0.xyz));
   r0.w = 1 + -cb0[7].y;
   r0.xyz = r0.xyz * r0.www;
   r0.xyz = r1.xyz * cb0[7].yyy + r0.xyz;

@@ -33,11 +33,11 @@ void main(
   r1.x = cb0[2].x * r0.w;
   r2.xyzw = t1.Sample(s1_s, v2.xy).xyzw;
   // The damage vignette is the first image effect on MainScreen. Scene shaders
-  // that output NaN wrote 0 into the UNORM target; the RGBA16F upgrade keeps the
-  // NaN, and the vignette blur spreads it into black squares. Store 0 as UNORM
-  // did, keeping negative and over-range values. fxc deletes isnan() at every
-  // optimization level, so test the exponent and mantissa bits.
-  r2.xyzw = ((asuint(r2.xyzw) & 0x7FFFFFFF) > 0x7F800000) ? 0 : r2.xyzw;
+  // that output NaN or Inf wrote 0 into the UNORM target; the RGBA16F upgrade
+  // keeps them, and the vignette blur spreads them into black squares. Store 0
+  // as UNORM did, keeping negative and over-range values. fxc deletes isnan()
+  // and isinf() at every optimization level, so test the exponent bits.
+  r2.xyzw = ((asuint(r2.xyzw) & 0x7FFFFFFFu) >= 0x7F800000u) ? 0.f : r2.xyzw;
   r0.xyzw = -r2.xyzw + r0.xyzw;
   o0.xyzw = r1.xxxx * r0.xyzw + r2.xyzw;
   return;

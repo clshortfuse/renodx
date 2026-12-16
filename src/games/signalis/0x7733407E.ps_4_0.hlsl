@@ -54,6 +54,7 @@ void main(
   // SFHologram opacity is unbounded (cb0[6].x scales it). UNORM targets
   // clamped it before blending; float targets let 1-alpha go negative and
   // subtract the background. Restore the original opacity, keep RGB glow.
+  o0.xyz = max(0.f, o0.xyz);
   o0.w = saturate(o0.w);
   return;
 }

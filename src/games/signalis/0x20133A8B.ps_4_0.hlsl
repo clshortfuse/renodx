@@ -54,12 +54,13 @@ void main(
         1,         // BT.2020 target
         1.f,       // reserved compatibility argument
         0.f);      // automatic response compression
-    // fxc folds isnan() away, so reject NaN and inf by exponent bits. Shadows below 50 can push the
-    // deepest blacks negative, and their cone logarithms are NaN.
-    color.rgb = any((asuint(color.rgb) & 0x7FFFFFFFu) >= 0x7F800000u) ? 0.f : color.rgb;
   } else {
     color.rgb = renodx::draw::ToneMapPass(color.rgb);
   }
+  // fxc folds isnan() away, so reject NaN and inf by exponent bits. PsychoV35 shadows below 50
+  // can push the deepest blacks negative (NaN cone logarithms), and other tone mappers or
+  // upstream passes can also produce non-finite RGB before intermediate encoding.
+  color.rgb = any((asuint(color.rgb) & 0x7FFFFFFFu) >= 0x7F800000u) ? 0.f : color.rgb;
   color.rgb = renodx::draw::RenderIntermediatePass(color.rgb);
 
   o0 = color;
