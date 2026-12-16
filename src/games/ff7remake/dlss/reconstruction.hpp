@@ -51,8 +51,8 @@ struct Recording {
   renodx::utils::dlss::nvngx_host::D3D12Reconstruction ngx;
   pipeline_layout layout = {};
   pipeline decode = {}, compose = {};
-  resource motion = {}, output = {}, combined = {};
-  resource_view motion_uav = {}, output_srv = {}, combined_uav = {};
+  resource motion = {}, scene_depth = {}, output = {}, combined = {};
+  resource_view motion_uav = {}, depth_uav = {}, output_srv = {}, combined_uav = {};
   uint32_t width = 0, height = 0;
   RenderPreset active_model = RenderPreset::DEFAULT;
   std::array<FrameBindings, 3> bindings = {};
@@ -70,11 +70,11 @@ struct Recording {
       if (slot.vanilla.handle) owner->destroy_resource_view(slot.vanilla);
       slot.vanilla = {};
     }
-    for (auto* view : {&motion_uav, &output_srv, &combined_uav}) {
+    for (auto* view : {&motion_uav, &depth_uav, &output_srv, &combined_uav}) {
       if (view->handle) owner->destroy_resource_view(*view);
       *view = {};
     }
-    for (auto* texture : {&motion, &output, &combined}) {
+    for (auto* texture : {&motion, &scene_depth, &output, &combined}) {
       if (texture->handle) owner->destroy_resource(*texture);
       *texture = {};
     }
@@ -234,8 +234,8 @@ inline void AfterSceneTaa(command_list* list) {
     }
     const descriptor_range ranges[] = {
         {.count = 2, .type = descriptor_type::texture_shader_resource_view},
-        {.binding = 2, .count = 1, .type = descriptor_type::texture_unordered_access_view},
-        {.binding = 3, .dx_register_index = 1, .count = 1, .type = descriptor_type::constant_buffer}};
+        {.binding = 2, .count = 2, .type = descriptor_type::texture_unordered_access_view},
+        {.binding = 4, .dx_register_index = 1, .count = 1, .type = descriptor_type::constant_buffer}};
     const pipeline_layout_param param(3, ranges);
     const auto create = [&](std::span<const uint8_t> code, pipeline* out) {
       shader_desc shader = {.code = code.data(), .code_size = code.size()};
@@ -287,6 +287,7 @@ inline void AfterSceneTaa(command_list* list) {
       return dev->create_resource(spec, nullptr, write, out) && dev->create_resource_view(*out, usage, resource_view_desc(fmt), binding);
     };
     if (!texture(format::r16g16_float, write, &state.motion, &state.motion_uav)
+        || !texture(format::r32_float, write, &state.scene_depth, &state.depth_uav)
         || !texture(rgba, resource_usage::shader_resource, &state.output, &state.output_srv)
         || !texture(rgba, write, &state.combined, &state.combined_uav)) {
       renodx::utils::log::e("FF7 DLAA: texture allocation failed.");
@@ -308,8 +309,9 @@ inline void AfterSceneTaa(command_list* list) {
   const auto bind = [&](descriptor_table table, resource_view first, resource_view second, resource_view dest) {
     const resource_view inputs[] = {first, second};
     dev->update_descriptors({.table = table, .count = 2, .type = descriptor_type::texture_shader_resource_view, .descriptors = inputs});
-    dev->update_descriptors({.table = table, .binding = 2, .count = 1, .type = descriptor_type::texture_unordered_access_view, .descriptors = &dest});
-    dev->update_descriptors({.table = table, .binding = 3, .count = 1, .type = descriptor_type::constant_buffer, .descriptors = &constants});
+    const resource_view outputs[] = {dest, state.depth_uav};
+    dev->update_descriptors({.table = table, .binding = 2, .count = 2, .type = descriptor_type::texture_unordered_access_view, .descriptors = outputs});
+    dev->update_descriptors({.table = table, .binding = 4, .count = 1, .type = descriptor_type::constant_buffer, .descriptors = &constants});
   };
   bind(slot.motion, depth_view, velocity, state.motion_uav);
   bind(slot.composition, state.output_srv, slot.vanilla, state.combined_uav);
@@ -320,37 +322,39 @@ inline void AfterSceneTaa(command_list* list) {
   };
   auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
   state.pending = list;
+  list->barrier(depth, pixel, read);
+  list->barrier(packed, pixel, read);
+  dispatch(state.decode, slot.motion);
+  list->barrier(packed, read, pixel);
+  list->barrier(depth, read, pixel);
+  list->barrier(state.motion, write, read);
+  list->barrier(state.scene_depth, write, read);
+
   auto result = state.ngx.TryPrepare(commands, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, model_hint);
-  list->bind_descriptor_tables(shader_stage::compute, state.layout, 0, 0, nullptr);
   if (NVSDK_NGX_SUCCEED(result)) {
     state.reset |= state.active_model != model_hint;
     state.active_model = model_hint;
-    list->barrier(depth, pixel, read);
-    list->barrier(packed, pixel, read);
     list->barrier(color, pixel, read);
-    dispatch(state.decode, slot.motion);
-    list->barrier(state.motion, write, read);
     const auto native = [](resource value) { return reinterpret_cast<ID3D12Resource*>(value.handle); };
-    result = state.ngx.TryEvaluate(commands, native(color), native(depth), native(state.motion), native(state.output),
+    result = state.ngx.TryEvaluate(commands, native(color), native(state.scene_depth), native(state.motion), native(state.output),
                                    (*jitter)[0] * w * 0.5f, (*jitter)[1] * h * -0.5f, pre_exposure, state.reset);
-    list->barrier(state.motion, read, write);
     list->barrier(color, read, pixel);
-    list->barrier(packed, read, pixel);
-    list->barrier(depth, read, pixel);
-    // NGX records outside ReShade's state cache. Force the compute root and heaps back before composition.
-    list->bind_descriptor_tables(shader_stage::compute, state.layout, 0, 0, nullptr);
-    if (NVSDK_NGX_SUCCEED(result)) {
-      list->barrier(vanilla, resource_usage::render_target, read);
-      list->barrier(state.output, write, read);
-      dispatch(state.compose, slot.composition);
-      list->barrier(state.output, read, write);
-      list->barrier(state.combined, write, resource_usage::copy_source);
-      list->barrier(vanilla, read, resource_usage::copy_dest);
-      list->copy_texture_region(state.combined, 0, nullptr, vanilla, 0, nullptr);
-      list->barrier(vanilla, resource_usage::copy_dest, resource_usage::render_target);
-      list->barrier(state.combined, resource_usage::copy_source, write);
-      state.selected = true;
-    }
+  }
+  list->barrier(state.scene_depth, read, write);
+  list->barrier(state.motion, read, write);
+  // NGX records outside ReShade's state cache, including during feature creation.
+  list->bind_descriptor_tables(shader_stage::compute, state.layout, 0, 0, nullptr);
+  if (NVSDK_NGX_SUCCEED(result)) {
+    list->barrier(vanilla, resource_usage::render_target, read);
+    list->barrier(state.output, write, read);
+    dispatch(state.compose, slot.composition);
+    list->barrier(state.output, read, write);
+    list->barrier(state.combined, write, resource_usage::copy_source);
+    list->barrier(vanilla, read, resource_usage::copy_dest);
+    list->copy_texture_region(state.combined, 0, nullptr, vanilla, 0, nullptr);
+    list->barrier(vanilla, resource_usage::copy_dest, resource_usage::render_target);
+    list->barrier(state.combined, resource_usage::copy_source, write);
+    state.selected = true;
   }
   snapshot->Apply();
   if (NVSDK_NGX_FAILED(result)) renodx::utils::log::e("FF7 DLAA: recording failed: ", static_cast<unsigned>(result));

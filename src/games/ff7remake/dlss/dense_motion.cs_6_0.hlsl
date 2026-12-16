@@ -6,6 +6,7 @@ cbuffer ViewConstants : register(b1)
 Texture2D<float> depth_texture : register(t0);
 Texture2D<float2> packed_motion_texture : register(t1);
 RWTexture2D<float2> dense_motion_texture : register(u0);
+RWTexture2D<float> scene_depth_texture : register(u1);
 
 [numthreads(8, 8, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID)
@@ -14,6 +15,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID)
     dense_motion_texture.GetDimensions(output_size.x, output_size.y);
     if (any(dispatch_id.xy >= output_size)) return;
 
+    const float depth = depth_texture.Load(int3(dispatch_id.xy, 0));
+    scene_depth_texture[dispatch_id.xy] = depth;
     const float2 pixel_center = float2(dispatch_id.xy) + 0.5f;
     const float2 view_min = view_constants[121].xy;
     const float2 view_size = view_constants[122].xy;
@@ -34,7 +37,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID)
             (encoded_motion - 0.499992371f) * 4.00801611f;
         previous_ndc = current_ndc - current_minus_previous_ndc;
     } else {
-        const float depth = depth_texture.Load(int3(dispatch_id.xy, 0));
         const float3 previous_clip =
               current_ndc.x * view_constants[114].xyw
             + current_ndc.y * view_constants[115].xyw
