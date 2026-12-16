@@ -1,0 +1,351 @@
+#include "./shared.h"
+
+#define cmp
+#define asfloatbits(value) asfloat((asuint(value) * 3u) * 0xaaaaaaabu)
+
+Texture2D<float4> t1 : register(t1);
+
+Texture2D<float4> t0 : register(t0);
+
+SamplerState s1_s : register(s1);
+
+SamplerState s0_s : register(s0);
+
+cbuffer cb1 : register(b1)
+{
+  float4 cb1[7];
+}
+
+cbuffer cb0 : register(b0)
+{
+  float4 cb0[7];
+}
+
+
+
+
+void main(
+  float4 v0 : TEXCOORD1,
+  float2 v1 : TEXCOORD2,
+  float4 v2 : SV_POSITION0,
+  out float4 o0 : SV_Target0)
+{
+  float4 r0,r1,r2,r3,r4,r5,r6;
+
+  r0.x = asfloat(cmp(cb0[2].x == 0.0) ? ~0u : 0u);
+  r0.x = asfloatbits(asuint(r0.x) ? asuint(cb1[6].y) : asuint(cb0[2].x));
+  r0.y = asfloat(cmp(cb0[3].y == 0.0) ? ~0u : 0u);
+  r0.z = asfloat(cmp(r0.x < cb0[3].y) ? ~0u : 0u);
+  r0.y = asfloatbits(asint(r0.z) | asint(r0.y));
+  r0.y = asfloatbits(asuint(r0.y) ? asuint(r0.x) : asuint(cb0[3].y));
+  r1.xyz = float3(1.0,1.0,1.0) / cb1[6].xyx;
+  r0.z = -v0.y * r0.x;
+  r0.z = floor(r0.z);
+  r0.z = -r0.z / r0.x;
+  r0.w = cb0[6].y + cb0[6].y;
+  r1.w = asfloat(cmp(r0.w >= -r0.w) ? ~0u : 0u);
+  r0.w = frac(abs(r0.w));
+  r0.w = asfloatbits(asuint(r1.w) ? asuint(r0.w) : asuint(-r0.w));
+  r0.w = -r0.w * 0.5 + cb0[6].y;
+  r1.w = frac(r0.w);
+  r2.x = 1.0 + -r1.w;
+  r2.x = r2.x + r2.x;
+  r2.y = 3.14159274 + -r0.w;
+  r2.z = 6.28318548 * r0.z;
+  r2.x = r2.z * r2.x + r2.y;
+  r2.x = cos(r2.x);
+  r2.x = 1.0 + r2.x;
+  r2.x = 0.5 * r2.x;
+  r0.w = r2.z * r1.w + r0.w;
+  r0.w = cos(r0.w);
+  r0.w = 1.0 + r0.w;
+  r0.w = 0.5 * r0.w;
+  r0.w = max(0.5, r0.w);
+  r0.w = r2.x * r0.w;
+  r0.w = 15.0 * r0.w;
+  r0.w = floor(r0.w);
+  r1.w = 1.0 * r0.w;
+  r2.xyz = float3(0.5,1.20000005,2.4000001) * cb0[6].yyy;
+  r2.w = frac(r2.x);
+  r2.w = 1.0 + -r2.w;
+  r3.x = r2.w * r0.x;
+  r3.x = frac(r3.x);
+  r2.w = r2.w * r0.x + -r3.x;
+  r3.x = 1.0 / r0.x;
+  r3.y = r2.w / r1.w;
+  r3.z = asfloat(cmp(r3.y >= -r3.y) ? ~0u : 0u);
+  r3.y = frac(abs(r3.y));
+  r3.y = asfloatbits(asuint(r3.z) ? asuint(r3.y) : asuint(-r3.y));
+  r3.y = r3.y * r1.w;
+  r3.y = r3.y / r1.w;
+  r3.z = 1.0 + -r3.y;
+  r1.w = r0.x / r1.w;
+  r3.w = r3.x * r2.w;
+  r3.w = asfloat(cmp(r0.z < r3.w) ? ~0u : 0u);
+  r0.w = -r0.w * 1.0 + r2.w;
+  r0.w = r3.x * r0.w;
+  r0.w = asfloat(cmp(r0.w < r0.z) ? ~0u : 0u);
+  r0.w = asfloatbits(asint(r0.w) & asint(r3.w));
+  r2.w = r0.z * r1.w + r3.z;
+  r2.w = floor(r2.w);
+  r2.w = r2.w / r1.w;
+  r1.w = -r3.y / r1.w;
+  r1.w = r2.w + -r1.w;
+  r0.z = asfloatbits(asuint(r0.w) ? asuint(r1.w) : asuint(r0.z));
+  r0.w = asfloat(cmp(r2.z >= -r2.z) ? ~0u : 0u);
+  r1.w = frac(abs(r2.z));
+  r0.w = asfloatbits(asuint(r0.w) ? asuint(r1.w) : asuint(-r1.w));
+  r0.w = -r0.w * 0.5 + r2.y;
+  r1.w = frac(r0.w);
+  r2.y = 1.0 + -r1.w;
+  r2.y = r2.y + r2.y;
+  r2.z = 3.14159274 + -r0.w;
+  r2.w = 6.28318548 * r0.z;
+  r2.y = r2.w * r2.y + r2.z;
+  r2.y = cos(r2.y);
+  r2.y = 1.0 + r2.y;
+  r2.y = 0.5 * r2.y;
+  r0.w = r2.w * r1.w + r0.w;
+  r0.w = cos(r0.w);
+  r0.w = 1.0 + r0.w;
+  r0.w = 0.5 * r0.w;
+  r0.w = max(0.5, r0.w);
+  r0.w = r2.y * r0.w;
+  r0.w = 8.0 * r0.w;
+  r0.w = floor(r0.w);
+  r1.w = 1.0 * r0.w;
+  r2.y = cb0[6].y * 0.449999988 + 0.5;
+  r2.y = frac(r2.y);
+  r2.y = 1.0 + -r2.y;
+  r2.z = r2.y * r0.x;
+  r2.z = frac(r2.z);
+  r2.y = r2.y * r0.x + -r2.z;
+  r2.z = r2.y / r1.w;
+  r2.w = asfloat(cmp(r2.z >= -r2.z) ? ~0u : 0u);
+  r2.z = frac(abs(r2.z));
+  r2.z = asfloatbits(asuint(r2.w) ? asuint(r2.z) : asuint(-r2.z));
+  r2.z = r2.z * r1.w;
+  r2.z = r2.z / r1.w;
+  r2.w = 1.0 + -r2.z;
+  r1.w = r0.x / r1.w;
+  r3.y = r3.x * r2.y;
+  r3.y = asfloat(cmp(r0.z < r3.y) ? ~0u : 0u);
+  r0.w = -r0.w * 1.0 + r2.y;
+  r0.w = r3.x * r0.w;
+  r0.w = asfloat(cmp(r0.w < r0.z) ? ~0u : 0u);
+  r0.w = asfloatbits(asint(r0.w) & asint(r3.y));
+  r2.y = r0.z * r1.w + r2.w;
+  r2.y = floor(r2.y);
+  r2.y = r2.y / r1.w;
+  r1.w = -r2.z / r1.w;
+  r1.w = r2.y + -r1.w;
+  r0.z = asfloatbits(asuint(r0.w) ? asuint(r1.w) : asuint(r0.z));
+  r2.yz = float2(1.0,13000.0) * cb0[6].yy;
+  r0.w = asfloat(cmp(r2.y >= -r2.y) ? ~0u : 0u);
+  r1.w = frac(abs(r2.y));
+  r0.w = asfloatbits(asuint(r0.w) ? asuint(r1.w) : asuint(-r1.w));
+  r0.w = -r0.w * 0.5 + r2.x;
+  r1.w = frac(r0.w);
+  r2.x = 1.0 + -r1.w;
+  r2.x = r2.x + r2.x;
+  r2.y = 3.14159274 + -r0.w;
+  r2.w = 6.28318548 * r0.z;
+  r2.x = r2.w * r2.x + r2.y;
+  r2.x = cos(r2.x);
+  r2.x = 1.0 + r2.x;
+  r2.x = 0.5 * r2.x;
+  r0.w = r2.w * r1.w + r0.w;
+  r0.w = cos(r0.w);
+  r0.w = 1.0 + r0.w;
+  r0.w = 0.5 * r0.w;
+  r0.w = max(0.5, r0.w);
+  r0.w = r2.x * r0.w;
+  r0.w = 11.0 * r0.w;
+  r0.w = floor(r0.w);
+  r1.w = 1.0 * r0.w;
+  r2.x = cb0[6].y * -0.349999994 + 0.25;
+  r2.x = frac(r2.x);
+  r2.x = 1.0 + -r2.x;
+  r2.y = r2.x * r0.x;
+  r2.y = frac(r2.y);
+  r2.x = r2.x * r0.x + -r2.y;
+  r2.y = r2.x / r1.w;
+  r2.w = asfloat(cmp(r2.y >= -r2.y) ? ~0u : 0u);
+  r2.y = frac(abs(r2.y));
+  r2.y = asfloatbits(asuint(r2.w) ? asuint(r2.y) : asuint(-r2.y));
+  r2.y = r2.y * r1.w;
+  r2.y = r2.y / r1.w;
+  r2.w = 1.0 + -r2.y;
+  r1.w = r0.x / r1.w;
+  r3.y = r3.x * r2.x;
+  r3.y = asfloat(cmp(r0.z < r3.y) ? ~0u : 0u);
+  r0.w = -r0.w * 1.0 + r2.x;
+  r0.w = r3.x * r0.w;
+  r0.w = asfloat(cmp(r0.w < r0.z) ? ~0u : 0u);
+  r0.w = asfloatbits(asint(r0.w) & asint(r3.y));
+  r2.x = r0.z * r1.w + r2.w;
+  r2.x = floor(r2.x);
+  r2.x = r2.x / r1.w;
+  r1.w = -r2.y / r1.w;
+  r1.w = r2.x + -r1.w;
+  r3.z = asfloatbits(asuint(r0.w) ? asuint(r1.w) : asuint(r0.z));
+  r0.z = r3.z * r0.x;
+  r0.z = 0.5 * r0.z;
+  r0.w = asfloat(cmp(r0.z >= -r0.z) ? ~0u : 0u);
+  r0.z = frac(abs(r0.z));
+  r0.z = asfloatbits(asuint(r0.w) ? asuint(r0.z) : asuint(-r0.z));
+  r0.z = asfloat(cmp(r0.z < 0.5) ? ~0u : 0u);
+  r0.w = sin(r2.z);
+  r0.w = r1.z * r0.w;
+  r0.w = r0.w * cb0[5].z + v0.x;
+  r0.z = asfloatbits(asuint(r0.z) ? asuint(r0.w) : asuint(v0.x));
+  r0.w = asfloat(cmp(r0.y != r0.x) ? ~0u : 0u);
+  r1.w = r3.z * r0.y;
+  r1.w = floor(r1.w);
+  r1.w = r1.w / r0.y;
+  r2.z = asfloatbits(asuint(r0.w) ? asuint(r1.w) : asuint(r3.z));
+  r0.y = cb1[6].x * r0.y;
+  r0.y = r0.y / cb1[6].y;
+  r0.w = cb1[6].x + -r0.y;
+  r0.y = cb0[3].z * r0.w + r0.y;
+  r0.w = r0.z * r0.y;
+  r0.w = floor(r0.w);
+  r2.y = r0.w / r0.y;
+  r0.y = 1.0 / r0.y;
+  r4.x = 0.0;
+  r3.x = r0.z;
+  r3.y = 0.0;
+  r0.w = 0.0;
+  [loop] while (true) {
+    r1.w = asfloat(cmp(asint(r0.w) >= 20) ? ~0u : 0u);
+    if (asuint(r1.w) != 0) break;
+    r1.w = asint(r0.w);
+    r4.y = -r0.y * r1.w + r2.z;
+    r5.xyzw = t0.SampleLevel(s1_s, r4.xy, 0.0).xyzw;
+    r2.w = asfloat(cmp(0.550000012 < r5.y) ? ~0u : 0u);
+    r1.w = 0.157079637 * r1.w;
+    r1.w = sin(r1.w);
+    r3.w = trunc(r1.w);
+    r3.w = r3.w * r0.y;
+    r5.x = -r3.w * 4.0 + r3.x;
+    r5.y = r3.y + r1.w;
+    r3.xy = asfloatbits(asuint(r2.ww) ? asuint(r5.xy) : asuint(r3.xy));
+    r0.w = asfloatbits(asint(r0.w) + 1);
+  }
+  r4.xyzw = t1.Sample(s0_s, r3.xz).xyzw;
+  r0.z = dot(r4.xyz, float3(0.298900008,0.595899999,0.211500004));
+  r0.w = 0.274399996 * r4.y;
+  r0.w = r4.x * 0.587000012 + -r0.w;
+  r0.w = -r4.z * 0.522899985 + r0.w;
+  r1.w = 0.32159999 * r4.y;
+  r1.w = r4.x * 0.114 + -r1.w;
+  r1.w = r4.z * 0.311399996 + r1.w;
+  r2.w = 1.0 + -cb0[4].x;
+  r3.x = frac(cb0[6].y);
+  r3.x = 0.0700000003 * r3.x;
+  r3.xzw = r2.yzy * cb1[6].xyx + r3.xxx;
+  r3.xzw = float3(443.897491,397.297302,491.187103) * r3.xzw;
+  r3.xzw = frac(r3.xzw);
+  r4.xyz = float3(19.1900005,19.1900005,19.1900005) + r3.zwx;
+  r4.x = dot(r3.wxz, r4.xyz);
+  r3.xzw = r4.xxx + r3.xzw;
+  r4.xy = r3.xx + r3.zw;
+  r3.xz = r4.xy * r3.wz;
+  r3.xz = frac(r3.xz);
+  r2.w = 10.0 * r2.w;
+  r2.w = 1.0 / r2.w;
+  r3.xz = log2(r3.xz);
+  r3.xz = r3.xz * r2.ww;
+  r3.xz = exp2(r3.xz);
+  r3.xz = r3.xz * float2(2.0,2.0) + float2(-1.0,-1.0);
+  r3.xz = cb0[4].yy * r3.xz;
+  float sdr_luma = saturate(r0.z);
+  r4.x = r3.x * sdr_luma + r0.w;
+  r4.y = r3.z * sdr_luma + r1.w;
+  r5.xyzw = t0.Sample(s1_s, r2.yz).xyzw;
+  float sdr_y = saturate(r0.z);
+  float tape = saturate(r5.x * cb0[3].w);
+  float screen_y = 1.f - (1.f - sdr_y) * (1.f - tape);
+  r0.z = (RENODX_TONE_MAP_TYPE == 0.f) ? screen_y : (screen_y + (r0.z - sdr_y));
+  r0.w = r0.z;
+  r1.w = 0.0;
+  [loop] while (true) {
+    r2.w = asfloat(cmp(asint(r1.w) >= 10) ? ~0u : 0u);
+    if (asuint(r2.w) != 0) break;
+    r2.w = asint(r1.w);
+    r2.x = -r0.y * r2.w + r2.y;
+    r5.xyzw = t0.SampleLevel(s1_s, r2.xz, 0.0).xyzw;
+    r6.xyzw = t0.Sample(s1_s, r2.xz).xyzw;
+    r2.x = asfloat(cmp(0.800000012 < r5.x) ? ~0u : 0u);
+    r3.x = 1.0 + -r6.w;
+    r3.x = 10.0 * r3.x;
+    r3.z = asfloat((r3.x > 0.f && r3.x >= r2.w) ? ~0u : 0u);
+    r2.w = r2.w / max(r3.x, 1e-6f);
+    r2.w = 1.0 + -r2.w;
+    r2.w = asfloatbits(asint(r2.w) & asint(r3.z));
+    float sdr_loop_y = saturate(r0.w);
+    float loop_tape = saturate(r2.w * cb0[3].w);
+    float screen_loop_y = 1.f - (1.f - sdr_loop_y) * (1.f - loop_tape);
+    r2.w = (RENODX_TONE_MAP_TYPE == 0.f) ? screen_loop_y : (screen_loop_y + (r0.w - sdr_loop_y));
+    r0.w = asfloatbits(asuint(r2.x) ? asuint(r2.w) : asuint(r0.w));
+    r1.w = asfloatbits(asint(r1.w) + 1);
+  }
+  r0.y = asfloat(cmp(0.400000006 < r3.y) ? ~0u : 0u);
+  if (asuint(r0.y) != 0) {
+    r0.y = 1.0 / r3.y;
+    r4.xy = r4.xy * r0.yy;
+  }
+  r0.y = r4.x + r0.w;
+  r2.x = r0.y + r4.y;
+  r0.yz = float2(0.272000015,0.647400022) * r4.xx;
+  r0.yz = r0.ww * float2(0.95599997,0.620999992) + -r0.yz;
+  r2.y = -r4.y * 1.10599995 + r0.y;
+  r2.z = r4.y * 1.70459998 + r0.z;
+  r0.x = v0.y * r0.x;
+  r0.x = 6.28318548 * r0.x;
+  r0.x = cos(r0.x);
+  r0.x = 1.0 + r0.x;
+  r0.x = 0.5 * r0.x;
+  r0.x = (r0.x > 0.f) ? exp2(cb0[4].w * log2(max(r0.x, 1.17549435e-38f))) : (cb0[4].w == 0.f ? 1.f : 0.f);
+  r0.x = 1.0 + -r0.x;
+  r0.xyz = r2.xyz * r0.xxx;
+  r2.xyz = cb0[2].yzw * r1.xyz;
+  r0.w = cb0[3].x * r1.y;
+  r1.zw = asfloat(cmp(r2.xy >= v0.xy) ? ~0u : 0u);
+  r3.xy = -r1.xy * cb0[2].yz + float2(1.0,1.0);
+  r3.zw = asfloat(cmp(v0.xy >= r3.xy) ? ~0u : 0u);
+  r1.z = asfloatbits(asint(r1.z) | asint(r3.z));
+  r1.z = asfloatbits(asint(r1.w) | asint(r1.z));
+  r1.z = asfloatbits(asint(r3.w) | asint(r1.z));
+  r3.zw = asfloat(cmp(r2.xy < v0.xy) ? ~0u : 0u);
+  r1.w = r2.z + r2.x;
+  r2.x = asfloat(cmp(v0.x < r1.w) ? ~0u : 0u);
+  r2.x = asfloatbits(asint(r2.x) & asint(r3.z));
+  r1.w = 1.0 + -r1.w;
+  r1.w = asfloat(cmp(r1.w < v0.x) ? ~0u : 0u);
+  r4.xy = asfloat(cmp(v0.xy < r3.xy) ? ~0u : 0u);
+  r1.w = asfloatbits(asint(r1.w) & asint(r4.x));
+  r1.w = asfloatbits(asint(r1.w) | asint(r2.x));
+  r2.xw = asfloat(cmp(v0.xy < float2(0.5,0.5)) ? ~0u : 0u);
+  r4.xz = -r1.xy * cb0[2].yz + v0.xy;
+  r1.x = r4.x / r2.z;
+  r3.xy = -v0.xy + r3.xy;
+  r2.z = r3.x / r2.z;
+  r1.x = asfloatbits(asuint(r2.x) ? asuint(r1.x) : asuint(r2.z));
+  r5.xyz = r1.xxx * r0.xyz;
+  r0.xyz = asfloatbits(asuint(r1.www) ? asuint(r5.xyz) : asuint(r0.xyz));
+  r1.x = r1.y * cb0[3].x + r2.y;
+  r1.y = asfloat(cmp(v0.y < r1.x) ? ~0u : 0u);
+  r1.y = asfloatbits(asint(r1.y) & asint(r3.w));
+  r1.x = 1.0 + -r1.x;
+  r1.x = asfloat(cmp(r1.x < v0.y) ? ~0u : 0u);
+  r1.x = asfloatbits(asint(r4.y) & asint(r1.x));
+  r1.x = asfloatbits(asint(r1.x) | asint(r1.y));
+  r1.y = r4.z / r0.w;
+  r0.w = r3.y / r0.w;
+  r0.w = asfloatbits(asuint(r2.w) ? asuint(r1.y) : asuint(r0.w));
+  r2.xyz = r0.xyz * r0.www;
+  r0.xyz = asfloatbits(asuint(r1.xxx) ? asuint(r2.xyz) : asuint(r0.xyz));
+  o0.xyz = asfloatbits(asuint(r1.zzz) ? uint3(0,0,0) : asuint(r0.xyz));
+  o0.w = 1.0;
+}
