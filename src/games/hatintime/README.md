@@ -29,8 +29,9 @@ multiple presented frames. Repeat with DLAA On. Check that missing scene
 inputs pause generation and that returning to gameplay resumes it. Test a
 resize and camera cut. For HDR, verify RGB10A2 and PQ/BT.2020 on the final
 swapchain. The scRGB-nl proxy is an intermediate, not a supported scRGB
-swapchain. Check HUD edges separately: this path provides a HUD-less image,
-not an explicit UI opacity mask.
+swapchain. **UI Reconstruction** uses a best-effort opacity mask for known
+HUD draws after the scene. Check text, menu edges, and translucent elements
+with the option on and off. Unsupported draws do not erase prior coverage.
 
 ## Checking reconstruction in gameplay
 

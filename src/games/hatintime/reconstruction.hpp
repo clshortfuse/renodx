@@ -45,9 +45,10 @@ struct ReconstructionRecording {
   } frame;
   UINT64 submitted = 0;
   std::optional<uint64_t> captured_frame, last_resolved_frame;
-  Microsoft::WRL::ComPtr<ID3D12PipelineState> fg_pipeline;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> fg_pipeline, opacity_pipeline;
   struct Slot {
-    Microsoft::WRL::ComPtr<ID3D12Resource> depth, motion, hudless;
+    Microsoft::WRL::ComPtr<ID3D12Resource> depth, motion, hudless, opacity;
+    bool opacity_ready = false;
     std::optional<uint32_t> retained_frame;
     renodx::utils::dlss::frame_generation::InputCompletion completion;
   };
@@ -366,6 +367,7 @@ struct ReconstructionRecording {
     Transition(frame.color.modern.Get(), readable, common);
     hr = SubmitAndWait();
     if (FAILED(hr)) return hr;
+    slot.opacity_ready = false;
     pending_temporal = temporal;
     pending = selected;
     return S_OK;

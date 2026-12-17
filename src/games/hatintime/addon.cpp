@@ -77,7 +77,13 @@ thread_local DrawUploads uploads;
 uint64_t projection_generation = 1;
 std::atomic_bool dlaa_requested = false;
 std::atomic_bool previous_frame_used_dlaa = false;
-struct __declspec(uuid("6e655acb-627d-4294-b16e-03da79e0402d")) DofCapture : hatintime::DofPreparationPass::DofPreparation {
+struct __declspec(uuid("dbccb6aa-9f9c-47b4-9ebd-62fd402ec67d")) DofCapture : hatintime::DofPreparationPass::DofPreparation {
+  struct UIReplay {
+    Microsoft::WRL::ComPtr<IDirect3DSurface9> target, coverage;
+    Microsoft::WRL::ComPtr<IDirect3DVertexBuffer9> vertices;
+    Microsoft::WRL::ComPtr<IDirect3DIndexBuffer9> indexes;
+    UINT offset = 0, stride = 0;
+  } ui;
   std::optional<hatintime::projection_jitter::FrameState> scene_projection;
   renodx::utils::dlss::temporal::CameraState scene_camera, previous_camera;
   renodx::utils::dlss::temporal::FrameState temporal;
@@ -144,11 +150,25 @@ void OnGeometryUnmap(reshade::api::device* device, reshade::api::resource resour
 
 void OnGeometryVertices(reshade::api::command_list* list, uint32_t first, uint32_t count,
                         const reshade::api::resource* buffers, const uint64_t* offsets, const uint32_t* strides) {
-  if (list->get_device() != uploads.device || first != 0 || count == 0) return;
+  if (first != 0 || count == 0) return;
+  if (fg_startup_proxy && list->get_device()->get_api() == reshade::api::device_api::d3d9) {
+    if (auto* capture = list->get_device()->get_private_data<DofCapture>(); capture && capture->ui.target) {
+      auto& ui = capture->ui;
+      ui.vertices = buffers ? reinterpret_cast<IDirect3DVertexBuffer9*>(static_cast<uintptr_t>(buffers[0].handle)) : nullptr;
+      ui.offset = offsets ? static_cast<UINT>(offsets[0]) : 0;
+      ui.stride = strides ? strides[0] : 0;
+    }
+  }
+  if (list->get_device() != uploads.device) return;
   uploads.stride = buffers && offsets && strides && !offsets[0] && buffers[0].handle == uploads.vertices.resource.handle ? strides[0] : 0;
 }
 
 void OnGeometryIndexes(reshade::api::command_list* list, reshade::api::resource buffer, uint64_t offset, uint32_t size) {
+  if (fg_startup_proxy && list->get_device()->get_api() == reshade::api::device_api::d3d9) {
+    if (auto* capture = list->get_device()->get_private_data<DofCapture>(); capture && capture->ui.target) {
+      capture->ui.indexes = reinterpret_cast<IDirect3DIndexBuffer9*>(static_cast<uintptr_t>(buffer.handle));
+    }
+  }
   if (list->get_device() != uploads.device) return;
   uploads.indexes_bound = buffer.handle && buffer.handle == uploads.indexes.resource.handle && !offset && size == 2;
 }
@@ -496,7 +516,63 @@ void CaptureGeometry(reshade::api::command_list* list, bool indexed, uint32_t co
   uploads = {};
 }
 
+void ReplayUI(reshade::api::command_list* list, uint32_t count, uint32_t first, std::optional<int32_t> base) {
+  auto* device = list->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d9) return;
+  auto* capture = device->get_private_data<DofCapture>();
+  if (!capture || !capture->ui.target) return;
+  switch (renodx::utils::state::GetCurrentShaderHash(list, reshade::api::pipeline_stage::pixel_shader)) {
+    case 0xD7D7206E: case 0xD2BD870E: case 0x61C22714: case 0xBEAA56F6: break;
+    default: return;
+  }
+  auto& ui = capture->ui;
+  auto* host = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
+  Microsoft::WRL::ComPtr<IDirect3DSurface9> target;
+  if (FAILED(host->GetRenderTarget(0, &target)) || target != ui.target) return;
+  for (DWORD i = 1; i < 4; ++i) {
+    Microsoft::WRL::ComPtr<IDirect3DSurface9> other;
+    if (SUCCEEDED(host->GetRenderTarget(i, &other)) && other) return;
+  }
+  DWORD mask, blend, src, dst, op, z, write, stencil;
+  if (FAILED(host->GetRenderState(D3DRS_COLORWRITEENABLE, &mask)) || (mask & 7) != 7
+      || FAILED(host->GetRenderState(D3DRS_ZENABLE, &z)) || FAILED(host->GetRenderState(D3DRS_ZWRITEENABLE, &write))
+      || (z && write) || FAILED(host->GetRenderState(D3DRS_STENCILENABLE, &stencil)) || stencil
+      || FAILED(host->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend))) return;
+  if (blend && (FAILED(host->GetRenderState(D3DRS_SRCBLEND, &src)) || (src != D3DBLEND_SRCALPHA && src != D3DBLEND_ONE)
+                || FAILED(host->GetRenderState(D3DRS_DESTBLEND, &dst)) || dst != D3DBLEND_INVSRCALPHA
+                || FAILED(host->GetRenderState(D3DRS_BLENDOP, &op)) || op != D3DBLENDOP_ADD)) return;
+
+  // ReShade publishes temporary UP buffers before the real draw without binding them on the device.
+  // Preserve the native stream bindings and raster bounds for the original draw.
+  Microsoft::WRL::ComPtr<IDirect3DStateBlock9> saved;
+  D3DVIEWPORT9 viewport;
+  RECT scissor;
+  if (FAILED(host->GetViewport(&viewport)) || FAILED(host->GetScissorRect(&scissor))
+      || FAILED(host->CreateStateBlock(D3DSBT_ALL, &saved))) return;
+  if (FAILED(host->SetRenderTarget(0, ui.coverage.Get()))) return;
+  // Accumulate the fraction of the background still visible. Opaque replacements retain none.
+  if (SUCCEEDED(host->SetViewport(&viewport)) && SUCCEEDED(host->SetScissorRect(&scissor))
+      && SUCCEEDED(host->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALPHA))
+      && SUCCEEDED(host->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE))
+      && SUCCEEDED(host->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE))
+      && SUCCEEDED(host->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD))
+      && SUCCEEDED(host->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO))
+      && SUCCEEDED(host->SetRenderState(D3DRS_DESTBLEND, blend ? D3DBLEND_INVSRCALPHA : D3DBLEND_ZERO))
+      && (!ui.vertices || SUCCEEDED(host->SetStreamSource(0, ui.vertices.Get(), ui.offset, ui.stride)))
+      && (!base || !ui.indexes || SUCCEEDED(host->SetIndices(ui.indexes.Get())))) {
+    if (base) list->draw_indexed(count, 1, first, *base, 0);
+    else list->draw(count, 1, first, 0);
+  }
+  const auto restore_target = host->SetRenderTarget(0, target.Get());
+  const auto restore_state = saved->Apply();
+  if (FAILED(restore_target) || FAILED(restore_state)) {
+    renodx::utils::log::e("Hat FG: UI replay restore failed target=", restore_target, " state=", restore_state);
+    capture->ui = {};
+  }
+}
+
 bool OnGeometryDraw(reshade::api::command_list* list, uint32_t count, uint32_t instances, uint32_t first, uint32_t instance) {
+  if (fg_startup_proxy && instances == 1 && !instance) ReplayUI(list, count, first, std::nullopt);
   auto* device = list->get_device();
   // The post-draw callback replays this UP draw even when reconstruction is Off.
   if (device == uploads.device && instances == 1 && !first && !instance && count && uploads.stride && !uploads.mapped
@@ -523,6 +599,7 @@ bool OnGeometryDrawIndexed(reshade::api::command_list* list, uint32_t count, uin
     uploads = {};
     return false;
   }
+  if (fg_startup_proxy && instances == 1 && !instance) ReplayUI(list, count, first, base);
   CaptureGeometry(list, true, instances == 1 && !first && !base && !instance ? count : 0);
   auto* device = list->get_device();
   if (device->get_api() != reshade::api::device_api::d3d9 || instances != 1 || instance != 0) return false;
@@ -1140,7 +1217,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           return value;
         };
         settings.insert(settings.end(), dlaa_settings.begin(), dlaa_settings.end());
-        auto fg_settings = renodx::mods::dlss::CreateFrameGenerationSettings(&fg_request);
+        auto fg_settings = renodx::mods::dlss::CreateFrameGenerationSettings(&fg_request, true);
         fg_settings.back()->on_draw = [draw_status = fg_settings.back()->on_draw]() {
           if (fg_request.IsRequested() && !fg_startup_proxy) {
             ImGui::TextUnformatted("Frame Generation: Restart required");
@@ -1187,8 +1264,56 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       }
       if (fg_startup_proxy) {
         const std::unique_lock lock(reconstruction_mutex);
-        if (reconstruction && reconstruction->pending && (reconstruction->pending_temporal.frame_index != projection_generation
-            || !renodx::utils::device_proxy::IsSelectedHostSwapchain(chain))) reconstruction->pending = nullptr;
+        if (reconstruction && reconstruction->pending) {
+          auto& recording = *reconstruction;
+          if (recording.pending_temporal.frame_index != projection_generation
+              || !renodx::utils::device_proxy::IsSelectedHostSwapchain(chain)) {
+            recording.pending = nullptr;
+          } else if (capture->ui.target && reinterpret_cast<uintptr_t>(recording.frame.host_device) == device->get_native()) {
+            auto& slot = *recording.pending;
+            const auto hr = [&]() -> HRESULT {
+              auto result = recording.WaitForHost();
+              if (FAILED(result)) return result;
+              if (!recording.opacity_pipeline) {
+                const D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline = {
+                    .pRootSignature = recording.root.Get(),
+                    .CS = {__streamline_ui_retained_to_opacity.data(), __streamline_ui_retained_to_opacity.size()}};
+                result = recording.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&recording.opacity_pipeline));
+                if (FAILED(result)) return result;
+              }
+              if (!slot.opacity) {
+                auto texture = slot.depth->GetDesc();
+                texture.Format = DXGI_FORMAT_R8_UNORM;
+                const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+                result = recording.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.opacity));
+                if (FAILED(result)) return result;
+              }
+              result = recording.Begin({});
+              if (FAILED(result)) return result;
+              auto* coverage = recording.frame.color.modern.Get();
+              auto descriptor = recording.descriptors->GetCPUDescriptorHandleForHeapStart();
+              const auto stride = recording.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+              recording.device->CreateShaderResourceView(coverage, nullptr, descriptor);
+              descriptor.ptr += 2 * stride;
+              recording.device->CreateUnorderedAccessView(slot.opacity.Get(), nullptr, nullptr, descriptor);
+              recording.Transition(coverage, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              recording.Transition(slot.opacity.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+              auto* commands = recording.commands.Get();
+              commands->SetDescriptorHeaps(1, recording.descriptors.GetAddressOf());
+              commands->SetComputeRootSignature(recording.root.Get());
+              commands->SetPipelineState(recording.opacity_pipeline.Get());
+              commands->SetComputeRootDescriptorTable(0, recording.descriptors->GetGPUDescriptorHandleForHeapStart());
+              commands->Dispatch((recording.frame.width + 7u) / 8u, (recording.frame.height + 7u) / 8u, 1);
+              recording.Transition(slot.opacity.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+              recording.Transition(coverage, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+              return recording.SubmitAndWait();
+            }();
+            slot.opacity_ready = SUCCEEDED(hr);
+            if (FAILED(hr)) renodx::utils::log::e("Hat FG: UI opacity extraction failed hr=", hr);
+          }
+        }
+        capture->ui = {};
       }
       hatintime::projection_jitter::SetRenderSize(capture->view_width, capture->view_height);
       capture->passes.clear();
@@ -1236,6 +1361,18 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               const auto hr = reconstruction->CaptureHudless(host, capture->temporal, shader_injection,
                                                             {__prepare_fg.data(), __prepare_fg.size()});
               if (FAILED(hr)) renodx::utils::log::e("Hat FG: HUD-less capture failed hr=", hr);
+              capture->ui = {};
+              if (hr == S_OK && fg_request.CopyOptions().ui_recomposition) {
+                // The private queue has finished encoding the scene. Reuse its shared surface until Present.
+                auto& ui = capture->ui;
+                HRESULT result = host->GetRenderTarget(0, &ui.target);
+                if (SUCCEEDED(result)) result = reconstruction->frame.color.host->GetSurfaceLevel(0, &ui.coverage);
+                if (SUCCEEDED(result)) result = host->ColorFill(ui.coverage.Get(), nullptr, 0xffffffff);
+                if (FAILED(result)) {
+                  renodx::utils::log::e("Hat FG: UI coverage initialization failed hr=", result);
+                  ui = {};
+                }
+              }
             }
           }
         }
@@ -1305,6 +1442,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         capture->scene_camera = {};
         capture->previous_camera = {};
         capture->temporal = {};
+        capture->ui = {};
         capture->scene_projection.reset();
         capture->saw_scene_shader = false;
         hatintime::projection_jitter::SetRenderSize(0, 0);
@@ -1351,6 +1489,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
             input.temporal = reconstruction->pending_temporal;
             input.depth = {reinterpret_cast<uintptr_t>(slot.depth.Get())};
             input.motion_vectors = {reinterpret_cast<uintptr_t>(slot.motion.Get())};
+            input.options.ui_recomposition &= slot.opacity_ready;
+            if (input.options.ui_recomposition) {
+              input.ui_alpha = {reinterpret_cast<uintptr_t>(slot.opacity.Get())};
+            }
             input.capture_frame_index = input.temporal.frame_index;
             input.ready = true;
             slot.retained_frame = static_cast<uint32_t>(input.temporal.frame_index);
