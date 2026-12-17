@@ -1,4 +1,4 @@
-# A Hat in Time: NVIDIA DLAA
+# A Hat in Time: NVIDIA DLAA and Frame Generation
 
 The 64-bit addon uses a D3D12 output proxy for the game's D3D9 renderer.
 The entire addon requires a fixed ReShade runtime, even with DLAA Off.
@@ -10,6 +10,22 @@ includes `927b9f18` (separate vertex and index buffer handles), `b7e7882e`
 DLAA is Off by default. On supported NVIDIA hardware, switch **NVIDIA DLAA**
 on or off in gameplay without restarting. Reconstruction runs at the active
 render resolution; it does not enable upscaling or frame generation.
+
+## Checking Frame Generation in gameplay
+
+Frame Generation is separate and defaults to Off. With compatible NVIDIA
+Streamline libraries installed, enable **Frame Generation** and restart the
+game to select the presentation path. After that restart, toggle it during
+play. Preset Off disables both features without changing display encoding.
+
+Build the `hatintime` Debug target and check the generated `prepare_fg.cso`.
+With DLAA Off, move the camera and character and check the Streamline log for
+multiple presented frames. Repeat with DLAA On. Check that missing scene
+inputs pause generation and that returning to gameplay resumes it. Test a
+resize and camera cut. For HDR, verify RGB10A2 and PQ/BT.2020 on the final
+swapchain. The scRGB-nl proxy is an intermediate, not a supported scRGB
+swapchain. Check HUD edges separately: this path provides a HUD-less image,
+not an explicit UI opacity mask.
 
 ## Checking reconstruction in gameplay
 

@@ -17,10 +17,13 @@
 #include "../../utils/settings.hpp"
 #include "./shared.h"
 #ifdef _WIN64
+#include <DirectXMath.h>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <utility>
 #include "../../mods/dlss_settings.hpp"
+#include "../../mods/streamline.hpp"
 #include "../../utils/dlss/temporal.hpp"
 #include "../../utils/path.hpp"
 #include "../../utils/resource.hpp"
@@ -40,6 +43,13 @@ ShaderInjectData shader_injection;
 float current_settings_mode = 0;
 
 #ifdef _WIN64
+renodx::mods::dlss::frame_generation::Settings fg_request;
+bool fg_startup_proxy = false;
+
+bool IsFrameGenerationEnabled() {
+  return fg_startup_proxy && fg_request.IsRequested();
+}
+
 float dlaa_setting = 0.f, dlaa_model_setting = 2.f;
 std::atomic<renodx::utils::dlss::nvngx_host::RenderPreset> requested_preset{
     renodx::utils::dlss::nvngx_host::RenderPreset::K};
@@ -65,9 +75,11 @@ thread_local DrawUploads uploads;
 uint64_t projection_generation = 1;
 std::atomic_bool dlaa_requested = false;
 std::atomic_bool previous_frame_used_dlaa = false;
-struct __declspec(uuid("78012e18-5a28-4703-bb2c-9185c1edb290")) DofCapture : hatintime::DofPreparationPass::DofPreparation {
+struct __declspec(uuid("6e655acb-627d-4294-b16e-03da79e0402d")) DofCapture : hatintime::DofPreparationPass::DofPreparation {
   std::optional<hatintime::projection_jitter::FrameState> scene_projection;
   renodx::utils::dlss::temporal::CameraState scene_camera, previous_camera;
+  renodx::utils::dlss::temporal::FrameState temporal;
+  float horizontal_scale = 0.f, vertical_scale = 0.f;
   bool saw_scene_shader = false;
   std::array<bool, 4> reported_projection_states{};
   uint64_t last_attempt = 0;
@@ -166,6 +178,12 @@ void CaptureGeometry(reshade::api::command_list* list, bool indexed, uint32_t co
             camera.right[i] = gpu[4 * i] - center_x * camera.forward[i];
             camera.up[i] = gpu[4 * i + 1] - center_y * camera.forward[i];
           }
+          using renodx::utils::dlss::temporal::Dot;
+          const float w2 = Dot(camera.forward, camera.forward);
+          if (w2 > 0.f) {
+            capture->horizontal_scale = std::sqrt(Dot(camera.right, camera.right) / w2);
+            capture->vertical_scale = std::sqrt(Dot(camera.up, camera.up) / w2);
+          }
           (void)renodx::utils::dlss::temporal::OrthonormalizeCamera(&camera);
           for (const auto& frame : hatintime::projection_jitter::CopyFrameHistory()) {
             if (!frame.generation || projection_generation - frame.generation > 1
@@ -191,6 +209,13 @@ void CaptureGeometry(reshade::api::command_list* list, bool indexed, uint32_t co
     }
     const auto hash = renodx::utils::state::GetCurrentShaderHash(list, reshade::api::pipeline_stage::pixel_shader);
     if (hash == 0xA49E8882 || hash == 0x6B42306E) {
+      if (fg_startup_proxy && capture->last_attempt == projection_generation) {
+        const std::unique_lock lock(reconstruction_mutex);
+        if (reconstruction) {
+          reconstruction->pending = nullptr;
+          reconstruction->captured_frame.reset();
+        }
+      }
       capture->final_inputs = {};
       auto* host = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
       Microsoft::WRL::ComPtr<IDirect3DSurface9> scene, packed_velocity;
@@ -337,31 +362,88 @@ void CaptureGeometry(reshade::api::command_list* list, bool indexed, uint32_t co
       const bool supported_path = ((hash == 0xA49E8882 && capture->passes.size() == 8)
           || (hash == 0x6B42306E && capture->passes.size() == 2));
       if (input_result == S_OK) {
-        if (dlaa_requested.load() && supported_path && capture->scene_projection
+        const bool reconstruct = dlaa_requested.load() && supported_path;
+        const bool generate = IsFrameGenerationEnabled();
+        if ((reconstruct || generate) && capture->scene_projection
             && capture->scene_projection->width == capture->view_width && capture->scene_projection->height == capture->view_height
             && capture->last_attempt != projection_generation) {
           const std::unique_lock lock(reconstruction_mutex);
-          if (reconstruction) {
+          if (reconstruction && reconstruction->output_device) {
             capture->last_attempt = projection_generation;
             NVSDK_NGX_Result ngx = NVSDK_NGX_Result_FAIL_NotInitialized;
-            bool reset = !previous_frame_used_dlaa.load();
+            bool rotation_cut = false;
             const auto& current = capture->scene_camera;
             const auto& previous = capture->previous_camera;
-            if (!reset && current.valid && previous.valid) {
+            if (current.valid && previous.valid) {
               using renodx::utils::dlss::temporal::Dot;
               const float trace = Dot(current.right, previous.right) + Dot(current.up, previous.up)
                                   + Dot(current.forward, previous.forward);
-              reset = trace <= 1.f + 2.f * std::cos(0.35f);
+              rotation_cut = trace <= 1.f + 2.f * std::cos(0.35f);
             }
-            const auto hr = reconstruction->EvaluateFrame(host, scene.Get(), capture->dense_motion.Get(), scene_desc, capture->view_width, capture->view_height,
+            const auto hr = reconstruction->CaptureFrame(host, scene.Get(), capture->dense_motion.Get(), scene_desc, capture->view_width, capture->view_height,
                 {__extract_scene_depth_dx12.data(), __extract_scene_depth_dx12.size()}, requested_preset.load(std::memory_order_relaxed),
                 projection_generation, capture->scene_projection->jitter_pixels_x, capture->scene_projection->jitter_pixels_y,
-                reset, &ngx);
-            if (capture->last_evaluation != std::pair{hr, ngx}) {
+                rotation_cut || !previous_frame_used_dlaa.load(), reconstruct ? &ngx : nullptr);
+            if (generate && reconstruction->captured_frame == projection_generation && current.valid
+                && depth_constants[0] < 0.f && depth_constants[1] > 0.f && depth_constants[1] < 1.f
+                && capture->horizontal_scale > 0.f && capture->vertical_scale > 0.f) {
+              using namespace DirectX;
+              const auto store = [](FXMMATRIX matrix) {
+                XMFLOAT4X4 values;
+                XMStoreFloat4x4(&values, matrix);
+                return std::bit_cast<std::array<float, 16>>(values);
+              };
+              const float sx = capture->horizontal_scale, sy = capture->vertical_scale;
+              const float z = 1.f - depth_constants[1], translation = -depth_constants[0];
+              const XMMATRIX projection(sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, z, 1, 0, 0, translation, 0);
+              // c47-c50 consume (NDC.xy * view depth, view depth, 1). Convert native Z to inverted scene alpha.
+              const auto rows = std::bit_cast<XMFLOAT4X4>(previous_transform);
+              const XMMATRIX invert_z(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, 1, 1);
+              const auto to_previous = XMLoadFloat4x4(&rows) * invert_z;
+              const auto inverse = XMMatrixInverse(nullptr, projection);
+              const auto clip_to_previous = inverse * XMMatrixScaling(sx, sy, 1.f) * to_previous;
+              const auto previous_to_clip = XMMatrixInverse(nullptr, clip_to_previous);
+              const auto& last = capture->temporal;
+              const bool reset = rotation_cut || !last.camera.position_valid || last.frame_index + 1 != projection_generation
+                                 || last.render_width != capture->view_width || last.render_height != capture->view_height;
+              auto& camera = capture->scene_camera;
+              if (!reset) {
+                // The current origin projects to row 3 in previous clip space. Recover its displacement
+                // in the previous view basis, accumulating relative to the last reset, not the CPU projection.
+                const auto prior_inverse = std::bit_cast<XMFLOAT4X4>(last.clip_to_camera_view);
+                XMFLOAT3 delta;
+                XMStoreFloat3(&delta, XMVector4Transform(to_previous.r[3], XMLoadFloat4x4(&prior_inverse)));
+                for (size_t i = 0; i < 3; ++i) {
+                  camera.position[i] = last.camera.position[i] + delta.x * last.camera.right[i]
+                                       + delta.y * last.camera.up[i] + delta.z * last.camera.forward[i];
+                }
+              }
+              camera.position_valid = std::ranges::all_of(camera.position, [](float v) { return std::isfinite(v); });
+              if (camera.position_valid && !XMMatrixIsNaN(previous_to_clip) && !XMMatrixIsInfinite(previous_to_clip)
+                  && !XMMatrixIsNaN(clip_to_previous) && !XMMatrixIsInfinite(clip_to_previous)) {
+                const float near_plane = translation / depth_constants[1];
+                capture->temporal = {
+                    .frame_index = projection_generation, .render_width = capture->view_width, .render_height = capture->view_height,
+                    .camera = camera, .camera_view_to_clip = store(projection), .clip_to_camera_view = store(inverse),
+                    .clip_to_prev_clip = store(clip_to_previous), .prev_clip_to_clip = store(previous_to_clip),
+                    .jitter_offset = {capture->scene_projection->jitter_pixels_x, capture->scene_projection->jitter_pixels_y},
+                    .motion_vector_scale = {1.f / capture->view_width, 1.f / capture->view_height},
+                    .camera_fov = 2.f * std::atan(1.f / sy), .camera_aspect_ratio = sy / sx,
+                    .camera_near = near_plane, .camera_far = near_plane / z,
+                    .camera_matrices_valid = true, .projection_valid = true, .depth_inverted = true,
+                    .camera_motion_included = true, .reset = reset,
+                };
+              }
+            }
+            if (reconstruct && capture->last_evaluation != std::pair{hr, ngx}) {
               capture->last_evaluation = std::pair{hr, ngx};
               renodx::utils::log::i("Hat DLAA: evaluation/copyback hr=", hr, " NGX=", static_cast<unsigned>(ngx), " generation=", projection_generation);
             }
-            if (hr == S_OK && NVSDK_NGX_SUCCEED(ngx)) {
+            if (!reconstruct && FAILED(hr) && capture->last_evaluation != std::pair{hr, ngx}) {
+              capture->last_evaluation = std::pair{hr, ngx};
+              renodx::utils::log::e("Hat FG: temporal capture failed hr=", hr);
+            }
+            if (reconstruct && hr == S_OK && NVSDK_NGX_SUCCEED(ngx)) {
               HRESULT replay = S_OK;
               if (!capture->dof_depth_shader) {
                 replay = host->CreatePixelShader(reinterpret_cast<const DWORD*>(__dof_depth_jitter_compensation.data()), &capture->dof_depth_shader);
@@ -426,7 +508,7 @@ bool OnGeometryDraw(reshade::api::command_list* list, uint32_t count, uint32_t i
       if (FAILED(hr)) renodx::utils::log::e("Hat DLAA: failed to bind final draw vertex stream hr=", hr);
     }
   }
-  if (!dlaa_requested.load()) {
+  if (!dlaa_requested.load() && !IsFrameGenerationEnabled()) {
     uploads = {};
     return false;
   }
@@ -435,7 +517,7 @@ bool OnGeometryDraw(reshade::api::command_list* list, uint32_t count, uint32_t i
 }
 
 bool OnGeometryDrawIndexed(reshade::api::command_list* list, uint32_t count, uint32_t instances, uint32_t first, int32_t base, uint32_t instance) {
-  if (!dlaa_requested.load()) {
+  if (!dlaa_requested.load() && !IsFrameGenerationEnabled()) {
     uploads = {};
     return false;
   }
@@ -568,9 +650,22 @@ bool OnGeometryDrawIndexed(reshade::api::command_list* list, uint32_t count, uin
   return drawn;
 }
 
-void OnReconstructionDeviceCreated(reshade::api::device*, ID3D12Device* device) {
+renodx::mods::streamline::HudlessInput GetHudlessSource() {
+  const std::shared_lock lock(reconstruction_mutex);
+  if (!reconstruction || !reconstruction->pending || !IsFrameGenerationEnabled()) return {};
+  return {.device = reconstruction->output_device,
+          .resource = {reinterpret_cast<uintptr_t>(reconstruction->pending->hudless.Get())}};
+}
+
+void OnReconstructionDeviceCreated(reshade::api::device* output_device, ID3D12Device*) {
   const std::unique_lock lock(reconstruction_mutex);
-  const auto result = reconstruction.emplace().Initialize(device, renodx::utils::path::GetExecutableBasePath().c_str());
+  // A previous backend may still own inputs if its destruction fence failed.
+  if (reconstruction && !reconstruction->TryShutdown()) return;
+  // Keep NGX descriptor heaps and private command lists on the device used by Streamline.
+  const auto result = reconstruction.emplace().Initialize(
+      reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(output_device->get_native())),
+      renodx::utils::path::GetExecutableBasePath().c_str());
+  reconstruction->output_device = output_device;
   reconstruction_available.store(NVSDK_NGX_SUCCEED(result), std::memory_order_relaxed);
   if (NVSDK_NGX_FAILED(result)) {
     renodx::utils::log::e("Hat DLAA: NGX initialization failed: ", static_cast<unsigned int>(result));
@@ -581,12 +676,7 @@ void OnReconstructionDeviceDestroy() {
   const std::unique_lock lock(reconstruction_mutex);
   previous_frame_used_dlaa.store(false);
   reconstruction_available.store(false, std::memory_order_relaxed);
-  if (!reconstruction) return;
-  const auto result = reconstruction->dlaa.Shutdown();
-  if (NVSDK_NGX_FAILED(result)) {
-    renodx::utils::log::e("Hat DLAA: NGX shutdown failed: ", static_cast<unsigned int>(result));
-  }
-  reconstruction.reset();
+  if (reconstruction && reconstruction->TryShutdown()) reconstruction.reset();
 }
 #endif
 
@@ -926,6 +1016,7 @@ const std::unordered_map<std::string, reshade::api::format> UPGRADE_TARGETS = {
 void OnPresetOff() {
 #ifdef _WIN64
   renodx::utils::settings::UpdateSetting("DlaaEnabled", 0.f);
+  renodx::utils::settings::UpdateSetting("DlssFrameGeneration", 0.f);
 #endif
   //   renodx::utils::settings::UpdateSetting("toneMapType", 0.f);
   //   renodx::utils::settings::UpdateSetting("toneMapPeakNits", 203.f);
@@ -954,6 +1045,9 @@ extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX (Generic)";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
+#ifdef _WIN64
+  if (fdw_reason == DLL_PROCESS_DETACH && lpv_reserved != nullptr) return TRUE;
+#endif
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
@@ -1112,6 +1206,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           return value;
         };
         settings.insert(settings.end(), dlaa_settings.begin(), dlaa_settings.end());
+        auto fg_settings = renodx::mods::dlss::CreateFrameGenerationSettings(&fg_request);
+        fg_settings.back()->on_draw = [draw_status = fg_settings.back()->on_draw]() {
+          if (fg_request.IsRequested() && !fg_startup_proxy) {
+            ImGui::TextUnformatted("Frame Generation: Restart required");
+            return false;
+          }
+          return draw_status();
+        };
+        settings.insert(settings.end(), fg_settings.begin(), fg_settings.end());
 #endif
         initialized = true;
       }
@@ -1147,6 +1250,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         capture->view_height = src->bottom;
       } else {
         capture->view_width = capture->view_height = 0;
+      }
+      if (fg_startup_proxy) {
+        const std::unique_lock lock(reconstruction_mutex);
+        if (reconstruction && reconstruction->pending && (reconstruction->pending_temporal.frame_index != projection_generation
+            || !renodx::utils::device_proxy::IsSelectedHostSwapchain(chain))) reconstruction->pending = nullptr;
       }
       hatintime::projection_jitter::SetRenderSize(capture->view_width, capture->view_height);
       capture->passes.clear();
@@ -1186,6 +1294,19 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           if (FAILED(clear)) renodx::utils::log::e("Hat DLAA: failed to clear UP stream hr=", clear);
           capture->final_up_stream = false;
         }
+        if (IsFrameGenerationEnabled()) {
+          const std::unique_lock lock(reconstruction_mutex);
+          if (reconstruction) {
+            reconstruction->pending = nullptr;
+            if (capture->temporal.frame_index == projection_generation) {
+              const auto format = renodx::mods::swapchain::target_format == reshade::api::format::r10g10b10a2_unorm
+                                      ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+              const auto hr = reconstruction->CaptureHudless(host, capture->temporal, shader_injection, format,
+                                                            {__prepare_fg.data(), __prepare_fg.size()});
+              if (FAILED(hr)) renodx::utils::log::e("Hat FG: HUD-less capture failed hr=", hr);
+            }
+          }
+        }
         if (!capture->restore_scene) return;
         capture->used_dlaa_this_frame = true;
         const HRESULT hr = host->SetTexture(0, capture->restore_scene.Get());
@@ -1195,15 +1316,20 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       };
       }
       renodx::utils::state::use_snapshot = true;
-      renodx::mods::swapchain::v2::RequireOutputDevice(reshade::api::device_api::d3d9, reshade::api::device_api::d3d12, false);
+      fg_startup_proxy = fg_request.IsRequested();
+      renodx::mods::swapchain::v2::RequireOutputDevice(reshade::api::device_api::d3d9, reshade::api::device_api::d3d12, fg_startup_proxy);
   } else if (fdw_reason == DLL_PROCESS_DETACH) {
     renodx::utils::device_proxy::UnregisterD3D12DeviceCreatedCallback(OnReconstructionDeviceCreated);
     renodx::utils::device_proxy::UnregisterBeforeDestroyCallback(OnReconstructionDeviceDestroy);
     OnReconstructionDeviceDestroy();
+    if (fg_startup_proxy) {
+      renodx::mods::streamline::UnregisterHudlessSourceCallback(GetHudlessSource);
+      renodx::mods::streamline::Use(fdw_reason);
+    }
   }
   if (fdw_reason == DLL_PROCESS_ATTACH || fdw_reason == DLL_PROCESS_DETACH) {
     hatintime::projection_jitter::Use(fdw_reason, lpv_reserved, {
-        .is_temporal_processing_enabled = +[] { return dlaa_requested.load(); },
+        .is_temporal_processing_enabled = +[] { return dlaa_requested.load() || IsFrameGenerationEnabled(); },
         .is_jitter_enabled = +[] { return dlaa_requested.load() && reconstruction_available.load(std::memory_order_relaxed)
                                          && previous_frame_used_dlaa.load(std::memory_order_relaxed); },
     });
@@ -1221,13 +1347,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       auto& frame = reconstruction->frame;
       if (reinterpret_cast<uintptr_t>(frame.host_device) != device->get_native()) return;
       // D3D9 fires this event before Reset. Release DEFAULT-pool references even for a same-size reset;
-      // the modern allocations remain owned until EvaluateFrame checks the D3D12 fence.
+      // the modern allocations remain owned until CaptureFrame checks the D3D12 fence.
       frame.host_device = nullptr;
       frame.ready.Reset();
       frame.resolved.Reset();
       frame.color.host.Reset();
       frame.motion.host.Reset();
       frame.copyback.host.Reset();
+      reconstruction->pending = nullptr;
+      reconstruction->captured_frame.reset();
       reconstruction->last_resolved_frame.reset();
     });
     event.operator()<reshade::addon_event::destroy_swapchain>(+[](reshade::api::swapchain* chain, bool) {
@@ -1244,6 +1372,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         capture->restore_scene.Reset();
         capture->scene_camera = {};
         capture->previous_camera = {};
+        capture->temporal = {};
         capture->scene_projection.reset();
         capture->saw_scene_shader = false;
         hatintime::projection_jitter::SetRenderSize(0, 0);
@@ -1268,6 +1397,50 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     renodx::utils::device_proxy::RegisterD3D12DeviceCreatedCallback(OnReconstructionDeviceCreated);
     renodx::utils::device_proxy::RegisterBeforeDestroyCallback(OnReconstructionDeviceDestroy);
+    if (fg_startup_proxy) {
+      renodx::mods::streamline::RegisterHudlessSourceCallback(GetHudlessSource);
+      renodx::mods::streamline::Use(fdw_reason, {.frame_generation = {
+          .enabled = true,
+          .host = {.project_id = "fe7504e1-1c36-4db2-b6e7-f4dc77696c91", .engine_version = "UE3-HatInTime",
+                   .log_label = "Hat Streamline", .load_debug_ui = false},
+          .get_frame = [] {
+            const std::unique_lock lock(reconstruction_mutex);
+            renodx::mods::streamline::FrameInput input{.options = fg_request.CopyOptions()};
+            if (!reconstruction || !reconstruction->pending) return input;
+            if (!reconstruction->presenting_queue) {
+              renodx::utils::device_proxy::AccessD3D12Context([](reshade::api::command_queue* queue, ID3D12Device*, ID3D12CommandQueue* execution) {
+                if (queue->get_device() == reconstruction->output_device) reconstruction->presenting_queue = execution;
+              });
+              if (!reconstruction->presenting_queue) return input;
+            }
+            auto& slot = *reconstruction->pending;
+            input.device = reconstruction->output_device;
+            input.temporal = reconstruction->pending_temporal;
+            input.depth = {reinterpret_cast<uintptr_t>(slot.depth.Get())};
+            input.motion_vectors = {reinterpret_cast<uintptr_t>(slot.motion.Get())};
+            input.capture_frame_index = input.temporal.frame_index;
+            input.ready = true;
+            slot.retained_frame = static_cast<uint32_t>(input.temporal.frame_index);
+            return input;
+          },
+          .on_frame_submitted = [](bool, bool, bool retained) {
+            const std::unique_lock lock(reconstruction_mutex);
+            if (!reconstruction || !reconstruction->pending) return;
+            if (!retained) reconstruction->pending->retained_frame.reset();
+            reconstruction->pending = nullptr;
+          },
+          .on_frame_completed = [](const renodx::utils::dlss::frame_generation::InputCompletion& completion) {
+            const std::unique_lock lock(reconstruction_mutex);
+            if (!reconstruction) return;
+            for (auto& slot : reconstruction->slots) {
+              if (slot.retained_frame == completion.frame_index) {
+                slot.completion = completion;
+                break;
+              }
+            }
+          },
+      }});
+    }
   }
 #endif
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
