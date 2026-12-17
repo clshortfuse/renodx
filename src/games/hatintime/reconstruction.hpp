@@ -275,7 +275,7 @@ struct ReconstructionRecording {
   }
 
   [[nodiscard]] HRESULT CaptureHudless(IDirect3DDevice9* host, const renodx::utils::dlss::temporal::FrameState& temporal,
-                                       const ShaderInjectData& injection, DXGI_FORMAT format, D3D12_SHADER_BYTECODE shader) {
+                                       const ShaderInjectData& injection, D3D12_SHADER_BYTECODE shader) {
     if (host != frame.host_device || captured_frame != temporal.frame_index) return S_FALSE;
     captured_frame.reset();
     Slot* selected = nullptr;
@@ -315,8 +315,7 @@ struct ReconstructionRecording {
       hr = device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&fg_pipeline));
       if (FAILED(hr)) return hr;
     }
-    if (!slot.hudless || slot.hudless->GetDesc().Width != frame.width || slot.hudless->GetDesc().Height != frame.height
-        || slot.hudless->GetDesc().Format != format) {
+    if (!slot.hudless || slot.hudless->GetDesc().Width != frame.width || slot.hudless->GetDesc().Height != frame.height) {
       Slot next;
       const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
       auto texture = frame.depth->GetDesc();
@@ -329,7 +328,7 @@ struct ReconstructionRecording {
       if (FAILED(hr)) return hr;
       hr = create(DXGI_FORMAT_R16G16_FLOAT, &next.motion);
       if (FAILED(hr)) return hr;
-      hr = create(format, &next.hudless);
+      hr = create(DXGI_FORMAT_R10G10B10A2_UNORM, &next.hudless);
       if (FAILED(hr)) return hr;
       slot = std::move(next);
     }

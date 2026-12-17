@@ -14,6 +14,7 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../templates/hdr10_output.hpp"
 #include "../../utils/settings.hpp"
 #include "./shared.h"
 #ifdef _WIN64
@@ -38,6 +39,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     __ALL_CUSTOM_SHADERS,
 };
 
+namespace output = renodx::templates::hdr10_output;
 ShaderInjectData shader_injection;
 
 float current_settings_mode = 0;
@@ -703,37 +705,10 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Vanilla", "None", "ACES", "RenoDRT"},
         .is_visible = []() { return current_settings_mode >= 1; },
     },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapPeakNits",
-        .binding = &shader_injection.peak_white_nits,
-        .default_value = 1000.f,
-        .can_reset = false,
-        .label = "Peak Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of peak white in nits",
-        .min = 48.f,
-        .max = 4000.f,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapGameNits",
-        .binding = &shader_injection.diffuse_white_nits,
-        .default_value = 203.f,
-        .label = "Game Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of 100% white in nits",
-        .min = 48.f,
-        .max = 500.f,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapUINits",
-        .binding = &shader_injection.graphics_white_nits,
-        .default_value = 203.f,
-        .label = "UI Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the brightness of UI and HUD elements in nits",
-        .min = 48.f,
-        .max = 500.f,
-    },
+    &output::mode,
+    output::peak.get(),
+    output::game.get(),
+    output::ui.get(),
     new renodx::utils::settings::Setting{
         .key = "GammaCorrection",
         .binding = &shader_injection.gamma_correction,
@@ -984,18 +959,6 @@ renodx::utils::settings::Settings settings = {
         .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
         .is_visible = []() { return current_settings_mode >= 2; },
     },
-    new renodx::utils::settings::Setting{
-        .key = "SwapChainClampColorSpace",
-        .binding = &shader_injection.swap_chain_clamp_color_space,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 2.f,
-        .label = "Clamp Color Space",
-        .section = "Display Output",
-        .labels = {"None", "BT709", "BT2020", "AP1"},
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
-        .parse = [](float value) { return value - 1.f; },
-        .is_visible = []() { return current_settings_mode >= 2; },
-    },
 };
 
 const std::unordered_map<std::string, reshade::api::format> UPGRADE_TARGETS = {
@@ -1063,12 +1026,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
         renodx::mods::swapchain::expected_constant_buffer_index = 13;
         renodx::mods::swapchain::expected_constant_buffer_space = 50;
-        // renodx::mods::swapchain::target_format = reshade::api::format::b8g8r8a8_unorm;
-        // renodx::mods::swapchain::target_color_space = reshade::api::color_space::srgb_nonlinear;
+        renodx::mods::swapchain::SetUseHDR10();
         renodx::mods::swapchain::prevent_full_screen = false;
         renodx::mods::swapchain::force_screen_tearing = false;
         renodx::mods::swapchain::use_resource_cloning = true;
-        renodx::mods::swapchain::set_color_space = false;
         renodx::mods::swapchain::use_device_proxy = true;
         renodx::mods::swapchain::ignored_window_class_names = {
             "SplashScreenClass",
@@ -1132,33 +1093,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           settings.push_back(setting);
         }
 
-        {
-          auto* setting = new renodx::utils::settings::Setting{
-              .key = "SwapChainEncoding",
-              .binding = &shader_injection.swap_chain_encoding,
-              .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-              .default_value = 5.f,
-              .label = "Encoding",
-              .section = "Display Output",
-              .labels = {"None", "SRGB", "2.2", "2.4", "HDR10", "scRGB"},
-              .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
-              .on_change_value = [](float previous, float current) {
-                bool is_hdr10 = current == 4;
-                shader_injection.swap_chain_encoding_color_space = (is_hdr10 ? 1.f : 0.f);
-                // return void
-              },
-              .is_global = true,
-              .is_visible = []() { return current_settings_mode >= 2; },
-          };
-          renodx::utils::settings::LoadSetting(renodx::utils::settings::global_name, setting);
-          bool is_hdr10 = setting->GetValue() == 4;
-          renodx::mods::swapchain::SetUseHDR10(is_hdr10);
-          renodx::mods::swapchain::use_resize_buffer = setting->GetValue() < 4;
-          renodx::mods::swapchain::use_resize_buffer_on_demand = renodx::mods::swapchain::use_resize_buffer;
-          renodx::mods::swapchain::set_color_space = !renodx::mods::swapchain::use_resize_buffer;
-          shader_injection.swap_chain_encoding_color_space = is_hdr10 ? 1.f : 0.f;
-          settings.push_back(setting);
-        }
 
         for (const auto& [key, format] : UPGRADE_TARGETS) {
           auto* setting = new renodx::utils::settings::Setting{
@@ -1299,9 +1233,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           if (reconstruction) {
             reconstruction->pending = nullptr;
             if (capture->temporal.frame_index == projection_generation) {
-              const auto format = renodx::mods::swapchain::target_format == reshade::api::format::r10g10b10a2_unorm
-                                      ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
-              const auto hr = reconstruction->CaptureHudless(host, capture->temporal, shader_injection, format,
+              const auto hr = reconstruction->CaptureHudless(host, capture->temporal, shader_injection,
                                                             {__prepare_fg.data(), __prepare_fg.size()});
               if (FAILED(hr)) renodx::utils::log::e("Hat FG: HUD-less capture failed hr=", hr);
             }
@@ -1392,6 +1324,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     event.operator()<reshade::addon_event::present>(end_frame);
   }
 #endif
+  output::Use<shader_injection, reshade::api::device_api::d3d9>(fdw_reason);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
 #ifdef _WIN64
   if (fdw_reason == DLL_PROCESS_ATTACH) {

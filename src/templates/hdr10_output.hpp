@@ -70,8 +70,8 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   }
 }
 
-/// Call after settings load and before swapchain::Use for a D3D11 game with RGB10A2 output.
-template <auto& injection>
+/// Call after settings load and before swapchain::Use. Synchronize on the host, not the output proxy.
+template <auto& injection, reshade::api::device_api host_api = reshade::api::device_api::d3d11>
 static void Use(DWORD reason) {
   // Apply between frames so the scene, HUD-less capture and final proxy use one preset.
   static constexpr auto sync = [] {
@@ -91,7 +91,7 @@ static void Use(DWORD reason) {
     injection.graphics_white_nits = (hdr ? snapshot.graphics_white_nits : 1.f);
   };
   constexpr auto on_finish_present = +[](reshade::api::command_queue* queue, reshade::api::swapchain*) {
-    if (queue->get_device()->get_api() == reshade::api::device_api::d3d11) {
+    if (queue->get_device()->get_api() == host_api) {
       sync();
     }
   };

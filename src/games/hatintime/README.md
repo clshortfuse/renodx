@@ -11,6 +11,11 @@ DLAA is Off by default. On supported NVIDIA hardware, switch **NVIDIA DLAA**
 on or off in gameplay without restarting. Reconstruction runs at the active
 render resolution; it does not enable upscaling or frame generation.
 
+**Output Mode** switches between SDR and HDR10 (default) independently of
+DLAA and Frame Generation. Both modes use RGB10A2. The final proxy and
+HUD-less image use the same output preset. The legacy `SwapChainEncoding`
+setting is no longer used.
+
 ## Checking Frame Generation in gameplay
 
 Frame Generation is separate and defaults to Off. With compatible NVIDIA

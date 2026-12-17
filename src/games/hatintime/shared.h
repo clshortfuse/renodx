@@ -30,9 +30,6 @@
 // #define RENODX_SWAP_CHAIN_CUSTOM_COLOR_SPACE   COLOR_SPACE_CUSTOM_BT709D65
 // #define RENODX_SWAP_CHAIN_SCALING_NITS         RENODX_GRAPHICS_WHITE_NITS
 // #define RENODX_SWAP_CHAIN_CLAMP_NITS           RENODX_PEAK_WHITE_NITS
-// #define RENODX_SWAP_CHAIN_CLAMP_COLOR_SPACE    color::convert::COLOR_SPACE_UNKNOWN
-// #define RENODX_SWAP_CHAIN_ENCODING             ENCODING_SCRGB
-// #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE color::convert::COLOR_SPACE_BT709
 
 // Must be 32bit aligned
 // Should be 4x32
@@ -69,22 +66,14 @@ struct ShaderInjectData {
 
   float swap_chain_decoding;
   float swap_chain_gamma_correction;
-  //  float swap_chain_decoding_color_space;
   float swap_chain_custom_color_space;
-  // float swap_chain_scaling_nits;
-  // float swap_chain_clamp_nits;
-  float swap_chain_clamp_color_space;
-
-  float swap_chain_encoding;
-  float swap_chain_encoding_color_space;
-  float padding1;
-  float padding2;
+  float swap_chain_output_preset;
 };
 
 #ifndef __cplusplus
 #if (__SHADER_TARGET_MAJOR == 3)
 
-float4 shader_injection[8] : register(c50);
+float4 shader_injection[7] : register(c50);
 
 #define RENODX_PEAK_WHITE_NITS               shader_injection[0][0]
 #define RENODX_DIFFUSE_WHITE_NITS            shader_injection[0][1]
@@ -112,10 +101,8 @@ float4 shader_injection[8] : register(c50);
 #define RENODX_INTERMEDIATE_COLOR_SPACE        shader_injection[5][3]
 #define RENODX_SWAP_CHAIN_DECODING             shader_injection[6][0]
 #define RENODX_SWAP_CHAIN_GAMMA_CORRECTION     shader_injection[6][1]
-#define RENODX_SWAP_CHAIN_CLAMP_COLOR_SPACE    shader_injection[6][2]
-#define RENODX_SWAP_CHAIN_CUSTOM_COLOR_SPACE   shader_injection[6][3]
-#define RENODX_SWAP_CHAIN_ENCODING             shader_injection[7][0]
-#define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE shader_injection[7][1]
+#define RENODX_SWAP_CHAIN_CUSTOM_COLOR_SPACE   shader_injection[6][2]
+#define RENODX_SWAP_CHAIN_OUTPUT_PRESET        shader_injection[6][3]
 
 #define RENODX_RENO_DRT_TONE_MAP_METHOD renodx::tonemap::renodrt::config::tone_map_method::REINHARD
 #else
@@ -157,9 +144,7 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_SWAP_CHAIN_CUSTOM_COLOR_SPACE   shader_injection.swap_chain_custom_color_space
 // #define RENODX_SWAP_CHAIN_SCALING_NITS         shader_injection.swap_chain_scaling_nits
 // #define RENODX_SWAP_CHAIN_CLAMP_NITS           shader_injection.swap_chain_clamp_nits
-#define RENODX_SWAP_CHAIN_CLAMP_COLOR_SPACE    shader_injection.swap_chain_clamp_color_space
-#define RENODX_SWAP_CHAIN_ENCODING             shader_injection.swap_chain_encoding
-#define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE shader_injection.swap_chain_encoding_color_space
+#define RENODX_SWAP_CHAIN_OUTPUT_PRESET        shader_injection.swap_chain_output_preset
 #define RENODX_RENO_DRT_TONE_MAP_METHOD        renodx::tonemap::renodrt::config::tone_map_method::REINHARD
 
 #endif
