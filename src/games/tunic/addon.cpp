@@ -62,7 +62,9 @@ void ResetReconstruction() {
 }
 
 renodx::mods::dlss::frame_generation::D3D11Capture GetFrameCapture() {
-  if (!IsFrameGenerationEnabled() || !previous_fg_frame || fg_temporal.frame_index != previous_fg_frame) return {};
+  // The proxy may resolve before OnPresent advances the camera history.
+  if (!IsFrameGenerationEnabled() || !fg_temporal.frame_index || captured_depth.FrameIndex() != fg_temporal.frame_index
+      || motion_capture_frame != fg_temporal.frame_index) return {};
   return renodx::mods::dlss::unity_frame_capture::CopyCapture({
       .depth = captured_depth.View(),
       .motion = captured_motion.View(),
@@ -591,6 +593,7 @@ void OnPresetOff() {
 }
 
 HHOOK camera_install_hook = nullptr;
+std::atomic_bool camera_installed = false;
 
 LRESULT CALLBACK OnCameraThreadMessage(int code, WPARAM wparam, LPARAM lparam) {
   static std::atomic_flag installing_or_finished = ATOMIC_FLAG_INIT;
@@ -600,6 +603,8 @@ LRESULT CALLBACK OnCameraThreadMessage(int code, WPARAM wparam, LPARAM lparam) {
       if (renodx::utils::unity::InstallMainCameraMotionControl(IsTemporalRequested)
           == renodx::utils::unity::CameraControlState::WAITING_FOR_CAMERA) {
         installing_or_finished.clear();
+      } else {
+        camera_installed = true;
       }
     } catch (const std::exception& error) {
       reshade::log::message(reshade::log::level::error, error.what());
@@ -635,11 +640,14 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
     const DWORD thread = GetWindowThreadProcessId(static_cast<HWND>(swapchain->get_hwnd()), &process);
     if (thread != 0 && process == GetCurrentProcessId()) {
       camera_host = swapchain;
-      camera_install_hook = SetWindowsHookExW(WH_CALLWNDPROC, OnCameraThreadMessage, nullptr, thread);
-      if (!camera_install_hook) reshade::log::message(reshade::log::level::error, "Tunic: could not schedule camera installation on the window thread.");
+      if (!camera_installed) {
+        camera_install_hook = SetWindowsHookExW(WH_CALLWNDPROC, OnCameraThreadMessage, nullptr, thread);
+        if (!camera_install_hook) reshade::log::message(reshade::log::level::error, "Tunic: could not schedule camera installation on the window thread.");
+      }
     }
   }
   if (swapchain != camera_host) return;
+  if (camera_install_hook && camera_installed && UnhookWindowsHookEx(camera_install_hook)) camera_install_hook = nullptr;
   renodx::mods::dlss::unity_frame_capture::Publish(temporal_frame_index);
   const auto& scene = renodx::mods::dlss::unity_frame_capture::capture;
   if (IsFrameGenerationEnabled() && scene.valid && scene.device == swapchain->get_device()
