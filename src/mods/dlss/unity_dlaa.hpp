@@ -5,13 +5,18 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <utility>
 
 #include <d3d11.h>
 
+#include "../../utils/dlss/capture.hpp"
+#include "../../utils/dlss/debug.hpp"
 #include "../../utils/dlss/nvngx_host.hpp"
 #include "../../utils/dlss/temporal.hpp"
 #include "../../utils/log.hpp"
@@ -44,8 +49,55 @@ class UnityDlaa {
     return request.load() == Request::ON && evaluated_frame == frame_index;
   }
 
+  /// Publish at present, independently of the optional HUD-less scene capture.
+  void PublishDiagnostics(reshade::api::device* device, uint64_t frame, const utils::dlss::capture::D3D11Texture& depth,
+                          const utils::dlss::capture::D3D11Texture& motion, const frame_generation::Settings& fg,
+                          const utils::dlss::capture::D3D11Texture* color = nullptr) {
+    namespace debug = utils::dlss::debug;
+    if (!provider) {
+      provider = debug::RegisterTaggedResourceProvider(device, "unity-temporal-inputs");
+      if (!provider) {
+        utils::log::e("Unity: could not register temporal diagnostics.");
+        return;
+      }
+    }
+    std::array<debug::TaggedResource, 3> inputs;
+    size_t count = 0;
+    const auto current = [device, frame](const utils::dlss::capture::D3D11Texture& texture) {
+      return texture.OwnsDevice(device) && texture.FrameIndex() == frame;
+    };
+    if (current(depth)) inputs[count++] = {debug::Tag::DEPTH, depth.Resource(), frame, "Scene depth"};
+    if (current(motion)) inputs[count++] = {debug::Tag::MOTION, motion.Resource(), frame, "Motion vectors"};
+    if (color != nullptr && current(*color)) inputs[count++] = {debug::Tag::INPUT_COLOR, color->Resource(), frame, "Scene color"};
+
+    const auto status = streamline::CopyFrameGenerationStatus();
+    debug::ReconstructionStatus snapshot{
+        .frame_index = frame,
+        .dlaa_requested = IsRequested(),
+        .dlaa_copy_recorded = evaluated_frame == frame,
+        .fg_requested = fg.IsRequested(),
+        .fg_frame_index = status.frame_index,
+        .fg_reason = utils::cross_addon::string(status.reason),
+    };
+    switch (status.state) {
+      case streamline::FrameGenerationState::OFF: snapshot.fg_state = "Off"; break;
+      case streamline::FrameGenerationState::PAUSED: snapshot.fg_state = "Paused"; break;
+      case streamline::FrameGenerationState::READY: snapshot.fg_state = "Ready"; break;
+      case streamline::FrameGenerationState::ACTIVE: snapshot.fg_state = "Active"; break;
+      case streamline::FrameGenerationState::FAILED: snapshot.fg_state = "Failed"; break;
+    }
+    if (!debug::PublishTaggedResources(*provider, std::span(inputs).first(count), std::move(snapshot))) {
+      utils::log::e("Unity: temporal diagnostic provider expired.");
+      provider.reset();
+    }
+  }
+
   /// Release before Streamline proxy destruction as well as device teardown.
   void ResetDevice() {
+    if (provider) {
+      utils::dlss::debug::UnregisterTaggedResourceProvider(*provider);
+      provider.reset();
+    }
     evaluated_frame.reset();
     reconstruction.Reset();
   }
@@ -99,6 +151,7 @@ class UnityDlaa {
   enum class Request : uint8_t { OFF, RESET, ON };
   std::atomic<Request> request{Request::OFF};
   std::optional<uint64_t> evaluated_frame;
+  std::optional<utils::dlss::debug::TaggedResourceProviderHandle> provider;
   utils::dlss::nvngx_host::D3D11Reconstruction reconstruction{/*invert_indicator_y=*/true};
 };
 

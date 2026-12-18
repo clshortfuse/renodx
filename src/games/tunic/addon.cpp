@@ -649,6 +649,7 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
   if (swapchain != camera_host) return;
   if (camera_install_hook && camera_installed && UnhookWindowsHookEx(camera_install_hook)) camera_install_hook = nullptr;
   renodx::mods::dlss::unity_frame_capture::Publish(temporal_frame_index);
+  dlaa.PublishDiagnostics(swapchain->get_device(), temporal_frame_index, captured_depth, captured_motion, fg_request);
   const auto& scene = renodx::mods::dlss::unity_frame_capture::capture;
   if (IsFrameGenerationEnabled() && scene.valid && scene.device == swapchain->get_device()
       && fg_temporal.frame_index == temporal_frame_index && captured_depth.FrameIndex() == temporal_frame_index

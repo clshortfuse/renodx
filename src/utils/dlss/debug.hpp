@@ -24,7 +24,17 @@
 
 namespace renodx::utils::dlss::debug {
 
-enum class Tag : uint8_t { INPUT_COLOR = 2, UI_COVERAGE = 128 };
+enum class Tag : uint8_t { INPUT_COLOR = 2, MOTION = 8, DEPTH = 64, UI_COVERAGE = 128 };
+
+struct ReconstructionStatus {
+  uint64_t frame_index = 0;
+  bool dlaa_requested = false;
+  bool dlaa_copy_recorded = false;
+  bool fg_requested = false;
+  uint64_t fg_frame_index = 0;
+  cross_addon::string fg_state;
+  cross_addon::string fg_reason;
+};
 
 // Resource handles identify a publication; reading one does not retain the GPU resource.
 struct TaggedResource {
@@ -43,6 +53,7 @@ struct TaggedResourceProviderSnapshot {
   std::string key;
   uint64_t publication_sequence;
   std::vector<TaggedResource> resources;
+  std::optional<ReconstructionStatus> status;
 };
 
 namespace internal {
@@ -52,9 +63,10 @@ struct StoredProvider {
   uint64_t generation;
   uint64_t publication_sequence = 0;
   cross_addon::vector<TaggedResource> resources;
+  std::optional<ReconstructionStatus> status;
 };
 
-struct __declspec(uuid("3002f9ec-eee6-4134-bfa3-4be1a2b6bffe")) TaggedRegistry {
+struct __declspec(uuid("6d68b8c5-67b3-4297-a642-d23dbe477b41")) TaggedRegistry {
   cross_addon::parallel_flat_hash_map<std::pair<uintptr_t, uint64_t>, StoredProvider, std::shared_mutex> providers;
   std::atomic_uint64_t next_generation = 1;
 };
@@ -93,16 +105,22 @@ inline void UnregisterTaggedResourceProvider(const TaggedResourceProviderHandle&
   });
 }
 
-[[nodiscard]] inline bool PublishTaggedResources(const TaggedResourceProviderHandle& handle, std::span<const TaggedResource> resources) {
+[[nodiscard]] inline bool PublishTaggedResources(const TaggedResourceProviderHandle& handle, std::span<const TaggedResource> resources,
+                                                  const std::optional<ReconstructionStatus>& status) {
   bool published = false;
   internal::tagged_resource_shared.data->providers.modify_if(handle.device_provider_id, [&](auto& entry) {
     auto& provider = entry.second;
     if (provider.generation != handle.generation) return;
     provider.resources.assign(resources.begin(), resources.end());
+    provider.status = status;
     ++provider.publication_sequence;
     published = true;
   });
   return published;
+}
+
+[[nodiscard]] inline bool PublishTaggedResources(const TaggedResourceProviderHandle& handle, std::span<const TaggedResource> resources) {
+  return PublishTaggedResources(handle, resources, std::nullopt);
 }
 
 [[nodiscard]] inline std::vector<TaggedResourceProviderSnapshot> GetTaggedResourceProviders(reshade::api::device* device) {
@@ -114,7 +132,8 @@ inline void UnregisterTaggedResourceProvider(const TaggedResourceProviderHandle&
     if (device_provider_id.first != reinterpret_cast<uintptr_t>(device)) return;
     snapshots.push_back({.key = std::string(provider.key),
                          .publication_sequence = provider.publication_sequence,
-                         .resources = {provider.resources.begin(), provider.resources.end()}});
+                         .resources = {provider.resources.begin(), provider.resources.end()},
+                         .status = provider.status});
   });
   std::ranges::sort(snapshots, {}, &TaggedResourceProviderSnapshot::key);
   return snapshots;

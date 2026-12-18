@@ -4238,6 +4238,18 @@ void RegisterDevkitMcpTools(renodx::utils::mcp::Server& server) {
                                  {"resourceHandle", FormatHandle(resource.resource.handle)}, {"frameIndex", resource.frame_index}});
           }
           entries.push_back({{"key", provider.key}, {"publicationSequence", provider.publication_sequence}, {"resources", std::move(resources)}});
+          if (provider.status) {
+            const auto& status = *provider.status;
+            entries.back()["status"] = {
+                {"frameIndex", status.frame_index},
+                {"dlaaRequested", status.dlaa_requested},
+                {"dlaaCopyRecorded", status.dlaa_copy_recorded},
+                {"frameGenerationRequested", status.fg_requested},
+                {"frameGenerationFrameIndex", status.fg_frame_index},
+                {"frameGenerationState", std::string(status.fg_state)},
+                {"frameGenerationReason", std::string(status.fg_reason)},
+            };
+          }
         }
         return {.text = "Read reconstruction inputs for the selected device.",
                 .structured_content = {{"deviceIndex", index}, {"taggedResourceProviders", std::move(entries)}}};

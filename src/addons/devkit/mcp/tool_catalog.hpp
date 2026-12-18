@@ -69,7 +69,7 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         "devkit_get_reconstruction_debug",
         {
             .title = "Get Reconstruction Debug",
-            .description = "List the reconstruction input resources published for the selected device.",
+            .description = "List published reconstruction inputs and optional DLAA and frame generation status for the selected device.",
             .input_schema = {.properties = {{"deviceIndex", {.types = {"integer"}, .minimum = 0}}}},
             .annotations = {.read_only_hint = true},
         },

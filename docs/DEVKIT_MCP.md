@@ -70,6 +70,10 @@ The exact MCP schema can evolve, but the current workflow is built around these 
 
 The handles identify resources at publication time. Reading them does not retain a texture or prove SDK evaluation.
 
+The `unity-temporal-inputs` provider lists current-device, current-frame snapshots independently: scene depth (64), motion vectors (8), and scene color (2) where captured. Missing entries are not reused from older frames. `unity-fg-inputs` separately reports the HUD-less scene and optional UI coverage (128).
+
+When a provider includes `status`, compare `dlaaRequested` with `dlaaCopyRecorded` at `frameIndex`. A recorded copy means evaluation succeeded and the copy back to the scene was issued, not that GPU execution or presentation finished. `frameGenerationRequested` is the setting. `frameGenerationState` (Off, Paused, Ready, Active or Failed) and `frameGenerationReason` sample the shared runtime status at `frameGenerationFrameIndex`, which can differ from the capture frame because presentation is asynchronous. Only Active indicates measured generation. Rebuild DevKit and publishing addons together after a registry ABI change.
+
 Use `devkit_get_snapshot_graph` for a Mermaid overview of the capture. To follow one resource, pass its resource handle to `devkit_get_resource_history`, then use a returned draw index with `devkit_get_draw`. A captured binding is not proof that a shader accessed a pixel. See the [snapshot tool reference](../src/addons/devkit/mcp/README.md) for graph filters and history pagination.
 
 `commandListNodes` counts distinct recordings, not distinct command-list handles. If a list is reset and recorded again, the graph shows two nodes with the same handle but different `commandListRecordingId` values. A recording-to-draw edge means the draw was recorded, not necessarily submitted. A draw with no known recording still appears without that edge.
