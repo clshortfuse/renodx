@@ -42,6 +42,7 @@ const std::unordered_map<std::string, float> kVanillaValues = {
     {"ColorGradeContrast", 50.f},
     {"ColorGradeSaturation", 50.f},
     {"HighlightColor", 0.f},
+    {"ColorExpansion", 0.f},
 };
 
 renodx::utils::settings::Settings settings = {
@@ -154,6 +155,19 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
         .parse = [](float value) { return value * 0.01f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ColorExpansion",
+        .binding = &shader_injection.tone_map_blowout,
+        .default_value = 50.f,
+        .label = "Color Expansion",
+        .section = "Color Grading",
+        .tooltip = "Pushes strongly saturated colours (blood, herbs, coloured lights) further into the TV's wider\n"
+                   "colour range. Greys and near-grey tones barely change; coloured HUD parts change too.\n"
+                   "0 = the game's colours, default 50.",
+        .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .parse = [](float value) { return value * 0.03f; },
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,

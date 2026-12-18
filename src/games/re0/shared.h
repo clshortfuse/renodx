@@ -78,6 +78,24 @@ cbuffer shader_injection : register(b13) {
 
 #include "../../shaders/renodx.hlsl"
 
+// Color Expansion, applied in the swap chain pass on linear BT.709 output: reads the colour as BT.2020
+// coordinates, which pushes saturated colours outward (greys stay grey), at the same luminance, weighted by
+// saturation (full from 50%) so near-grey tones barely move. Earlier in the frame the game's own passes would drop
+// the negative BT.709 values this creates.
+float3 ExpandColor(float3 color, float amount) {
+  float peak = max(color.r, max(color.g, color.b));
+  if (amount <= 0.f || peak <= 1e-6f) return color;
+  float saturation = saturate((peak - min(color.r, min(color.g, color.b))) / peak);
+  float3 wide = renodx::color::bt709::from::BT2020(color);
+  const float3 kWeights = float3(0.2126f, 0.7152f, 0.0722f);
+  float y = dot(color, kWeights);
+  float y_wide = dot(wide, kWeights);
+  if (y_wide > 1e-6f) wide *= y / y_wide;
+  // amount above 1 pushes past the BT.2020-coordinates colour; clamp to what an HDR display can show
+  float3 expanded = lerp(color, wide, amount * saturate(saturation * 2.f));
+  return renodx::color::bt709::clamp::BT2020(expanded);
+}
+
 #endif
 
 #endif  // SRC_GAMES_RE0_SHARED_H_
