@@ -230,7 +230,6 @@ inline void AfterCopy(reshade::api::command_list* commands) {
   state.composition.Begin(commands, state.frame);
   state.valid = true;
   state.active = true;
-  state.invalid_reason = "valid";
 }
 
 // Unity versions that render UI directly into the post-tonemap target do not
@@ -255,7 +254,10 @@ inline void Publish(uint64_t frame) {
   state.awaiting_copy = false;
   state.starting_ui = false;
   state.active = false;
-  state.valid = state.valid && state.frame == frame;
+  if (state.valid && state.frame != frame) {
+    state.valid = false;
+    state.invalid_reason = "Waiting for scene capture";
+  }
   if (!state.provider) return;
   const std::array resources = {
       utils::dlss::debug::TaggedResource{
