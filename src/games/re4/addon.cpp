@@ -43,6 +43,7 @@ const std::unordered_map<std::string, float> kVanillaValues = {
     {"ColorGradeShadows", 50.f},
     {"ColorGradeContrast", 50.f},
     {"ColorGradeSaturation", 50.f},
+    {"ColorExpansion", 0.f},
 };
 
 renodx::utils::settings::Settings settings = {
@@ -153,6 +154,19 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Lets lit surfaces go brighter than SDR white (the scene shaders clamp them in vanilla).\n"
                    "Takes effect after a game restart.",
 
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ColorExpansion",
+        .binding = &shader_injection.tone_map_blowout,
+        .default_value = 40.f,
+        .label = "Color Expansion",
+        .section = "Color Grading",
+        .tooltip = "Pushes strongly saturated colours further into the TV's wider colour range.\n"
+                   "Greys and near-grey tones barely change; coloured HUD parts change too.\n"
+                   "0 = the game's colours, default 40.",
+        .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .parse = [](float value) { return value * 0.03f; },
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
