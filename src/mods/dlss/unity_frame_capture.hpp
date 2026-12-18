@@ -17,7 +17,9 @@
 #include <wrl/client.h>
 
 #include "../../utils/command_action.hpp"
+#include "../../utils/dlss/capture.hpp"
 #include "../../utils/dlss/debug.hpp"
+#include "../../utils/state.hpp"
 #include "../streamline.hpp"
 #include "./frame_generation_d3d11.hpp"
 
@@ -28,14 +30,15 @@ namespace renodx::mods::dlss::unity_frame_capture {
 struct Capture {
   reshade::api::device* device = nullptr;
   std::optional<utils::dlss::debug::TaggedResourceProviderHandle> provider;
-  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> hudless;
-  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> hudless_srv;
-  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> alpha_srv;
+  reshade::api::command_list* commands = nullptr;
+  reshade::api::resource hudless = {};
+  reshade::api::resource_view hudless_srv = {};
+  reshade::api::resource_view alpha_srv = {};
+  reshade::api::format view_format = reshade::api::format::unknown;
   streamline::UIComposition composition;
   Microsoft::WRL::ComPtr<ID3D11Resource> glow_source;
   Microsoft::WRL::ComPtr<ID3D11Resource> ui_target;
-  D3D11_TEXTURE2D_DESC desc = {};
+  reshade::api::resource_desc desc = {};
   uint64_t frame = 0;
   bool awaiting_copy = false;
   bool starting_ui = false;
@@ -51,13 +54,13 @@ static Capture capture;
   if (capture.failed || !capture.valid) {
     frame.failed = capture.failed;
     frame.waiting_reason = capture.invalid_reason;
-  } else if (capture.frame != frame.temporal.frame_index || capture.desc.Width != frame.temporal.render_width
-             || capture.desc.Height != frame.temporal.render_height || !frame.depth.handle || !frame.motion.handle) {
+  } else if (capture.frame != frame.temporal.frame_index || capture.desc.texture.width != frame.temporal.render_width
+             || capture.desc.texture.height != frame.temporal.render_height || !frame.depth.handle || !frame.motion.handle) {
     frame.waiting_reason = "Waiting for matching depth and motion";
   } else {
-    frame.commands = capture.composition.command_list;
-    frame.hudless = {reinterpret_cast<uintptr_t>(capture.hudless_srv.Get())};
-    frame.coverage = {reinterpret_cast<uintptr_t>(capture.alpha_srv.Get())};
+    frame.commands = capture.commands;
+    frame.hudless = capture.hudless_srv;
+    frame.coverage = capture.alpha_srv;
   }
   return frame;
 }
@@ -106,7 +109,7 @@ inline auto observe_ui = []<typename Context>(Context& command)
 {
   renodx::utils::command_action::CallbackResult<Context> result;
   if (capture.active && !command.IsDispatch()
-      && command.cmd_list->get_native() == reinterpret_cast<uintptr_t>(capture.context.Get())) {
+      && command.cmd_list == capture.commands) {
     result.post_callback = [](Context& draw, const void*) {
       if (!capture.active) return;
       capture.composition.Replay(&draw, {reinterpret_cast<uintptr_t>(capture.ui_target.Get())});
@@ -119,8 +122,27 @@ inline auto observe_ui = []<typename Context>(Context& command)
   return result;
 };
 
+namespace internal {
+inline void ReleaseTargets(Capture* state) {
+  if (state->alpha_srv.handle) {
+    state->device->destroy_resource_view(state->alpha_srv);
+    state->alpha_srv = {};
+  }
+  state->composition.Destroy();
+  if (state->hudless_srv.handle) {
+    state->device->destroy_resource_view(state->hudless_srv);
+    state->hudless_srv = {};
+  }
+  if (state->hudless.handle) {
+    state->device->destroy_resource(state->hudless);
+    state->hudless = {};
+  }
+}
+}  // namespace internal
+
 inline void CaptureGlow(reshade::api::command_list* commands, uint64_t frame) {
   auto& state = capture;
+  state.invalid_reason = "Scene capture incomplete";
   if (state.failed || commands->get_device()->get_api() != reshade::api::device_api::d3d11) return;
   if (state.device != nullptr && state.device != commands->get_device()) return;
   if (state.device == nullptr) {
@@ -130,51 +152,35 @@ inline void CaptureGlow(reshade::api::command_list* commands, uint64_t frame) {
       reshade::log::message(reshade::log::level::error, "Unity FG: could not register diagnostic resources.");
     }
   }
-  state.invalid_reason = "Scene capture incomplete";
   state.active = false;
   state.valid = false;
   state.awaiting_copy = false;
   state.starting_ui = false;
-  state.context = reinterpret_cast<ID3D11DeviceContext*>(commands->get_native());
-  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
-  state.context->OMGetRenderTargets(1, &rtv, nullptr);
-  if (rtv == nullptr) return;
-  rtv->GetResource(state.glow_source.ReleaseAndGetAddressOf());
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> source;
-  if (FAILED(state.glow_source.As(&source))) return;
-  D3D11_TEXTURE2D_DESC desc;
-  source->GetDesc(&desc);
-  if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1) return;
-  if (state.hudless == nullptr || state.desc.Width != desc.Width || state.desc.Height != desc.Height || state.desc.Format != desc.Format) {
-    state.hudless.Reset();
-    state.hudless_srv.Reset();
-    state.alpha_srv.Reset();
-    state.composition.Destroy();
-    Microsoft::WRL::ComPtr<ID3D11Device> device;
-    state.context->GetDevice(&device);
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    desc.CPUAccessFlags = 0;
-    desc.MiscFlags = 0;
-    D3D11_RENDER_TARGET_VIEW_DESC source_view;
-    rtv->GetDesc(&source_view);
-    const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {
-        .Format = source_view.Format,
-        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-        .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1},
-    };
-    if (FAILED(device->CreateTexture2D(&desc, nullptr, &state.hudless))
-        || FAILED(device->CreateShaderResourceView(state.hudless.Get(), &srv_desc, &state.hudless_srv))) {
-      throw std::runtime_error("Unity FG: could not allocate HUD-less capture resources.");
-    }
-    if (!state.composition.Initialize(state.device, desc.Width, desc.Height)) {
-      throw std::runtime_error("Unity FG: shared UI composition initialization failed.");
-    }
-    auto* accumulation = reinterpret_cast<ID3D11Texture2D*>(static_cast<uintptr_t>(state.composition.accumulation.handle));
-    if (FAILED(device->CreateShaderResourceView(accumulation, nullptr, &state.alpha_srv))) {
-      throw std::runtime_error("Unity FG: shared UI coverage transport view creation failed.");
+  state.commands = commands;
+  auto* device = state.device;
+  const auto rtv = utils::state::GetRenderTarget(commands, 0u);
+  if (!rtv.handle) return;
+  const auto source = device->get_resource_from_view(rtv);
+  const auto desc = device->get_resource_desc(source);
+  const auto& texture = desc.texture;
+  if (desc.type != reshade::api::resource_type::texture_2d || texture.samples != 1u
+      || texture.depth_or_layers != 1u || texture.levels != 1u) return;
+  // Retain the actual resource identity across Unity's intermediate blits.
+  state.glow_source = reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(source.handle));
+  const auto view_format = device->get_resource_view_desc(rtv).format;
+  if (!state.hudless.handle || state.desc.texture.width != texture.width || state.desc.texture.height != texture.height
+      || state.desc.texture.format != texture.format || state.view_format != view_format) {
+    internal::ReleaseTargets(&state);
+    using namespace reshade::api;
+    utils::dlss::capture::CreateSnapshot(device, desc, view_format, &state.hudless, &state.hudless_srv);
+    if (!state.composition.Initialize(device, texture.width, texture.height)
+        || !device->create_resource_view(state.composition.accumulation, resource_usage::shader_resource,
+                                         resource_view_desc(format::r8g8b8a8_unorm), &state.alpha_srv)) {
+      internal::ReleaseTargets(&state);
+      throw std::runtime_error("Unity FG: could not allocate HUD-less snapshot and UI coverage views.");
     }
     state.desc = desc;
+    state.view_format = view_format;
   }
   state.frame = frame;
   state.awaiting_copy = true;
@@ -184,16 +190,13 @@ inline void CaptureGlow(reshade::api::command_list* commands, uint64_t frame) {
 inline void BeforeCopy(reshade::api::command_list* commands, uint64_t frame) {
   auto& state = capture;
   state.starting_ui = false;
-  if (state.context == nullptr || state.frame != frame
-      || commands->get_native() != reinterpret_cast<uintptr_t>(state.context.Get())) return;
-  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
-  state.context->PSGetShaderResources(0, 1, &srv);
-  Microsoft::WRL::ComPtr<ID3D11Resource> source;
-  if (srv != nullptr) {
-    srv->GetResource(&source);
-  }
-  state.starting_ui = state.awaiting_copy && source.Get() == state.glow_source.Get();
-  if (state.active && source.Get() == state.ui_target.Get()) {
+  if (state.commands != commands || state.frame != frame) return;
+  const auto srv = utils::state::GetBoundResourceView(commands, reshade::api::shader_stage::pixel,
+                                                      reshade::api::descriptor_type::shader_resource_view, 0u);
+  if (!srv.handle) return;
+  const auto source = state.device->get_resource_from_view(srv);
+  state.starting_ui = state.awaiting_copy && source.handle == reinterpret_cast<uintptr_t>(state.glow_source.Get());
+  if (state.active && source.handle == reinterpret_cast<uintptr_t>(state.ui_target.Get())) {
     // Unity can copy the scene through several full-size temporaries before
     // any UI geometry. Follow those copies; only a copy after observed UI
     // closes the window. Never mistake the first intermediate for UI output.
@@ -202,19 +205,39 @@ inline void BeforeCopy(reshade::api::command_list* commands, uint64_t frame) {
   }
 }
 
-namespace internal {
-inline void BeginUI(reshade::api::command_list* commands) {
+inline void AfterCopy(reshade::api::command_list* commands) {
   auto& state = capture;
+  if (!state.starting_ui || commands != state.commands) return;
+  state.starting_ui = false;
   state.awaiting_copy = false;
-  state.context->CopyResource(state.hudless.Get(), state.ui_target.Get());
+  state.valid = false;
+  state.invalid_reason = "Waiting for a compatible UI target";
+  const auto rtv = utils::state::GetRenderTarget(commands, 0u);
+  if (!rtv.handle) return;
+  const auto target = state.device->get_resource_from_view(rtv);
+  const auto desc = state.device->get_resource_desc(target);
+  const auto& texture = desc.texture;
+  const auto& scene = state.desc.texture;
+  using reshade::api::format;
+  const bool compatible_format = texture.format == scene.format
+                                 || ((texture.format == format::r16g16b16a16_float || texture.format == format::r16g16b16a16_typeless)
+                                     && (scene.format == format::r16g16b16a16_float || scene.format == format::r16g16b16a16_typeless));
+  if (desc.type != reshade::api::resource_type::texture_2d || texture.width != scene.width || texture.height != scene.height
+      || texture.samples != 1u || texture.depth_or_layers != 1u || texture.levels != 1u || !compatible_format) {
+    state.invalid_reason = "UI target dimensions/format incompatible";
+    return;
+  }
+  state.ui_target = reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(target.handle));
+  // Only the final pre-UI orientation is consumed. Do not copy the glow source twice.
+  commands->copy_resource(target, state.hudless);
   state.composition.Begin(commands, state.frame);
   state.valid = true;
   state.active = true;
   state.invalid_reason = "valid";
 }
-}  // namespace internal
 
-// Some Unity games draw UI into the scene target without an intervening copy.
+// Unity versions that render UI directly into the post-tonemap target do not
+// need Tunic's intervening copy boundary. Both routes initialize identical state.
 inline void CaptureScene(reshade::api::command_list* commands, uint64_t frame) {
   try {
     CaptureGlow(commands, frame);
@@ -226,36 +249,8 @@ inline void CaptureScene(reshade::api::command_list* commands, uint64_t frame) {
     return;
   }
   if (!capture.awaiting_copy || capture.device != commands->get_device()) return;
-  capture.ui_target = capture.glow_source;
-  internal::BeginUI(commands);
-}
-
-inline void AfterCopy(reshade::api::command_list* commands) {
-  auto& state = capture;
-  if (!state.starting_ui
-      || commands->get_native() != reinterpret_cast<uintptr_t>(state.context.Get())) return;
-  state.starting_ui = false;
-  state.awaiting_copy = false;
-  state.valid = false;
-  state.invalid_reason = "Waiting for a compatible UI target";
-  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
-  state.context->OMGetRenderTargets(1, &rtv, nullptr);
-  if (rtv == nullptr) return;
-  rtv->GetResource(state.ui_target.ReleaseAndGetAddressOf());
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
-  if (FAILED(state.ui_target.As(&target))) return;
-  D3D11_TEXTURE2D_DESC target_desc;
-  target->GetDesc(&target_desc);
-  const bool compatible_format = target_desc.Format == state.desc.Format
-                                 || ((target_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || target_desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)
-                                     && (state.desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || state.desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS));
-  if (target_desc.Width != state.desc.Width || target_desc.Height != state.desc.Height
-      || target_desc.SampleDesc.Count != 1 || target_desc.ArraySize != 1 || target_desc.MipLevels != 1
-      || !compatible_format) {
-    state.invalid_reason = "UI target dimensions/format incompatible";
-    return;
-  }
-  internal::BeginUI(commands);
+  capture.starting_ui = true;
+  AfterCopy(commands);
 }
 
 inline void Publish(uint64_t frame) {
@@ -268,7 +263,7 @@ inline void Publish(uint64_t frame) {
   const std::array resources = {
       utils::dlss::debug::TaggedResource{
           .tag = utils::dlss::debug::Tag::INPUT_COLOR,
-          .resource = {reinterpret_cast<uintptr_t>(state.hudless.Get())},
+          .resource = state.hudless,
           .frame_index = frame,
           .name = "FG HUD-less scene",
       },
@@ -291,7 +286,7 @@ inline void Reset(reshade::api::device* device) {
   if (capture.provider) {
     utils::dlss::debug::UnregisterTaggedResourceProvider(*capture.provider);
   }
-  capture.composition.Destroy();
+  internal::ReleaseTargets(&capture);
   capture = {};
 }
 

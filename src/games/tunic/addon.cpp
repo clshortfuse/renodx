@@ -215,7 +215,7 @@ const renodx::mods::shader::CustomShaders custom_shaders = {
                       renodx::mods::dlss::unity_frame_capture::CaptureGlow(commands, temporal_frame_index);
                       const auto& scene = renodx::mods::dlss::unity_frame_capture::capture;
                       if (!scene.awaiting_copy || scene.frame != temporal_frame_index) return;
-                      const auto camera = MatchCamera(scene.desc.Width, scene.desc.Height);
+                      const auto camera = MatchCamera(scene.desc.texture.width, scene.desc.texture.height);
                       if (!camera) return;
                       const auto load = [](const std::array<float, 16>& values) {
                         DirectX::XMFLOAT4X4 matrix;
@@ -233,9 +233,9 @@ const renodx::mods::shader::CustomShaders custom_shaders = {
                       const auto projection = load(camera->camera_to_world) * vp;
                       const auto clip_to_previous = DirectX::XMMatrixInverse(nullptr, vp) * (consecutive ? load(previous_fg_vp) : vp);
                       const auto& m = camera->camera_to_world;
-                      const float width = static_cast<float>(scene.desc.Width), height = static_cast<float>(scene.desc.Height);
+                      const float width = static_cast<float>(scene.desc.texture.width), height = static_cast<float>(scene.desc.texture.height);
                       renodx::utils::dlss::temporal::FrameState frame = {
-                          .frame_index = temporal_frame_index, .render_width = scene.desc.Width, .render_height = scene.desc.Height,
+                          .frame_index = temporal_frame_index, .render_width = scene.desc.texture.width, .render_height = scene.desc.texture.height,
                           .camera = {.right = {m[0], m[1], m[2]}, .up = {m[4], m[5], m[6]}, .forward = {-m[8], -m[9], -m[10]},
                                      .position = {m[12], m[13], m[14]}, .position_valid = true},
                           .jitter_offset = {(raster_view_projection[12] - motion_view_projection[12]) * width * 0.5f,
@@ -681,21 +681,21 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
   renodx::mods::dlss::unity_frame_capture::Publish(temporal_frame_index);
   const auto& scene = renodx::mods::dlss::unity_frame_capture::capture;
   fg_color_frame = 0;
-  if (IsFrameGenerationEnabled() && scene.valid && scene.device == swapchain->get_device() && scene.context
-      && scene.context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && fg_temporal.frame_index == temporal_frame_index) {
+  if (IsFrameGenerationEnabled() && scene.valid && scene.device == swapchain->get_device() && scene.commands
+      && reinterpret_cast<ID3D11DeviceContext*>(scene.commands->get_native())->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && fg_temporal.frame_index == temporal_frame_index) {
     auto* commands = scene.composition.command_list;
     D3D11_TEXTURE2D_DESC desc = {};
     if (fg_color) fg_color->GetDesc(&desc);
-    if (!fg_color_rtv || desc.Width != scene.desc.Width || desc.Height != scene.desc.Height) {
+    if (!fg_color_rtv || desc.Width != scene.desc.texture.width || desc.Height != scene.desc.texture.height) {
       fg_color_pass.DestroyAll(scene.device);
       fg_color_pass = {};
       fg_color_rtv.Reset();
       fg_color.Reset();
-      desc = {.Width = scene.desc.Width, .Height = scene.desc.Height, .MipLevels = 1, .ArraySize = 1,
+      desc = {.Width = scene.desc.texture.width, .Height = scene.desc.texture.height, .MipLevels = 1, .ArraySize = 1,
               .Format = DXGI_FORMAT_R10G10B10A2_UNORM, .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT,
               .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
       Microsoft::WRL::ComPtr<ID3D11Device> device;
-      scene.context->GetDevice(&device);
+      reinterpret_cast<ID3D11DeviceContext*>(scene.commands->get_native())->GetDevice(&device);
       if (FAILED(device->CreateTexture2D(&desc, nullptr, &fg_color)) || FAILED(device->CreateRenderTargetView(fg_color.Get(), nullptr, &fg_color_rtv))) {
         reshade::log::message(reshade::log::level::error, "Tunic FG: could not allocate the HUD-less RGB10A2 target.");
       } else {
@@ -723,7 +723,7 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
       static constexpr std::array<float, 8> constants = {-1.f, 1.f, std::bit_cast<float>(1u), std::bit_cast<float>(1u), std::bit_cast<float>(1u)};
       fg_inputs.pass.push_constants[{0, 0}] = constants;
       fg_inputs.pass.shader_resource_slots.views = {captured_depth.View(), captured_motion.View(),
-          {reinterpret_cast<uintptr_t>(scene.alpha_srv.Get())}, {reinterpret_cast<uintptr_t>(scene.hudless_srv.Get())}};
+          scene.alpha_srv, scene.hudless_srv};
       fg_color_pass.shader_resource_slots.views = {fg_inputs.oriented_color};
       if (renodx::utils::state::GetSnapshot(commands) && fg_inputs.pass.Render(commands) && fg_color_pass.Render(commands)) {
         fg_color_frame = temporal_frame_index;
