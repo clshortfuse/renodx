@@ -17,7 +17,7 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/dlss_settings.hpp"
-#include "../../mods/dlss/d3d11_frame_inputs.hpp"
+#include "../../mods/dlss/frame_generation_d3d11.hpp"
 #include "../../mods/dlss/unity_dlaa.hpp"
 #include "../../mods/dlss/unity_frame_capture.hpp"
 #include "../../mods/swapchain.hpp"
@@ -34,7 +34,7 @@ namespace output = renodx::templates::hdr10_output;
 
 ShaderInjectData shader_injection;
 renodx::mods::dlss::reconstruction::UnityDlaa dlaa;
-renodx::mods::dlss::frame_generation::Settings fg_request;
+renodx::mods::dlss::frame_generation::D3D11Integration fg_request;
 bool fg_startup_proxy = false;
 uint64_t temporal_frame_index = 1;
 uint64_t camera_constants_frame = 0;
@@ -50,20 +50,7 @@ renodx::utils::dlss::temporal::FrameState fg_temporal;
 std::array<float, 16> captured_fg_vp = {};
 std::array<float, 16> previous_fg_vp = {};
 uint64_t previous_fg_frame = 0;
-renodx::utils::render::RenderPass fg_color_pass;
-Microsoft::WRL::ComPtr<ID3D11Texture2D> fg_color;
-Microsoft::WRL::ComPtr<ID3D11RenderTargetView> fg_color_rtv;
-uint64_t fg_color_frame = 0;
-renodx::mods::dlss::D3D11FrameInputs fg_inputs;
-bool fg_transport_failed = false;
-struct PublishedFrame {
-  std::mutex mutex;
-  renodx::mods::streamline::FrameInput frame;
-  reshade::api::device* source_device = nullptr;
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> color;
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> offered_color;
-};
-PublishedFrame published;
+renodx::mods::streamline::Constants fg_conversion = {};
 
 bool IsFrameGenerationEnabled() {
   return fg_startup_proxy && fg_request.IsRequested();
@@ -74,30 +61,17 @@ void ResetReconstruction() {
   dlaa.ResetDevice();
 }
 
-void ResetFrameTransport() {
-  {
-    const std::scoped_lock lock(published.mutex);
-    published.frame.ready = false;
-    published.frame.capture_frame_index.reset();
-    published.frame.depth = published.frame.motion_vectors = published.frame.ui_alpha = {};
-    published.frame.device = nullptr;
-    published.color.Reset();
-  }
-  fg_transport_failed = !fg_inputs.TryRelease();
-}
-
-renodx::mods::streamline::HudlessInput GetHudlessSource() {
-  const std::scoped_lock lock(published.mutex);
-  published.frame.ready = false;
-  published.frame.capture_frame_index.reset();
-  const auto& frame = published.frame;
-  if (!IsFrameGenerationEnabled() || !published.color || frame.failed || !frame.device || !frame.depth.handle || !frame.motion_vectors.handle
-      || !frame.temporal.projection_valid || !frame.temporal.camera_matrices_valid
-      || !frame.temporal.camera.valid || !frame.temporal.camera.position_valid) return {};
-  published.offered_color = std::move(published.color);
-  published.frame.capture_frame_index = published.frame.temporal.frame_index;
-  published.frame.ready = true;
-  return {.device = published.source_device, .resource = {reinterpret_cast<uintptr_t>(published.offered_color.Get())}};
+renodx::mods::dlss::frame_generation::D3D11Capture GetFrameCapture() {
+  if (!IsFrameGenerationEnabled() || !previous_fg_frame || fg_temporal.frame_index != previous_fg_frame) return {};
+  return renodx::mods::dlss::unity_frame_capture::CopyCapture({
+      .depth = captured_depth.View(),
+      .motion = captured_motion.View(),
+      .temporal = fg_temporal,
+      .conversion = fg_conversion,
+      .motion_scale = {-1.f, 1.f},
+      .reflect_y = true,
+      .reflect_color_y = true,
+  });
 }
 
 bool IsTemporalRequested() {
@@ -251,6 +225,8 @@ const renodx::mods::shader::CustomShaders custom_shaders = {
                       if (frame.camera_matrices_valid && frame.projection_valid) {
                         captured_fg_vp = motion_view_projection;
                         fg_temporal = frame;
+                        fg_conversion = renodx::mods::streamline::MakeHudlessConstants(
+                            shader_injection, {.gamma_correction = shader_injection.gamma_correction});
                       }
                     } catch (const std::exception& error) {
                       renodx::mods::dlss::unity_frame_capture::Reset(commands->get_device());
@@ -634,25 +610,11 @@ LRESULT CALLBACK OnCameraThreadMessage(int code, WPARAM wparam, LPARAM lparam) {
 
 void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
   if (camera_host != swapchain) return;
-  if (fg_startup_proxy) ResetFrameTransport();
-  {
-    const std::scoped_lock lock(published.mutex);
-    // A new swapchain can request inputs before the first resized scene is published.
-    published.frame = {.options = published.frame.options};
-    published.source_device = nullptr;
-    published.color.Reset();
-    published.offered_color.Reset();
-  }
   renodx::mods::dlss::unity_frame_capture::Reset(swapchain->get_device());
   renodx::utils::unity::SetMainCameraJitterEnabled(false);
   ResetReconstruction();
   fg_temporal = {};
   previous_fg_frame = 0;
-  fg_color_pass.DestroyAll(swapchain->get_device());
-  fg_color_pass = {};
-  fg_color_rtv.Reset();
-  fg_color.Reset();
-  fg_color_frame = 0;
   captured_motion.Reset();
   captured_depth.Reset();
   pixel_constants.Reset();
@@ -680,96 +642,14 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
   if (swapchain != camera_host) return;
   renodx::mods::dlss::unity_frame_capture::Publish(temporal_frame_index);
   const auto& scene = renodx::mods::dlss::unity_frame_capture::capture;
-  fg_color_frame = 0;
-  if (IsFrameGenerationEnabled() && scene.valid && scene.device == swapchain->get_device() && scene.commands
-      && reinterpret_cast<ID3D11DeviceContext*>(scene.commands->get_native())->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && fg_temporal.frame_index == temporal_frame_index) {
-    auto* commands = scene.composition.command_list;
-    D3D11_TEXTURE2D_DESC desc = {};
-    if (fg_color) fg_color->GetDesc(&desc);
-    if (!fg_color_rtv || desc.Width != scene.desc.texture.width || desc.Height != scene.desc.texture.height) {
-      fg_color_pass.DestroyAll(scene.device);
-      fg_color_pass = {};
-      fg_color_rtv.Reset();
-      fg_color.Reset();
-      desc = {.Width = scene.desc.texture.width, .Height = scene.desc.texture.height, .MipLevels = 1, .ArraySize = 1,
-              .Format = DXGI_FORMAT_R10G10B10A2_UNORM, .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT,
-              .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
-      Microsoft::WRL::ComPtr<ID3D11Device> device;
-      reinterpret_cast<ID3D11DeviceContext*>(scene.commands->get_native())->GetDevice(&device);
-      if (FAILED(device->CreateTexture2D(&desc, nullptr, &fg_color)) || FAILED(device->CreateRenderTargetView(fg_color.Get(), nullptr, &fg_color_rtv))) {
-        reshade::log::message(reshade::log::level::error, "Tunic FG: could not allocate the HUD-less RGB10A2 target.");
-      } else {
-        fg_color_pass.render_target_slots.views = {{reinterpret_cast<uintptr_t>(fg_color_rtv.Get())}};
-        fg_color_pass.auto_generate_render_target_formats = false;
-        fg_color_pass.pipeline_subobjects.render_target_formats = {reshade::api::format::r10g10b10a2_unorm};
-        fg_color_pass.pipeline_subobjects.vertex_shader = __fg_output_vertex_dx11;
-        fg_color_pass.pipeline_subobjects.pixel_shader = __fg_output_dx11;
-        fg_color_pass.viewports = {{0.f, 0.f, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0.f, 1.f}};
-        fg_color_pass.use_render_pass = false;
-        fg_color_pass.sampler_descs.emplace_back();
-        fg_color_pass.push_constants[{13, 0}] = {reinterpret_cast<const float*>(&shader_injection), sizeof(shader_injection) / sizeof(float)};
-      }
-    }
-    if (!fg_transport_failed && fg_inputs.oriented_color.handle
-        && !fg_inputs.Matches(scene.device, desc.Width, desc.Height, true)) {
-      ResetFrameTransport();
-    }
-    if (!fg_transport_failed && !fg_inputs.oriented_color.handle && fg_color_rtv && renodx::utils::device_proxy::IsProxyRuntimeAccessible()) {
-      fg_transport_failed = !fg_inputs.TryAllocate(scene.device, desc.Width, desc.Height);
-    }
-    if (!fg_transport_failed && fg_inputs.oriented_color.handle && fg_color_rtv && commands
-        && captured_depth.FrameIndex() == temporal_frame_index && motion_capture_frame == temporal_frame_index
-        && renodx::mods::streamline::TryWaitForD3D11FrameInputWrite()) {
-      static constexpr std::array<float, 8> constants = {-1.f, 1.f, std::bit_cast<float>(1u), std::bit_cast<float>(1u), std::bit_cast<float>(1u)};
-      fg_inputs.pass.push_constants[{0, 0}] = constants;
-      fg_inputs.pass.shader_resource_slots.views = {captured_depth.View(), captured_motion.View(),
-          scene.alpha_srv, scene.hudless_srv};
-      fg_color_pass.shader_resource_slots.views = {fg_inputs.oriented_color};
-      if (renodx::utils::state::GetSnapshot(commands) && fg_inputs.pass.Render(commands) && fg_color_pass.Render(commands)) {
-        fg_color_frame = temporal_frame_index;
-      } else {
-        reshade::log::message(reshade::log::level::error, "Tunic FG: HUD-less output conversion did not run.");
-      }
-    }
-  }
-  if (fg_color_frame == temporal_frame_index) {
+  if (IsFrameGenerationEnabled() && scene.valid && scene.device == swapchain->get_device()
+      && fg_temporal.frame_index == temporal_frame_index && captured_depth.FrameIndex() == temporal_frame_index
+      && motion_capture_frame == temporal_frame_index) {
     previous_fg_vp = captured_fg_vp;
     previous_fg_frame = temporal_frame_index;
   } else {
     fg_temporal = {};
     previous_fg_frame = 0;
-  }
-  if (fg_startup_proxy) {
-    const std::scoped_lock lock(published.mutex);
-    published.frame = {
-        .temporal = fg_temporal,
-        .options = fg_request.CopyOptions(),
-        .waiting_reason = fg_color_frame ? "Waiting for shared depth and motion" : "Waiting for matching scene and camera"};
-    published.frame.failed = fg_transport_failed;
-    if (fg_transport_failed) published.frame.waiting_reason = "Temporal input transport failed";
-    const auto& fg_pairs = fg_inputs.pairs;
-    if (fg_color_frame && fg_pairs[0].proxy_device && fg_pairs[0].proxy_device == fg_pairs[1].proxy_device && fg_pairs[0].proxy_device == fg_pairs[2].proxy_device) {
-      // The compute pass reflects texture Y. Apply that basis change only to the FG copy.
-      auto& temporal = published.frame.temporal;
-      temporal.motion_vector_scale = {1.f, 1.f};
-      for (size_t i = 0; i < 16; ++i) {
-        const bool row_y = i / 4 == 1, column_y = i % 4 == 1;
-        if (column_y) temporal.camera_view_to_clip[i] *= -1.f;
-        if (row_y) temporal.clip_to_camera_view[i] *= -1.f;
-        if (row_y != column_y) {
-          temporal.clip_to_prev_clip[i] *= -1.f;
-          temporal.prev_clip_to_clip[i] *= -1.f;
-        }
-      }
-      temporal.jitter_offset[1] *= -1.f;
-      temporal.camera_pinhole_offset[1] *= -1.f;
-      fg_inputs.Bind(&published.frame);
-      if (!scene.composition.complete) {
-        published.frame.ui_alpha = {};
-      }
-    }
-    published.source_device = swapchain->get_device();
-    published.color = fg_color_frame ? fg_color : nullptr;
   }
   renodx::utils::unity::SetMainCameraJitterEnabled(dlaa.HasOutput(temporal_frame_index));
   ++temporal_frame_index;
@@ -825,12 +705,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_DETACH:
       if (fg_startup_proxy) {
         renodx::utils::device_proxy::UnregisterBeforeDestroyCallback(ResetReconstruction);
-        renodx::utils::device_proxy::UnregisterBeforeDestroyCallback(ResetFrameTransport);
-        renodx::utils::device_proxy::UnregisterBeforeResetCallback(ResetFrameTransport);
-        ResetFrameTransport();
         ResetReconstruction();
-        renodx::mods::streamline::UnregisterHudlessSourceCallback(GetHudlessSource);
-        renodx::mods::streamline::Use(fdw_reason);
+        fg_request.Use(fdw_reason);
       }
       if (camera_host != nullptr) OnDestroySwapchain(camera_host, false);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
@@ -861,23 +737,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   output::Use<shader_injection>(fdw_reason);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   if (fdw_reason == DLL_PROCESS_ATTACH && fg_startup_proxy) {
-    renodx::utils::device_proxy::RegisterBeforeResetCallback(ResetFrameTransport);
-    renodx::utils::device_proxy::RegisterBeforeDestroyCallback(ResetFrameTransport);
+    fg_request.Use(fdw_reason, {.project_id = "823405a8-6bcf-40b7-9e60-e4a732cda096", .engine_version = "2020.3.17",
+                                .log_label = "Tunic Streamline", .load_debug_ui = false}, GetFrameCapture);
     renodx::utils::device_proxy::RegisterBeforeDestroyCallback(ResetReconstruction);
-    renodx::mods::streamline::RegisterHudlessSourceCallback(GetHudlessSource);
-    renodx::mods::streamline::Use(fdw_reason, {.frame_generation = {
-        .enabled = true,
-        .host = {.project_id = "823405a8-6bcf-40b7-9e60-e4a732cda096", .engine_version = "2020.3.17",
-                 .log_label = "Tunic Streamline", .load_debug_ui = false},
-        .get_frame = [] {
-          const std::scoped_lock lock(published.mutex);
-          auto frame = published.frame;
-          if (!IsFrameGenerationEnabled()) {
-            frame.options.mode = renodx::utils::dlss::frame_generation::Mode::OFF;
-          }
-          return frame;
-        },
-    }});
   }
 
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
