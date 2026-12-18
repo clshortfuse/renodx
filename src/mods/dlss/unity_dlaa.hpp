@@ -11,12 +11,10 @@
 #include <optional>
 
 #include <d3d11.h>
-#include <wrl/client.h>
 
 #include "../../utils/dlss/nvngx_host.hpp"
 #include "../../utils/dlss/temporal.hpp"
 #include "../../utils/log.hpp"
-#include "../../utils/path.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/state.hpp"
 #include "../dlss_settings.hpp"
@@ -68,24 +66,22 @@ class UnityDlaa {
       evaluated_frame.reset();
       return false;
     }
-    auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(commands->get_native()));
-    Microsoft::WRL::ComPtr<ID3D11Device> device;
-    context->GetDevice(&device);
-    static const auto application_path = utils::path::GetExecutableBasePath();
-    auto result = reconstruction.TryInitialize(device.Get(), project_id, engine_version, application_path.c_str());
-    if (NVSDK_NGX_SUCCEED(result)) {
-      const bool reset = restarted || temporal.reset || !evaluated_frame
-                         || *evaluated_frame + 1 != temporal.frame_index;
-      result = reconstruction.TryEvaluate(
-          context, scene, desc,
-          reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(depth.handle)),
-          reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(motion.handle)), nullptr,
-          temporal.jitter_offset[0], temporal.jitter_offset[1], reset,
-          utils::dlss::nvngx_host::ToNativeRenderPreset(requested_preset.load()),
-          NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted
-              | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure,
-          temporal.motion_vector_scale[0], temporal.motion_vector_scale[1]);
-    }
+    const auto result = reconstruction.TryEvaluate(commands, {
+        .project_id = project_id,
+        .engine_version = engine_version,
+        .scene = {reinterpret_cast<uintptr_t>(scene)},
+        .desc = desc,
+        .depth = depth,
+        .motion = motion,
+        .jitter_x = temporal.jitter_offset[0],
+        .jitter_y = temporal.jitter_offset[1],
+        .reset = restarted || temporal.reset || !evaluated_frame || *evaluated_frame + 1 != temporal.frame_index,
+        .preset = requested_preset.load(),
+        .create_flags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted
+                        | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure,
+        .motion_scale_x = temporal.motion_vector_scale[0],
+        .motion_scale_y = temporal.motion_vector_scale[1],
+    });
     snapshot->Apply();
     if (NVSDK_NGX_FAILED(result)) {
       evaluated_frame.reset();

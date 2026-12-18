@@ -150,6 +150,12 @@ keep shader bytecode alive for the cached passes, and clear compute bindings
 between dispatches and vendor evaluation. Restore the game's original compute
 state afterward. Reset cached outputs before destroying the device.
 
+Pass the immediate ReShade command list and a `D3D11Reconstruction::Evaluation`
+to `TryEvaluate`. The host initializes NGX and copies successful output back
+into the scene on that list. Keep the caller's state scope around the entire
+operation: Batman saves native compute bindings before preprocessing, whereas
+Unity restores its command-list snapshot after evaluation, including failure.
+
 For a D3D11 capture like Tunic's, supply frame-matched inputs and orientation
 to `D3D11Integration`. Missing UI coverage disables recomposition for that
 submission only. Leave the alpha slot empty without moving scene color from

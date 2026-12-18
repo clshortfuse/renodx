@@ -3,11 +3,14 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <cassert>
 #include <cstdint>
 
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
 #include <include/reshade.hpp>
+
+#include "../path.hpp"
 
 namespace renodx::utils::dlss::nvngx_host {
 
@@ -80,6 +83,44 @@ class D3D11Reconstruction {
     return initialization_result;
   }
 
+  struct Evaluation {
+    const char* project_id = nullptr;
+    const char* engine_version = nullptr;
+    reshade::api::resource scene = {};
+    D3D11_TEXTURE2D_DESC desc = {};
+    reshade::api::resource depth = {};
+    reshade::api::resource motion = {};
+    reshade::api::resource exposure = {};
+    float jitter_x = 0.f;
+    float jitter_y = 0.f;
+    bool reset = false;
+    RenderPreset preset = RenderPreset::DEFAULT;
+    int create_flags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
+    float motion_scale_x = 1.f;
+    float motion_scale_y = 1.f;
+  };
+
+  // The caller owns the immediate-context state scope, including any preprocessing.
+  [[nodiscard]] NVSDK_NGX_Result TryEvaluate(reshade::api::command_list* commands, const Evaluation& frame) {
+    assert(commands->get_device()->get_api() == reshade::api::device_api::d3d11);
+    auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(commands->get_native()));
+    Microsoft::WRL::ComPtr<ID3D11Device> source_device;
+    context->GetDevice(&source_device);
+    static const auto application_path = renodx::utils::path::GetExecutableBasePath();
+    const auto initialized_result = TryInitialize(source_device.Get(), frame.project_id, frame.engine_version, application_path.c_str());
+    if (NVSDK_NGX_FAILED(initialized_result)) return initialized_result;
+    const auto native = [](reshade::api::resource resource) {
+      return reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(resource.handle));
+    };
+    const auto result = TryRecord(context, native(frame.scene), frame.desc, native(frame.depth), native(frame.motion),
+                                  native(frame.exposure), frame.jitter_x, frame.jitter_y, frame.reset, ToNativeRenderPreset(frame.preset),
+                                  frame.create_flags, frame.motion_scale_x, frame.motion_scale_y);
+    if (NVSDK_NGX_SUCCEED(result)) {
+      commands->copy_resource({reinterpret_cast<uintptr_t>(output.Get())}, frame.scene);
+    }
+    return result;
+  }
+
   [[nodiscard]] NVSDK_NGX_Result TryEvaluate(ID3D11DeviceContext* context, ID3D11Texture2D* scene,
                                              const D3D11_TEXTURE2D_DESC& desc, ID3D11Resource* depth,
                                              ID3D11Resource* pixel_motion, ID3D11Resource* exposure,
@@ -95,6 +136,19 @@ class D3D11Reconstruction {
                                              float jitter_x, float jitter_y, bool reset,
                                              NVSDK_NGX_DLSS_Hint_Render_Preset preset, int create_flags,
                                              float motion_scale_x, float motion_scale_y) {
+    const auto result = TryRecord(context, scene, desc, depth, motion, exposure, jitter_x, jitter_y, reset,
+                                  preset, create_flags, motion_scale_x, motion_scale_y);
+    if (NVSDK_NGX_SUCCEED(result)) context->CopyResource(scene, output.Get());
+    return result;
+  }
+
+ private:
+  [[nodiscard]] NVSDK_NGX_Result TryRecord(ID3D11DeviceContext* context, ID3D11Resource* scene,
+                                           const D3D11_TEXTURE2D_DESC& desc, ID3D11Resource* depth,
+                                           ID3D11Resource* motion, ID3D11Resource* exposure,
+                                           float jitter_x, float jitter_y, bool reset,
+                                           NVSDK_NGX_DLSS_Hint_Render_Preset preset, int create_flags,
+                                           float motion_scale_x, float motion_scale_y) {
     if (feature == nullptr || width != desc.Width || height != desc.Height || format != desc.Format
         || model != preset || feature_flags != create_flags) {
       if (feature != nullptr) {
@@ -150,14 +204,9 @@ class D3D11Reconstruction {
         .InExposureScale = 1.f,
         .InIndicatorInvertYAxis = indicator_invert_y_axis,
     };
-    const auto result = NGX_D3D11_EVALUATE_DLSS_EXT(context, feature, parameters, &eval);
-    if (NVSDK_NGX_SUCCEED(result)) {
-      context->CopyResource(scene, output.Get());
-    }
-    return result;
+    return NGX_D3D11_EVALUATE_DLSS_EXT(context, feature, parameters, &eval);
   }
 
- private:
   const bool indicator_invert_y_axis = false;
   ID3D11Device* device = nullptr;
   bool initialized = false;

@@ -65,8 +65,6 @@ inline bool EvaluateBoundary(reshade::api::command_list* list) {
   projection_jitter::SetRenderSize(desc.Width, desc.Height);
   projection_jitter::FrameState camera = {};
   if (!projection_jitter::CopyFrameState(g_present_count + 1, &camera) || !camera.projection_valid) return false;
-  Microsoft::WRL::ComPtr<ID3D11Device> device;
-  context->GetDevice(&device);
   bool recreated = false;
   if (!preprocessor.TryPrepareMotion(list->get_device(), desc.Width, desc.Height, __dlss_motion_preprocess, &recreated)) {
     reshade::log::message(reshade::log::level::error, "Batman DLAA: could not prepare GPU inputs.");
@@ -113,17 +111,19 @@ inline bool EvaluateBoundary(reshade::api::command_list* list) {
     return false;
   }
   state.Clear();
-  static const auto application_path = renodx::utils::path::GetExecutableBasePath();
-  auto result = g_reconstruction.TryInitialize(device.Get(), "cde85805-060b-4adb-bacc-dd7f4ef4c784", "UE3-BatmanAK", application_path.c_str());
-  if (NVSDK_NGX_SUCCEED(result)) {
-    const auto preset = renodx::utils::dlss::nvngx_host::ToNativeRenderPreset(
-        requested_preset.load(std::memory_order_relaxed));
-    result = g_reconstruction.TryEvaluate(context, color.Get(), desc, depth.Get(),
-                                          reinterpret_cast<ID3D11Resource*>(preprocessor.GetMotion().handle),
-                                          reinterpret_cast<ID3D11Resource*>(preprocessor.GetExposure().handle),
-                                          camera.jitter_pixels_x, camera.jitter_pixels_y,
-                                          recreated || evaluated_present != g_present_count - 1, preset);
-  }
+  const auto result = g_reconstruction.TryEvaluate(list, {
+      .project_id = "cde85805-060b-4adb-bacc-dd7f4ef4c784",
+      .engine_version = "UE3-BatmanAK",
+      .scene = {reinterpret_cast<uintptr_t>(color.Get())},
+      .desc = desc,
+      .depth = {reinterpret_cast<uintptr_t>(depth.Get())},
+      .motion = preprocessor.GetMotion(),
+      .exposure = preprocessor.GetExposure(),
+      .jitter_x = camera.jitter_pixels_x,
+      .jitter_y = camera.jitter_pixels_y,
+      .reset = recreated || evaluated_present != g_present_count - 1,
+      .preset = requested_preset.load(std::memory_order_relaxed),
+  });
   if (NVSDK_NGX_FAILED(result)) {
     if (last_reconstruction_error != result) {
       renodx::utils::log::e("Batman DLAA: native reconstruction failed: ", static_cast<unsigned int>(result));
