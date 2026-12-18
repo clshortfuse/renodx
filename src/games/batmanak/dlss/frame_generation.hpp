@@ -401,7 +401,7 @@ inline renodx::mods::streamline::HudlessInput GetHudlessSource() {
   }
   bridge.hudless.ready = false;
   bridge.status.hudless_handoff_frame_index = bridge.hudless.frame_index;
-  return {.device = source_device, .resource = bridge.hudless.resource};
+  return {.device = source_device, .resource = bridge.hudless.resource, .producer_commands = bridge.ui.command_list};
 }
 
 inline renodx::mods::streamline::FrameInput GetFrame() {

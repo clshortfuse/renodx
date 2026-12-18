@@ -153,6 +153,7 @@ struct HudlessInput {
   // D3D11 intermediates only. Omit for already output-encoded textures.
   std::optional<Constants> output_conversion;
   bool opaque_alpha = false;
+  reshade::api::command_list* producer_commands = nullptr;
 };
 
 using HudlessSourceCallback = HudlessInput (*)();
@@ -587,8 +588,19 @@ static void OnResolveHudlessSource(reshade::api::command_queue* queue, reshade::
       transfer.conversion_pending = false;
     }
     if (!transfer.TryWaitForD3D11Write()) return;
-    transfer.context11->CopyResource(reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(transfer.pair.host_shared_resource.handle)),
-                                     reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(source.resource.handle)));
+    if (source.producer_commands != nullptr) {
+      if (source.producer_commands->get_device() != source.device
+          || reinterpret_cast<ID3D11DeviceContext*>(source.producer_commands->get_native())->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+        utils::log::e("Streamline: HUD-less copy requires the producer's immediate command list");
+        transfer.failed = true;
+        return;
+      }
+      source.producer_commands->copy_resource(source.resource, transfer.pair.host_shared_resource);
+    } else {
+      // Legacy providers only supply the device and resource.
+      transfer.context11->CopyResource(reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(transfer.pair.host_shared_resource.handle)),
+                                       reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(source.resource.handle)));
+    }
     const auto copied = utils::gpu_fence::QueueSignal(transfer.context11.Get(), transfer.host_fence.get());
     transfer.context11->Flush();
     if (copied == utils::gpu_fence::NO_SIGNAL || !utils::gpu_fence::QueueWait(queue, transfer.host_fence.get(), copied)) {

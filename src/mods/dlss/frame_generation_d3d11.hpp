@@ -168,7 +168,7 @@ class D3D11Integration : public Settings {
       frame.temporal.camera_pinhole_offset[1] *= -1.f;
     }
     return {.device = device, .resource = device->get_resource_from_view(inputs.oriented_color),
-            .output_conversion = capture.conversion};
+            .output_conversion = capture.conversion, .producer_commands = capture.commands};
   }
 
   static streamline::FrameInput OnGetFrame() {
