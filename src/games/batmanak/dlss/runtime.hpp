@@ -68,15 +68,16 @@ inline bool EvaluateBoundary(reshade::api::command_list* list) {
   Microsoft::WRL::ComPtr<ID3D11Device> device;
   context->GetDevice(&device);
   bool recreated = false;
-  if (!preprocessor.TryPrepareMotion(device.Get(), desc.Width, desc.Height, __dlss_motion_preprocess, &recreated)) {
+  if (!preprocessor.TryPrepareMotion(list->get_device(), desc.Width, desc.Height, __dlss_motion_preprocess, &recreated)) {
     reshade::log::message(reshade::log::level::error, "Batman DLAA: could not prepare GPU inputs.");
     return false;
   }
   state.Clear();
-  if (!preprocessor.TryRunMotion(context, g_motion.view.Get(), camera.jitter_pixels_x, camera.jitter_pixels_y)) {
+  if (!preprocessor.TryRunMotion(list, {reinterpret_cast<uintptr_t>(g_motion.view.Get())}, camera.jitter_pixels_x, camera.jitter_pixels_y)) {
     reshade::log::message(reshade::log::level::error, "Batman DLAA: GPU input conversion failed.");
     return false;
   }
+  state.Clear();
   if (frame_generation::IsActive() && frame_generation::IsRequested() && bridged_present != g_present_count) {
     renodx::utils::dlss::temporal::FrameState frame = {
         .frame_index = g_present_count,
@@ -98,24 +99,29 @@ inline bool EvaluateBoundary(reshade::api::command_list* list) {
         .reset = recreated || bridged_present != g_present_count - 1,
     };
     if (renodx::utils::dlss::temporal::OrthonormalizeCamera(&frame.camera)
-        && frame_generation::BridgeTemporalInputs(context, state.GetShaderResource(0), preprocessor.GetMotion(), frame)) {
+        && frame_generation::BridgeTemporalInputs(list, {reinterpret_cast<uintptr_t>(state.GetShaderResource(0))}, preprocessor.GetMotion(), frame)) {
       bridged_present = g_present_count;
     } else {
       frame_generation::InvalidateTemporalInputs(g_present_count);
     }
+    state.Clear();
   }
   if (!IsDlaaEnabled() || evaluated_present == g_present_count || !exposure_divisor || exposure_present != g_present_count - 1) return false;
-  if (!preprocessor.TryPrepareExposure(exposure_divisor.Get(), __dlss_exposure_preprocess) || !preprocessor.TryRunExposure(context)) {
+  if (!preprocessor.TryPrepareExposure({reinterpret_cast<uintptr_t>(exposure_divisor.Get())}, __dlss_exposure_preprocess)
+      || !preprocessor.TryRunExposure(list)) {
     reshade::log::message(reshade::log::level::error, "Batman DLAA: exposure conversion failed.");
     return false;
   }
+  state.Clear();
   static const auto application_path = renodx::utils::path::GetExecutableBasePath();
   auto result = g_reconstruction.TryInitialize(device.Get(), "cde85805-060b-4adb-bacc-dd7f4ef4c784", "UE3-BatmanAK", application_path.c_str());
   if (NVSDK_NGX_SUCCEED(result)) {
     const auto preset = renodx::utils::dlss::nvngx_host::ToNativeRenderPreset(
         requested_preset.load(std::memory_order_relaxed));
-    result = g_reconstruction.TryEvaluate(context, color.Get(), desc, depth.Get(), preprocessor.GetMotion(),
-                                          preprocessor.GetExposure(), camera.jitter_pixels_x, camera.jitter_pixels_y,
+    result = g_reconstruction.TryEvaluate(context, color.Get(), desc, depth.Get(),
+                                          reinterpret_cast<ID3D11Resource*>(preprocessor.GetMotion().handle),
+                                          reinterpret_cast<ID3D11Resource*>(preprocessor.GetExposure().handle),
+                                          camera.jitter_pixels_x, camera.jitter_pixels_y,
                                           recreated || evaluated_present != g_present_count - 1, preset);
   }
   if (NVSDK_NGX_FAILED(result)) {

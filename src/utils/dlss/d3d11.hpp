@@ -9,10 +9,13 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstdint>
 #include <span>
 #include <utility>
+
+#include "../render.hpp"
 
 namespace renodx::utils::dlss::d3d11 {
 
@@ -182,210 +185,121 @@ class ComputeState {
   return true;
 }
 
+/// Shader bytecode must outlive the cached passes. The caller clears compute
+/// bindings after each dispatch and restores the original state after evaluation.
 class Preprocessor {
  public:
-  /// Use the same conversion shader until Reset. Resources are cached by device and extent.
+  Preprocessor() = default;
+  Preprocessor(const Preprocessor&) = delete;
+  Preprocessor& operator=(const Preprocessor&) = delete;
+  ~Preprocessor() { Reset(); }
+
   [[nodiscard]] bool TryPrepareMotion(
-      ID3D11Device* device,
+      reshade::api::device* device,
       uint32_t width,
       uint32_t height,
       std::span<const uint8_t> shader,
       bool* recreated = nullptr) {
     if (recreated != nullptr) *recreated = false;
-    if (device == nullptr || width == 0u || height == 0u
-        || shader.empty()) {
-      return false;
-    }
-    if (motion != nullptr && this->device.Get() == device && this->width == width && this->height == height) {
-      return true;
-    }
+    if (device == nullptr || width == 0u || height == 0u || shader.empty()) return false;
+    if (this->device == device && this->width == width && this->height == height) return true;
 
     Reset();
+    if (!motion.TryCreate(device, width, height, reshade::api::format::r16g16_float, shader)) return false;
     this->device = device;
     this->width = width;
     this->height = height;
-    if (FAILED(device->CreateComputeShader(
-            shader.data(),
-            shader.size(),
-            nullptr,
-            &motion_shader))) {
-      Reset();
-      return false;
-    }
-
-    const D3D11_BUFFER_DESC constant_desc = {
-        .ByteWidth = 16u,
-        .Usage = D3D11_USAGE_DEFAULT,
-        .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
-    };
-    if (FAILED(device->CreateBuffer(
-            &constant_desc,
-            nullptr,
-            &motion_constants))) {
-      Reset();
-      return false;
-    }
-
-    D3D11_TEXTURE2D_DESC texture_desc = {
-        .Width = width,
-        .Height = height,
-        .MipLevels = 1u,
-        .ArraySize = 1u,
-        .Format = DXGI_FORMAT_R16G16_FLOAT,
-        .SampleDesc = {1u, 0u},
-        .Usage = D3D11_USAGE_DEFAULT,
-        .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
-    };
-    if (FAILED(device->CreateTexture2D(&texture_desc, nullptr, &motion))
-        || FAILED(device->CreateUnorderedAccessView(
-            motion.Get(),
-            nullptr,
-            &motion_uav))) {
-      Reset();
-      return false;
-    }
-
+    motion.pass.dispatch_group_counts = {(width + 7u) / 8u, (height + 7u) / 8u, 1u};
+    motion.pass.push_constants[{0u, 0u}] = motion_constants;
     if (recreated != nullptr) *recreated = true;
     return true;
   }
 
-  [[nodiscard]] bool TryPrepareExposure(
-      ID3D11Texture2D* exposure_divisor, std::span<const uint8_t> shader) {
-    if (device == nullptr || exposure_divisor == nullptr) return false;
-    if (exposure_uav == nullptr) {
-      const D3D11_TEXTURE2D_DESC desc = {
-          .Width = 1u, .Height = 1u, .MipLevels = 1u, .ArraySize = 1u,
-          .Format = DXGI_FORMAT_R16_FLOAT, .SampleDesc = {1u, 0u},
-          .Usage = D3D11_USAGE_DEFAULT,
-          .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
-      };
-      if (FAILED(device->CreateComputeShader(shader.data(), shader.size(), nullptr, &exposure_shader))
-          || FAILED(device->CreateTexture2D(&desc, nullptr, &exposure))
-          || FAILED(device->CreateUnorderedAccessView(exposure.Get(), nullptr, &exposure_uav))) return false;
+  [[nodiscard]] bool TryPrepareExposure(reshade::api::resource divisor, std::span<const uint8_t> shader) {
+    if (device == nullptr || !divisor.handle || shader.empty()) return false;
+    if (!exposure.resource.handle) {
+      if (!exposure.TryCreate(device, 1u, 1u, reshade::api::format::r16_float, shader)) return false;
+      exposure.pass.dispatch_group_counts = {1u, 1u, 1u};
     }
-    if (this->exposure_divisor.Get() == exposure_divisor
-        && exposure_divisor_srv != nullptr) {
-      return true;
-    }
-
-    exposure_divisor_srv.Reset();
-    this->exposure_divisor = exposure_divisor;
-    const D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {
-        .Format = DXGI_FORMAT_R16_FLOAT,
-        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-        .Texture2D = {
-            .MostDetailedMip = 0u,
-            .MipLevels = 1u,
-        },
-    };
-    if (FAILED(device->CreateShaderResourceView(
-            exposure_divisor,
-            &view_desc,
-            &exposure_divisor_srv))) {
-      this->exposure_divisor.Reset();
-      return false;
-    }
+    if (exposure_divisor == divisor) return true;
+    auto& view = exposure.pass.shader_resource_slots.views[0];
+    if (view.handle) device->destroy_resource_view(view);
+    view = {};
+    exposure_divisor = {};
+    if (!device->create_resource_view(
+            divisor, reshade::api::resource_usage::shader_resource,
+            reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d,
+                                             reshade::api::format::r16_float, 0u, 1u, 0u, 1u),
+            &view)) return false;
+    exposure_divisor = divisor;
     return true;
   }
 
-  /// The caller owns compute-state restoration. Uses CS b0, t0 and u0 on the prepared device.
-  [[nodiscard]] bool TryRunMotion(
-      ID3D11DeviceContext* context,
-      ID3D11ShaderResourceView* source_motion,
-      float jitter_x,
-      float jitter_y) {
-    if (context == nullptr || source_motion == nullptr
-        || motion_shader == nullptr || motion_constants == nullptr || motion_uav == nullptr) {
-      return false;
-    }
-
-    struct MotionConstants {
-      uint32_t width;
-      uint32_t height;
-      float jitter_x;
-      float jitter_y;
-    };
-    const MotionConstants constants = {
-        .width = width,
-        .height = height,
-        .jitter_x = jitter_x,
-        .jitter_y = jitter_y,
-    };
-    context->UpdateSubresource(
-        motion_constants.Get(),
-        0u,
-        nullptr,
-        &constants,
-        0u,
-        0u);
-
-    ID3D11Buffer* constant_buffer = motion_constants.Get();
-    ID3D11UnorderedAccessView* output_motion = motion_uav.Get();
-    context->CSSetShader(motion_shader.Get(), nullptr, 0u);
-    context->CSSetConstantBuffers(0u, 1u, &constant_buffer);
-    context->CSSetShaderResources(0u, 1u, &source_motion);
-    context->CSSetUnorderedAccessViews(0u, 1u, &output_motion, nullptr);
-    context->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
-
-    ID3D11ShaderResourceView* null_srv = nullptr;
-    ID3D11UnorderedAccessView* null_uav = nullptr;
-    context->CSSetShaderResources(0u, 1u, &null_srv);
-    context->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
-
-    context->CSSetShader(nullptr, nullptr, 0u);
-    return true;
+  [[nodiscard]] bool TryRunMotion(reshade::api::command_list* commands, reshade::api::resource_view source_motion,
+                                  float jitter_x, float jitter_y) {
+    if (!source_motion.handle || commands == nullptr || commands->get_device() != device) return false;
+    motion_constants = {std::bit_cast<float>(width), std::bit_cast<float>(height), jitter_x, jitter_y};
+    motion.pass.shader_resource_slots.views[0] = source_motion;
+    return motion.pass.Render(commands);
   }
 
-  [[nodiscard]] bool TryRunExposure(ID3D11DeviceContext* context) {
-    if (context == nullptr || exposure_shader == nullptr || exposure_divisor_srv == nullptr || exposure_uav == nullptr) return false;
-    ID3D11ShaderResourceView* null_srv = nullptr;
-    ID3D11UnorderedAccessView* null_uav = nullptr;
-    ID3D11ShaderResourceView* divisor = exposure_divisor_srv.Get();
-    ID3D11UnorderedAccessView* output_exposure = exposure_uav.Get();
-    context->CSSetShader(exposure_shader.Get(), nullptr, 0u);
-    context->CSSetShaderResources(0u, 1u, &divisor);
-    context->CSSetUnorderedAccessViews(0u, 1u, &output_exposure, nullptr);
-    context->Dispatch(1u, 1u, 1u);
-    context->CSSetShaderResources(0u, 1u, &null_srv);
-    context->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
-    context->CSSetShader(nullptr, nullptr, 0u);
-    return true;
+  [[nodiscard]] bool TryRunExposure(reshade::api::command_list* commands) {
+    return exposure_divisor.handle && commands != nullptr && commands->get_device() == device && exposure.pass.Render(commands);
   }
 
   void Reset() noexcept {
-    device.Reset();
-    motion_shader.Reset();
-    exposure_shader.Reset();
-    motion_constants.Reset();
-    motion.Reset();
-    motion_uav.Reset();
-    exposure.Reset();
-    exposure_uav.Reset();
-    exposure_divisor.Reset();
-    exposure_divisor_srv.Reset();
-    width = 0u;
-    height = 0u;
+    if (device == nullptr) return;
+    if (exposure_divisor.handle) device->destroy_resource_view(exposure.pass.shader_resource_slots.views[0]);
+    exposure_divisor = {};
+    exposure.Destroy(device);
+    motion.Destroy(device);
+    device = nullptr;
+    width = height = 0u;
   }
 
-  [[nodiscard]] ID3D11Texture2D* GetMotion() const noexcept {
-    return motion.Get();
-  }
-
-  [[nodiscard]] ID3D11Texture2D* GetExposure() const noexcept {
-    return exposure.Get();
-  }
+  [[nodiscard]] reshade::api::resource GetMotion() const noexcept { return motion.resource; }
+  [[nodiscard]] reshade::api::resource GetExposure() const noexcept { return exposure.resource; }
 
  private:
-  Microsoft::WRL::ComPtr<ID3D11Device> device;
-  Microsoft::WRL::ComPtr<ID3D11ComputeShader> motion_shader;
-  Microsoft::WRL::ComPtr<ID3D11ComputeShader> exposure_shader;
-  Microsoft::WRL::ComPtr<ID3D11Buffer> motion_constants;
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> motion;
-  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motion_uav;
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> exposure;
-  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> exposure_uav;
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> exposure_divisor;
-  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> exposure_divisor_srv;
+  struct Output {
+    render::RenderPass pass;
+    reshade::api::resource resource = {};
+    reshade::api::resource_view uav = {};
+
+    [[nodiscard]] bool TryCreate(reshade::api::device* device, uint32_t width, uint32_t height,
+                                 reshade::api::format format, std::span<const uint8_t> shader) {
+      using reshade::api::resource_usage;
+      if (!device->create_resource(
+              reshade::api::resource_desc(width, height, 1, 1, format, 1, reshade::api::memory_heap::gpu_only,
+                                          resource_usage::shader_resource | resource_usage::unordered_access),
+              nullptr, resource_usage::unordered_access, &resource)) return false;
+      if (!device->create_resource_view(resource, resource_usage::unordered_access, reshade::api::resource_view_desc(format), &uav)) {
+        Destroy(device);
+        return false;
+      }
+      pass.pipeline_subobjects.compute_shader = shader;
+      pass.shader_resource_slots.views.resize(1u);
+      pass.unordered_access_slots.views = {uav};
+      pass.revert_state_after_render = false;
+      return true;
+    }
+
+    void Destroy(reshade::api::device* device) noexcept {
+      if (!resource.handle) return;
+      pass.DestroyAll(device);
+      pass = {};
+      if (uav.handle) device->destroy_resource_view(uav);
+      device->destroy_resource(resource);
+      uav = {};
+      resource = {};
+    }
+  };
+
+  reshade::api::device* device = nullptr;
+  Output motion;
+  Output exposure;
+  reshade::api::resource exposure_divisor = {};
+  std::array<float, 4> motion_constants = {};
   uint32_t width = 0u;
   uint32_t height = 0u;
 };
