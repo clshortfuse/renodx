@@ -35,8 +35,8 @@ float4 main(float2 uv: TEXCOORD0) : COLOR {
 
   float4 o;
   o.a = scene.a;
-  // the display decoded the stored value with gamma 2.2
-  float3 vanilla_linear = renodx::color::gamma::DecodeSafe(vanilla_encoded, 2.2f);
+  // decode as sRGB: the GammaCorrection setting (2.2 by default) converts to the 2.2 the display used
+  float3 vanilla_linear = renodx::color::srgb::DecodeSafe(vanilla_encoded);
 
 #ifdef RE0_DEBUG_HEADROOM
   // red = values that the 8-bit target clipped (HDR material), grey = vanilla
@@ -64,7 +64,7 @@ float4 main(float2 uv: TEXCOORD0) : COLOR {
     o.rgb = vanilla_linear * ratio;
     // Highlight Color: the unclipped colour (in display light) at the same luminance. Below SDR white it is
     // the vanilla colour, so only clipped highlights change.
-    float3 unclipped = pow(graded, 1.1f);
+    float3 unclipped = renodx::color::srgb::DecodeSafe(sqrt(graded));
     float y_unclipped = dot(unclipped, kLumaWeights);
     if (RENODX_TONE_MAP_HUE_CORRECTION > 0.f && y_unclipped > 1e-6f) {
       o.rgb = lerp(o.rgb, unclipped * (dot(o.rgb, kLumaWeights) / y_unclipped), RENODX_TONE_MAP_HUE_CORRECTION);
