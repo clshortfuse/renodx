@@ -2,7 +2,7 @@
 
 ## Native DLAA (D3D12, x64)
 
-DLAA is off by default. It uses the game's temporal jitter at native resolution. Keep game TAA enabled. After enabling DLAA or replacing scene targets, allow 120 matching scene frames for the TAA targets to settle. Missing inputs leave game TAA in place.
+DLAA is off by default. It uses the game's temporal jitter at native resolution. Keep game TAA enabled. The game can rotate up to four TAA targets during gameplay. After enabling DLAA or encountering a new target, allow 120 matching scene frames for the targets to settle. Missing inputs leave game TAA in place.
 
 ### Manual verification
 

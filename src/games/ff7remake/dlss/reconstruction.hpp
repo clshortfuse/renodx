@@ -35,7 +35,7 @@ inline std::atomic<RenderPreset> preset = RenderPreset::K;
 inline std::shared_mutex mutex;
 inline device* capture_device = nullptr;
 inline std::optional<std::array<float, 4>> jitter;
-inline std::array<resource, 2> scene_targets = {};
+inline std::array<resource, 4> scene_targets = {};
 inline uint32_t stable_frames = 0;
 inline bool observed_scene = false;
 
@@ -213,13 +213,16 @@ inline void AfterSceneTaa(command_list* list) {
         || input_desc.texture.samples != 1 || (input == color && input_desc.texture.format != rgba)) return;
   }
 
-  // Wait for the rotating TAA pair to settle after loading or target replacement.
+  // Gameplay can rotate four TAA targets. Evict the least recently seen after transitions.
   observed_scene = true;
-  if (scene_targets[0] != vanilla && scene_targets[1] != vanilla) {
-    scene_targets = {vanilla, scene_targets[0]};
+  const auto target_it = std::ranges::find(scene_targets, vanilla);
+  if (target_it == scene_targets.end()) {
+    std::move_backward(scene_targets.begin(), scene_targets.end() - 1, scene_targets.end());
+    scene_targets.front() = vanilla;
     stable_frames = 0;
     return;
   }
+  std::rotate(scene_targets.begin(), target_it, target_it + 1);
   if (stable_frames < 120 && ++stable_frames < 120) return;
   if (!recording) {
     recording = std::make_unique<Recording>();
