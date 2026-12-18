@@ -132,6 +132,10 @@ device survives. Readiness is not a generated-frame count.
 
 ### Capturing D3D11 temporal inputs
 
+Call `unity_frame_capture::Use` on attach and detach even when frame generation
+is off. It registers the constant-buffer shadows that `D3D11PixelConstants`
+reads for camera capture. Unity adapters must not register them a second time.
+
 Use a separate `D3D11Texture` for each input. Capture on the immediate context
 at the draw where the source is still bound, before the engine reuses it. A
 later draw with an unbound slot or unsupported texture leaves the previous

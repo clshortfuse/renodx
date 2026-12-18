@@ -17,6 +17,7 @@
 #include <wrl/client.h>
 
 #include "../../utils/command_action.hpp"
+#include "../../utils/constants.hpp"
 #include "../../utils/dlss/capture.hpp"
 #include "../../utils/dlss/debug.hpp"
 #include "../../utils/state.hpp"
@@ -288,6 +289,8 @@ inline void Reset(reshade::api::device* device) {
 
 inline void Use(DWORD reason) {
   if (reason == DLL_PROCESS_ATTACH) {
+    utils::constants::capture_constant_buffers = true;
+    utils::constants::Use(reason);
     utils::resource::Use(reason);
     renodx::utils::command_action::Use(reason);
     renodx::utils::command_action::Register(observe_ui, {
@@ -307,6 +310,7 @@ inline void Use(DWORD reason) {
     renodx::utils::command_action::Use(reason);
     Reset(capture.device);
     utils::resource::Use(reason);
+    utils::constants::Use(reason);
   }
 }
 

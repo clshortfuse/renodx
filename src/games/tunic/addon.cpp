@@ -673,7 +673,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_ATTACH: {
       if (!reshade::register_addon(h_module)) return FALSE;
       renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
-      renodx::utils::constants::capture_constant_buffers = true;
 
       auto dlaa_controls = dlaa.CreateSettings(renodx::utils::unity::SetMainCameraJitterEnabled);
       settings.insert(settings.end(), dlaa_controls.begin(), dlaa_controls.end());
@@ -739,7 +738,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __swap_chain_proxy_pixel_shader;
     }
   }
-  renodx::utils::constants::Use(fdw_reason);
   renodx::mods::dlss::unity_frame_capture::Use(fdw_reason);
 
   output::Use<shader_injection>(fdw_reason);
