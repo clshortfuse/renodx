@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <format>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <include/reshade.hpp>
@@ -105,6 +106,7 @@ struct InputCompletion {
   uint32_t frame_index = 0u;
   Microsoft::WRL::ComPtr<ID3D12Fence> fence;
   uint64_t value = 0u;
+  uint32_t frames_actually_presented = 0u;
 };
 
 namespace internal {
@@ -128,6 +130,7 @@ struct Runtime {
   sl::FrameToken* frame_token = nullptr;
   owned_streamline::FrameGenerationTags frame_generation_tags;
   uint32_t requested_frame_index = 0u;
+  std::optional<uint32_t> last_measured_frame;
   bool simulation_started = false;
   bool frame_tags_active = false;
   bool present_started = false;
@@ -439,7 +442,8 @@ inline bool ApplyOptionsLocked(const Options &requested, bool query_state, Input
       if (completion != nullptr) {
         *completion = {.frame_index = runtime.requested_frame_index,
                        .fence = static_cast<ID3D12Fence*>(state.inputsProcessingCompletionFence),
-                       .value = state.lastPresentInputsProcessingCompletionFenceValue};
+                       .value = state.lastPresentInputsProcessingCompletionFenceValue,
+                       .frames_actually_presented = state.numFramesActuallyPresented};
       }
       runtime.frames_to_generate_max = state.numFramesToGenerateMax;
 
@@ -489,6 +493,7 @@ inline void ReleaseActiveFrameLocked() {
 }
 
 inline bool EndFrameLocked() {
+  runtime.last_measured_frame.reset();
   // Aborting a submission is not a completed Present.
   const bool withdrawn = TryWithdrawFrameTagsLocked();
   ReleaseActiveFrameLocked();
@@ -590,6 +595,7 @@ inline void SetPresentationChainReady(bool ready) {
 
 inline bool ApplyOptions(const Options& options, bool query_state = false) {
   std::scoped_lock lock(internal::runtime.mutex);
+  if (query_state || options.mode == Mode::OFF) internal::runtime.last_measured_frame.reset();
   return internal::ApplyOptionsLocked(options, query_state);
 }
 
@@ -712,10 +718,12 @@ inline void FinishFrame(const Options& options, InputCompletion* completion) {
   std::scoped_lock lock(runtime.mutex);
   const bool had_present_start =
       runtime.frame_token != nullptr && runtime.present_started;
+  bool present_completed = false;
   if (had_present_start) {
     const auto result = runtime.api.set_pcl_marker(sl::PCLMarker::ePresentEnd,
                                                    *runtime.frame_token);
-    if (result != sl::Result::eOk) {
+    present_completed = result == sl::Result::eOk;
+    if (!present_completed) {
       reshade::log::message(reshade::log::level::error,
                             std::format("{}: PresentEnd failed ({:#x}).",
                                         runtime.config.log_label,
@@ -725,10 +733,21 @@ inline void FinishFrame(const Options& options, InputCompletion* completion) {
   }
   internal::ReleaseActiveFrameLocked();
   runtime.frame_tags_active = false;
-  if (had_present_start && !internal::ApplyOptionsLocked(options, true, completion)) {
+  const auto previous = runtime.last_measured_frame;
+  runtime.last_measured_frame.reset();
+  if (!had_present_start) return;
+  const bool updated = internal::ApplyOptionsLocked(options, true, completion);
+  if (!updated) {
     reshade::log::message(
         reshade::log::level::error,
         "Streamline: could not update completed frame state.");
+  }
+  if (present_completed && updated && options.mode != Mode::OFF) {
+    runtime.last_measured_frame = runtime.requested_frame_index;
+  }
+  // The SDK counts all presents since the last query. Discard ambiguous counts, not retirement fences.
+  if (completion && (!previous || runtime.last_measured_frame != *previous + 1u)) {
+    completion->frames_actually_presented = 0u;
   }
 }
 
@@ -780,6 +799,7 @@ inline bool TryBeginSimulation(uint32_t frame_index) {
 inline bool Disable(const Options& options) {
   auto& runtime = internal::runtime;
   std::scoped_lock lock(runtime.mutex);
+  runtime.last_measured_frame.reset();
   auto disabled = options;
   disabled.mode = Mode::OFF;
   disabled.frames_to_generate = 1u;

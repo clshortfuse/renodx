@@ -130,12 +130,16 @@ struct FrameInput {
   std::optional<uint64_t> capture_frame_index;
 };
 
-enum class FrameGenerationState : uint8_t { OFF, PAUSED, READY, FAILED };
+enum class FrameGenerationState : uint8_t { OFF, PAUSED, READY, FAILED, ACTIVE };
 
 struct FrameGenerationStatus {
   FrameGenerationState state = FrameGenerationState::OFF;
   std::string reason;
   uint64_t frame_index = 0u;
+
+  [[nodiscard]] bool IsReady() const {
+    return state == FrameGenerationState::READY || state == FrameGenerationState::ACTIVE;
+  }
 };
 
 struct FrameGenerationConfig {
@@ -700,7 +704,7 @@ static void OnSubmitProvidedFrame(reshade::api::command_queue* queue, reshade::a
       input.waiting_reason = "HUD-less texture transfer failed";
     }
     options = provided_frame.options;
-    input.temporal.reset |= provided_frame.status.state != FrameGenerationState::READY;
+    input.temporal.reset |= !provided_frame.status.IsReady();
     if (input.ready && !input.failed && provided_frame.last_submitted_index
         && input.temporal.frame_index <= *provided_frame.last_submitted_index) {
       input.ready = false;
@@ -807,34 +811,37 @@ static void OnFinishFrame() {
     options = provided_frame.options;
     transferred = hudless_transfer.tagged_frame.has_value();
   }
-  if (transferred || frame_generation_config.on_frame_completed) {
-    utils::dlss::frame_generation::InputCompletion completion;
-    utils::dlss::frame_generation::FinishFrame(options, &completion);
-    if (transferred) {
-      std::unique_lock lock(provided_frame.mutex);
-      auto& transfer = hudless_transfer;
-      if (completion.fence && transfer.tagged_frame == completion.frame_index) {
-        auto* queue = reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(transfer.queue->get_native()));
-        if (SUCCEEDED(queue->Wait(completion.fence.Get(), completion.value))) {
-          transfer.consumer_value = utils::gpu_fence::QueueSignal(transfer.queue, transfer.consumer_fence.get());
-          if (transfer.consumer_value != utils::gpu_fence::NO_SIGNAL) {
-            transfer.conversion_pending = false;
-            transfer.tagged_frame.reset();
-          }
+  utils::dlss::frame_generation::InputCompletion completion;
+  utils::dlss::frame_generation::FinishFrame(options, &completion);
+  if (transferred) {
+    std::unique_lock lock(provided_frame.mutex);
+    auto& transfer = hudless_transfer;
+    if (completion.fence && transfer.tagged_frame == completion.frame_index) {
+      auto* queue = reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(transfer.queue->get_native()));
+      if (SUCCEEDED(queue->Wait(completion.fence.Get(), completion.value))) {
+        transfer.consumer_value = utils::gpu_fence::QueueSignal(transfer.queue, transfer.consumer_fence.get());
+        if (transfer.consumer_value != utils::gpu_fence::NO_SIGNAL) {
+          transfer.conversion_pending = false;
+          transfer.tagged_frame.reset();
         }
       }
-      if (transfer.tagged_frame) {
-        utils::log::e("Streamline: could not retire HUD-less frame ", *transfer.tagged_frame);
-        transfer.failed = true;
-        provided_frame.status.state = FrameGenerationState::FAILED;
-        provided_frame.status.reason = "HUD-less texture retirement failed";
-      }
     }
-    if (frame_generation_config.on_frame_completed) {
-      frame_generation_config.on_frame_completed(completion);
+    if (transfer.tagged_frame) {
+      utils::log::e("Streamline: could not retire HUD-less frame ", *transfer.tagged_frame);
+      transfer.failed = true;
+      provided_frame.status.state = FrameGenerationState::FAILED;
+      provided_frame.status.reason = "HUD-less texture retirement failed";
     }
-  } else {
-    utils::dlss::frame_generation::FinishFrame(options);
+  }
+  if (frame_generation_config.on_frame_completed) {
+    frame_generation_config.on_frame_completed(completion);
+  }
+  if (completion.frames_actually_presented > 1u) {
+    std::unique_lock lock(provided_frame.mutex);
+    auto& status = provided_frame.status;
+    if (status.state == FrameGenerationState::READY && static_cast<uint32_t>(status.frame_index) == completion.frame_index) {
+      status.state = FrameGenerationState::ACTIVE;
+    }
   }
 }
 
@@ -939,7 +946,7 @@ inline FrameGenerationStatus CopyFrameGenerationStatus() {
     const std::shared_lock lock(internal::provided_frame.mutex);
     status = internal::provided_frame.status;
   }
-  if (status.state == FrameGenerationState::READY) {
+  if (status.IsReady()) {
     const auto backend = utils::dlss::frame_generation::CopyStatus();
     if (backend.state_query_failed || !backend.state_ok) {
       status.state = FrameGenerationState::FAILED;

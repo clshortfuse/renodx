@@ -150,6 +150,9 @@ inline utils::settings::Settings CreateFrameGenerationSettings(
           case streamline::FrameGenerationState::FAILED:
             ImGui::TextWrapped("Frame Generation: Failed - %s", status.reason.c_str());
             break;
+          case streamline::FrameGenerationState::ACTIVE:
+            ImGui::TextUnformatted("Frame Generation: Active");
+            break;
           case streamline::FrameGenerationState::READY:
             ImGui::TextUnformatted("Frame Generation: Ready");
             break;
