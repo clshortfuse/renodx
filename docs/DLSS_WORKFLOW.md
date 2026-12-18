@@ -130,6 +130,14 @@ chain and applying its color space. An in-place buffer resize keeps the same
 chain; releasing it clears readiness before native release, even when the
 device survives. Readiness is not a generated-frame count.
 
+For a D3D11 host with a separate D3D12 output, a host `ResizeBuffers` resets
+frame inputs and releases host sources without destroying the output chain.
+The next host Present checks the new dimensions and required buffer count.
+A same-size reset with enough buffers should not recreate or resize the output
+unless recovery was already pending. Test this after FG becomes active: verify
+retained Off, recovery, current input tags and consecutive generated-frame
+evidence. Test an actual size change separately from a same-size reset.
+
 ### Capturing D3D11 temporal inputs
 
 Call `unity_frame_capture::Use` on attach and detach even when frame generation

@@ -2282,7 +2282,8 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   const std::unique_lock lock(proxy_resize.mutex);
   proxy_resize.width = primary_swapchain_desc.texture.width;
   proxy_resize.height = primary_swapchain_desc.texture.height;
-  proxy_resize.pending = true;
+  proxy_resize.check_buffer_count = true;
+  proxy_resize.pending = proxy_resize.pending || proxy_resize.width != proxy_resize.last_width || proxy_resize.height != proxy_resize.last_height;
 }
 
 static void ReleaseProxySwapChain() {
@@ -2363,6 +2364,12 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   reshade::log::message(reshade::log::level::info, "ProxyTrace teardown: before-reset complete; clones begin");
 #endif
   ReleaseOutputSources(swapchain);
+  // The host buffers are gone, but the separate output chain can still be presenting.
+  // OnInitSwapchain schedules any required output resize on the presenting thread.
+  if (resize && device->get_api() == reshade::api::device_api::d3d11 && proxy_device_12 != nullptr && proxy_swap_chain != nullptr) {
+    last_device_proxy_shared_resource = {0u};
+    return;
+  }
 #ifndef NDEBUG
   reshade::log::message(reshade::log::level::info, "ProxyTrace teardown: clones complete; resources begin");
 #endif
