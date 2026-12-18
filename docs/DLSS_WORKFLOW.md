@@ -134,6 +134,26 @@ match `FrameIndex()` to the application frame: zero is a valid frame ID, not
 an absence sentinel. The copy preserves source pixels; it does not establish
 that another queue or the SDK has finished reading them.
 
+For a pre-UI scene, use `CreateSnapshot` with a compatible typed view. Copy
+before the source is overwritten and keep the snapshot and view alive through
+handoff. Unity's direct and intermediate copies both finish in `AfterCopy`.
+
+`Preprocessor` now takes a ReShade device, resource handles and an immediate
+command list instead of native D3D11 pointers. Prepare motion before exposure,
+keep shader bytecode alive for the cached passes, and clear compute bindings
+between dispatches and vendor evaluation. Restore the game's original compute
+state afterward. Reset cached outputs before destroying the device.
+
+For a D3D11 capture like Tunic's, supply frame-matched inputs and orientation
+to `D3D11Integration`. Missing UI coverage disables recomposition for that
+submission only. Leave the alpha slot empty without moving scene color from
+`u3`. A failed synchronization is not a missing mask: do not reuse busy inputs.
+
+Borrow `HudlessInput::producer_commands` only during synchronous resolve.
+Copy on the producer's immediate list between its reuse wait and ready signal.
+The D3D12 output queue encodes the pre-UI snapshot using the captured output
+settings. Do not record source work on the output worker.
+
 ### Submitting an application frame
 
 Call `TryBeginSimulation(frame_index)` only from a known application
@@ -159,7 +179,12 @@ SDK shutdown. On a bound, feature-ready runtime, Off does not require input
 dimensions, formats, or a backbuffer count. Leave unknown values unset rather
 than inventing sizes before the first capture. Fixed and Automatic still
 require valid frame dimensions, formats, and a backbuffer count.
-A successful submission alone does not establish generation.
+The shared provider reports **Ready** on successful submission. It promotes
+that same frame to **Active** only when the completion reports more than one
+present across consecutive application frame IDs. The first measurement after
+a gap, reset, failed marker or failed query cannot establish generation.
+Discarding an ambiguous count does not discard a valid retirement fence.
+Neither Ready nor Active forces a temporal history reset.
 
 Pass the current saved Reflex preference even when frame generation is Off or
 temporarily suspended. Active frame generation promotes Reflex Off to On without
