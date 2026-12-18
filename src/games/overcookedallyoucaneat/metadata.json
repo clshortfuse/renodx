@@ -1,0 +1,12 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "overcookedallyoucaneat",
+  "title": "Overcooked! All You Can Eat",
+  "status": "experimental",
+  "deploy": {
+    "steam_appid": 1243830,
+    "game_exe": "Overcooked All You Can Eat.exe",
+    "architecture": ["x64"],
+    "api": "d3d11"
+  }
+}
