@@ -162,6 +162,24 @@ struct HudlessInput {
 
 using HudlessSourceCallback = HudlessInput (*)();
 
+struct UIReplayBlend {
+  enum class Mode { SKIP, REPLACE, SOURCE_OVER };
+
+  uint32_t write_mask = 0u;
+  bool enabled = false;
+  bool add = false;
+  bool source_one = false;
+  bool source_alpha = false;
+  bool inverse_source_alpha_destination = false;
+
+  [[nodiscard]] constexpr Mode Classify() const {
+    if ((write_mask & 7u) != 7u) return Mode::SKIP;
+    if (!enabled) return Mode::REPLACE;
+    if (add && (source_one || source_alpha) && inverse_source_alpha_destination) return Mode::SOURCE_OVER;
+    return Mode::SKIP;
+  }
+};
+
 struct UIComposition {
   reshade::api::device* device = nullptr;
   reshade::api::resource accumulation = {};
@@ -418,17 +436,15 @@ struct UIComposition {
          && target_desc.texture.height == coverage_desc.texture.height
          && target_desc.texture.samples == 1u && target_desc.texture.depth_or_layers == 1u;
     const auto& original = blend.RenderTarget[0];
-    if ((original.RenderTargetWriteMask & 7u) == 0u
-        || (original.BlendEnable != FALSE && original.BlendOp == D3D11_BLEND_OP_ADD
-            && original.DestBlend == D3D11_BLEND_ONE
-            && (original.SrcBlend == D3D11_BLEND_ONE || original.SrcBlend == D3D11_BLEND_SRC_ALPHA))) {
-      return;
-    }
-    const bool source_over = original.BlendEnable != FALSE && original.BlendOp == D3D11_BLEND_OP_ADD
-        && original.DestBlend == D3D11_BLEND_INV_SRC_ALPHA
-        && (original.SrcBlend == D3D11_BLEND_ONE || original.SrcBlend == D3D11_BLEND_SRC_ALPHA);
-    if (!safe || !source_over || blend.AlphaToCoverageEnable != FALSE
-        || (original.RenderTargetWriteMask & 7u) != 7u) return;
+    const UIReplayBlend color = {
+        .write_mask = original.RenderTargetWriteMask,
+        .enabled = original.BlendEnable != FALSE,
+        .add = original.BlendOp == D3D11_BLEND_OP_ADD,
+        .source_one = original.SrcBlend == D3D11_BLEND_ONE,
+        .source_alpha = original.SrcBlend == D3D11_BLEND_SRC_ALPHA,
+        .inverse_source_alpha_destination = original.DestBlend == D3D11_BLEND_INV_SRC_ALPHA,
+    };
+    if (!safe || blend.AlphaToCoverageEnable != FALSE || color.Classify() != UIReplayBlend::Mode::SOURCE_OVER) return;
     command_list->bind_pipeline(reshade::api::pipeline_stage::output_merger, coverage_blend);
     const auto state = reshade::api::dynamic_state::sample_mask;
     command_list->bind_pipeline_states(1u, &state, &sample_mask);

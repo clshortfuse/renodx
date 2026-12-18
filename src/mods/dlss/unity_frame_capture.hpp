@@ -60,7 +60,7 @@ static Capture capture;
   } else {
     frame.commands = capture.commands;
     frame.hudless = capture.hudless_srv;
-    frame.coverage = capture.alpha_srv;
+    frame.coverage = capture.composition.complete ? capture.alpha_srv : reshade::api::resource_view{};
   }
   return frame;
 }
@@ -113,10 +113,6 @@ inline auto observe_ui = []<typename Context>(Context& command)
     result.post_callback = [](Context& draw, const void*) {
       if (!capture.active) return;
       capture.composition.Replay(&draw, {reinterpret_cast<uintptr_t>(capture.ui_target.Get())});
-      if (!capture.composition.complete) {
-        capture.valid = false;
-        capture.invalid_reason = "Unsupported UI draw state";
-      }
     };
   }
   return result;

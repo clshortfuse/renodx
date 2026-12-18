@@ -7,6 +7,22 @@
 
 int main() {
   namespace sl_output = renodx::mods::streamline;
+  using sl_output::UIReplayBlend;
+  using Mode = UIReplayBlend::Mode;
+  UIReplayBlend color = {.write_mask = 7u, .enabled = true, .add = true, .source_alpha = true, .inverse_source_alpha_destination = true};
+  if (color.Classify() != Mode::SOURCE_OVER) return 2;
+  color.source_alpha = false;
+  if (color.Classify() != Mode::SKIP) return 3;
+  color.source_one = true;
+  color.write_mask = 15u;
+  if (color.Classify() != Mode::SOURCE_OVER) return 4;
+  color.inverse_source_alpha_destination = false;
+  if (color.Classify() != Mode::SKIP) return 5;
+  color.enabled = false;
+  if (color.Classify() != Mode::REPLACE) return 6;
+  color.write_mask = 3u;
+  if (color.Classify() != Mode::SKIP) return 7;
+
   sl_output::ShaderConstants output = {
       .peak_white_nits = 800.f,
       .diffuse_white_nits = 200.f,

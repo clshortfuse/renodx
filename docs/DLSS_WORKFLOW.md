@@ -67,6 +67,12 @@ the buffer and stride from the matching upload before drawing and clear stream
 sides of the final target's diagonal: a successful present and a correctly
 bound scene texture did not catch missing lower-right coverage in Hat.
 
+`UIReplayBlend` classifies full-RGB source-over draws (straight or premultiplied)
+for both D3D9 and D3D11. Only Hat's known UI shaders also replay opaque
+replacement draws. Skip unsupported draws without discarding earlier coverage.
+Unity omits incomplete coverage but still invalidates a scene when its UI target
+is overwritten by a copy or clear.
+
 For HUD coverage, start at the destination of the completed final scene draw
 after `RenderIntermediatePass`. Check both the translucent credits and the red
 star over the character in gameplay. The star shaders discard on texture

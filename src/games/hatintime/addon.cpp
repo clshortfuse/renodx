@@ -533,14 +533,25 @@ void ReplayUI(reshade::api::command_list* list, uint32_t count, uint32_t first, 
     Microsoft::WRL::ComPtr<IDirect3DSurface9> other;
     if (SUCCEEDED(host->GetRenderTarget(i, &other)) && other) return;
   }
-  DWORD mask, blend, src, dst, op, z, write, stencil;
-  if (FAILED(host->GetRenderState(D3DRS_COLORWRITEENABLE, &mask)) || (mask & 7) != 7
+  DWORD mask, blend, z, write, stencil;
+  if (FAILED(host->GetRenderState(D3DRS_COLORWRITEENABLE, &mask))
       || FAILED(host->GetRenderState(D3DRS_ZENABLE, &z)) || FAILED(host->GetRenderState(D3DRS_ZWRITEENABLE, &write))
       || (z && write) || FAILED(host->GetRenderState(D3DRS_STENCILENABLE, &stencil)) || stencil
       || FAILED(host->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend))) return;
-  if (blend && (FAILED(host->GetRenderState(D3DRS_SRCBLEND, &src)) || (src != D3DBLEND_SRCALPHA && src != D3DBLEND_ONE)
-                || FAILED(host->GetRenderState(D3DRS_DESTBLEND, &dst)) || dst != D3DBLEND_INVSRCALPHA
-                || FAILED(host->GetRenderState(D3DRS_BLENDOP, &op)) || op != D3DBLENDOP_ADD)) return;
+  DWORD src = 0, dst = 0, op = 0;
+  if (blend && (FAILED(host->GetRenderState(D3DRS_SRCBLEND, &src))
+                || FAILED(host->GetRenderState(D3DRS_DESTBLEND, &dst))
+                || FAILED(host->GetRenderState(D3DRS_BLENDOP, &op)))) return;
+  using renodx::mods::streamline::UIReplayBlend;
+  const auto mode = UIReplayBlend{
+      .write_mask = mask,
+      .enabled = blend != 0,
+      .add = op == D3DBLENDOP_ADD,
+      .source_one = src == D3DBLEND_ONE,
+      .source_alpha = src == D3DBLEND_SRCALPHA,
+      .inverse_source_alpha_destination = dst == D3DBLEND_INVSRCALPHA,
+  }.Classify();
+  if (mode == UIReplayBlend::Mode::SKIP) return;
 
   // ReShade publishes temporary UP buffers before the real draw without binding them on the device.
   // Preserve the native stream bindings and raster bounds for the original draw.
@@ -557,7 +568,7 @@ void ReplayUI(reshade::api::command_list* list, uint32_t count, uint32_t first, 
       && SUCCEEDED(host->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE))
       && SUCCEEDED(host->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD))
       && SUCCEEDED(host->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO))
-      && SUCCEEDED(host->SetRenderState(D3DRS_DESTBLEND, blend ? D3DBLEND_INVSRCALPHA : D3DBLEND_ZERO))
+      && SUCCEEDED(host->SetRenderState(D3DRS_DESTBLEND, mode == UIReplayBlend::Mode::SOURCE_OVER ? D3DBLEND_INVSRCALPHA : D3DBLEND_ZERO))
       && (!ui.vertices || SUCCEEDED(host->SetStreamSource(0, ui.vertices.Get(), ui.offset, ui.stride)))
       && (!base || !ui.indexes || SUCCEEDED(host->SetIndices(ui.indexes.Get())))) {
     if (base) list->draw_indexed(count, 1, first, *base, 0);
