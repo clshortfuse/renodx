@@ -1489,8 +1489,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
             input.temporal = reconstruction->pending_temporal;
             input.depth = {reinterpret_cast<uintptr_t>(slot.depth.Get())};
             input.motion_vectors = {reinterpret_cast<uintptr_t>(slot.motion.Get())};
-            input.options.ui_recomposition &= slot.opacity_ready;
-            if (input.options.ui_recomposition) {
+            if (input.options.ui_recomposition && slot.opacity_ready) {
               input.ui_alpha = {reinterpret_cast<uintptr_t>(slot.opacity.Get())};
             }
             input.capture_frame_index = input.temporal.frame_index;

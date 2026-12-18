@@ -74,11 +74,12 @@ struct D3D11FrameInputs : D3D11TemporalInputs {
   reshade::api::resource_view oriented_color = {};
   utils::render::RenderPass pass;
 
-  [[nodiscard]] bool TryAllocate(reshade::api::device* device, uint32_t width, uint32_t height) {
+  [[nodiscard]] bool TryAllocate(reshade::api::device* device, uint32_t width, uint32_t height, bool coverage = true) {
     using namespace reshade::api;
     constexpr auto usage = resource_usage::shader_resource | resource_usage::unordered_access;
-    if (!TryAllocatePairs(device, width, height, true)) return false;
-    for (size_t i = 0; i < FORMATS.size(); ++i) {
+    if (!TryAllocatePairs(device, width, height, coverage)) return false;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      if (!pairs[i].host_shared_resource.handle) continue;
       if (!device->create_resource_view(pairs[i].host_shared_resource, resource_usage::unordered_access,
                                         resource_view_desc(FORMATS[i]), &uavs[i])) {
         reshade::log::message(reshade::log::level::error, "DLSS-G: could not allocate shared temporal input or write view.");

@@ -370,10 +370,13 @@ inline renodx::mods::streamline::HudlessInput GetHudlessSource() {
   auto* source_device = bridge.d3d11_device;
   if (bridge.ui.active) {
     auto& ui = bridge.ui;
-    if (!renodx::mods::streamline::TryWaitForD3D11FrameInputWrite()
-        || !ui.ExtractAlpha(ui.command_list, ui.accumulation, bridge.inputs.pairs[2].host_shared_resource)) {
-      ui.complete = false;
+    if (!renodx::mods::streamline::TryWaitForD3D11FrameInputWrite()) {
+      bridge.hudless.ready = false;
+      bridge.status.hudless_handoff_frame_index = UINT64_MAX;
+      RecordFailureLocked(BridgeFailure::TEMPORAL_INPUTS);
+      return {};
     }
+    ui.complete = ui.ExtractAlpha(ui.command_list, ui.accumulation, bridge.inputs.pairs[2].host_shared_resource);
   }
   bridge.status.hudless_handoff_frame_index = UINT64_MAX;
   if (!IsActive() || source_device == nullptr
@@ -410,9 +413,9 @@ inline renodx::mods::streamline::FrameInput GetFrame() {
   };
   bridge.inputs.Bind(&frame);
   const bool requested = frame.options.mode != renodx::utils::dlss::frame_generation::Mode::OFF;
-  const bool ui_alpha_valid = bridge.ui.complete && bridge.ui.frame_index == status.frame_index;
+  if (!bridge.ui.complete || bridge.ui.frame_index != status.frame_index) frame.ui_alpha = {};
   const auto& temporal = frame.temporal;
-  frame.ready = requested && IsActive() && status.resources_ready && status.frame_ready && ui_alpha_valid
+  frame.ready = requested && IsActive() && status.resources_ready && status.frame_ready
                 && status.frame_index == temporal.frame_index
                 && status.hudless_handoff_frame_index == status.frame_index
                 && temporal.projection_valid && temporal.camera_matrices_valid
@@ -435,8 +438,6 @@ inline renodx::mods::streamline::FrameInput GetFrame() {
     frame.waiting_reason = "Waiting for temporal resources";
   } else if (!status.frame_ready) {
     frame.waiting_reason = "Waiting for depth and motion";
-  } else if (!ui_alpha_valid) {
-    frame.waiting_reason = "Waiting for matching UI coverage";
   } else if (status.hudless_handoff_frame_index != status.frame_index) {
     frame.waiting_reason = "Waiting for matching HUD-less frame";
   } else if (!frame.ready) {

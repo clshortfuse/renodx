@@ -92,7 +92,7 @@ renodx::mods::streamline::HudlessInput GetHudlessSource() {
   published.frame.capture_frame_index.reset();
   const auto& frame = published.frame;
   if (!IsFrameGenerationEnabled() || !published.color || frame.failed || !frame.device || !frame.depth.handle || !frame.motion_vectors.handle
-      || (frame.options.ui_recomposition && !frame.ui_alpha.handle) || !frame.temporal.projection_valid || !frame.temporal.camera_matrices_valid
+      || !frame.temporal.projection_valid || !frame.temporal.camera_matrices_valid
       || !frame.temporal.camera.valid || !frame.temporal.camera.position_valid) return {};
   published.offered_color = std::move(published.color);
   published.frame.capture_frame_index = published.frame.temporal.frame_index;
@@ -766,9 +766,6 @@ void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
       fg_inputs.Bind(&published.frame);
       if (!scene.composition.complete) {
         published.frame.ui_alpha = {};
-        if (published.frame.options.ui_recomposition) {
-          published.frame.waiting_reason = "Waiting for matching UI coverage";
-        }
       }
     }
     published.source_device = swapchain->get_device();

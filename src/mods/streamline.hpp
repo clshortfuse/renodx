@@ -708,8 +708,7 @@ static void OnSubmitProvidedFrame(reshade::api::command_queue* queue, reshade::a
   bool inputs_retained = false;
   auto* device = queue->get_device();
   if (requested && input.ready && !input.failed && device == input.device && device == hudless.device
-      && input.depth.handle && input.motion_vectors.handle && hudless.resource.handle
-      && (!input.options.ui_recomposition || input.ui_alpha.handle) && back_buffer.handle) {
+      && input.depth.handle && input.motion_vectors.handle && hudless.resource.handle && back_buffer.handle) {
     const auto output = device->get_resource_desc(back_buffer);
     const auto depth = device->get_resource_desc(input.depth);
     const auto motion = device->get_resource_desc(input.motion_vectors);
@@ -721,6 +720,7 @@ static void OnSubmitProvidedFrame(reshade::api::command_queue* queue, reshade::a
         && reshade::api::format_to_default_typed(color.texture.format, 0u)
             == reshade::api::format_to_default_typed(output.texture.format, 0u)) {
       options = input.options;
+      options.ui_recomposition &= input.ui_alpha.handle != 0u;
       options.retain_resources_when_off = true;
       options.width = output.texture.width;
       options.height = output.texture.height;

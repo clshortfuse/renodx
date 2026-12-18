@@ -103,8 +103,9 @@ class D3D11Integration : public Settings {
     assert(device->get_api() == reshade::api::device_api::d3d11 && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE);
     auto& inputs = owner.inputs;
     auto& pass = inputs.pass;
-    if (!inputs.Matches(device, temporal.render_width, temporal.render_height, true)) {
-      if (!inputs.TryRelease() || !inputs.TryAllocate(device, temporal.render_width, temporal.render_height)) {
+    const bool coverage = capture.coverage.handle != 0u;
+    if (!inputs.Matches(device, temporal.render_width, temporal.render_height, coverage)) {
+      if (!inputs.TryRelease() || !inputs.TryAllocate(device, temporal.render_width, temporal.render_height, coverage)) {
         frame.failed = true;
         frame.waiting_reason = "Temporal input allocation failed";
         return {};
@@ -124,7 +125,7 @@ class D3D11Integration : public Settings {
     views[1] = capture.motion;
     views[2] = capture.coverage;
     views[3] = capture.hudless;
-    const std::array<uint32_t, 3> flags = {capture.reflect_y, 1u, capture.reflect_color_y};
+    const std::array<uint32_t, 3> flags = {capture.reflect_y, coverage, capture.reflect_color_y};
     owner.constants[0] = capture.motion_scale[0];
     owner.constants[1] = capture.motion_scale[1];
     std::memcpy(owner.constants.data() + 2, flags.data(), sizeof(flags));
