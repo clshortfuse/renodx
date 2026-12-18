@@ -40,7 +40,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     {0xBE8F73B4, {.crc32 = 0xBE8F73B4, .on_draw = [](auto* list) { return dlaa::CaptureJitter(list, 1); }}},
     {0x4729683B, {.crc32 = 0x4729683B, .on_drawn = dlaa::AfterSceneTaa}},
 #endif
-    {0xF68D39B5, {}}  // SDR
+    {0xF68D39B5, {.crc32 = 0xF68D39B5}}  // SDR
 };
 
 ShaderInjectData shader_injection;
@@ -446,15 +446,19 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
-      reshade::unregister_addon(h_module);
       break;
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
-  if (renodx::utils::settings::FindSetting("ProcessingForceHDR")->GetValue() == 1.f) {
+  static bool use_swapchain = false;
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    use_swapchain = renodx::utils::settings::FindSetting("ProcessingForceHDR")->GetValue() == 1.f;
+  }
+  if (use_swapchain) {
     renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   }
+  if (fdw_reason == DLL_PROCESS_DETACH) reshade::unregister_addon(h_module);
 
   return TRUE;
 }
