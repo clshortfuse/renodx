@@ -17,12 +17,13 @@ float4 main(float2 uv: TEXCOORD0) : COLOR {
   float4 o;
   o.a = scene.a;
 
+  // Decode as sRGB: the GammaCorrection setting (2.2 by default) converts to the 2.2 the display used.
   if (RENODX_TONE_MAP_TYPE == 0.f) {
-    o.rgb = renodx::color::gamma::DecodeSafe(graded_sdr, 2.2f);
+    o.rgb = renodx::color::srgb::DecodeSafe(graded_sdr);
   } else {
     // Neutral HDR: the vanilla image below SDR white, and only what the 8-bit target clipped extended.
-    float3 untonemapped = renodx::color::gamma::DecodeSafe(color, 2.2f);
-    float3 vanilla_linear = renodx::color::gamma::DecodeSafe(graded_sdr, 2.2f);
+    float3 untonemapped = renodx::color::srgb::DecodeSafe(color);
+    float3 vanilla_linear = renodx::color::srgb::DecodeSafe(graded_sdr);
     float y_hdr = dot(untonemapped, kLumaWeights);
     float y_sdr = dot(saturate(untonemapped), kLumaWeights);
     float peak = max(RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS, 1.001f);
