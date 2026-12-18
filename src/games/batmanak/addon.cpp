@@ -48,7 +48,10 @@ renodx::mods::shader::CustomShader CreateTonemapShader(uint32_t hash, std::span<
   shader.on_drawn = [](reshade::api::command_list* list) {
     const auto source = std::exchange(tonemap_clone, {});
     if (source.handle != 0) batmanak::dlss::frame_generation::CaptureHudlessColor(list, source, batmanak::dlss::g_present_count,
-        {reinterpret_cast<const float*>(&shader_injection), sizeof(shader_injection) / sizeof(float)});
+        renodx::mods::streamline::MakeHudlessConstants(shader_injection, {
+            .gamma_correction = shader_injection.gamma_correction,
+            .swap_chain_clamp_color_space = renodx::mods::streamline::COLOR_SPACE_BT2020,
+        }));
   };
   return shader;
 }
