@@ -802,7 +802,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           auto* setting = new renodx::utils::settings::Setting{
               .key = "Upgrade_" + key,
               .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-              .default_value = (key == "R8G8B8A8_TYPELESS") ? 1.f : 0.f,
+              .default_value = (key == "R8G8B8A8_TYPELESS" || key == "R11G11B10_FLOAT") ? 1.f : 0.f,
               .label = key,
               .section = "Resource Upgrades",
               .labels = {
@@ -815,6 +815,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               .is_visible = []() { return settings[0]->GetValue() >= 2; },
           };
           renodx::utils::settings::LoadSetting(renodx::utils::settings::global_name, setting);
+          // One-time migration (2026-12-18): upgrading the R11G11B10 scene chain to
+          // RGBA16F (create-time) is what removes the sky banding; installs that
+          // predate the fix have this stored as 0. Force it once, then respect the ini.
+          if (key == "R11G11B10_FLOAT"
+              && renodx::utils::settings::ReadGlobalString("R11B10Upgraded").empty()) {
+            setting->Set(1.f);
+            setting->WriteToConfig(renodx::utils::settings::global_name);
+            renodx::utils::settings::WriteGlobalString("R11B10Upgraded", "1");
+          }
           settings.push_back(setting);
 
           auto value = setting->GetValue();
@@ -830,6 +839,17 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                 .usage_include = reshade::api::resource_usage::render_target,
             };
             base_target.dimensions.depth = 1;
+            if (key == "R11G11B10_FLOAT") {
+              // The R11G11B10 scene chain (CameraColor / CameraColorBufferMipChain,
+              // SSSCameraFiltering, CameraSSSDiffuseLighting) is written by compute
+              // UAVs. The D3D11 view-cloning path cannot redirect UAV binds, so
+              // cloning every R11G11B10 target turned the screen black. Use the
+              // create-time upgrade instead: the resource itself is created as
+              // RGBA16F and every view (RTV / SRV / UAV) is remapped. This also
+              // removes the undithered 5-bit-mantissa blue quantization that shows
+              // up as the sky banding (CameraColor is B10G11R11 in the game).
+              base_target.use_resource_view_cloning = false;
+            }
             if (key == "R8G8B8A8_TYPELESS") {
               // Cities: Skylines II: only the scene LDR target (#0 RenderTexture-2D-3840x2160)
               // and the UI background (#18 UIUserBackground) may be upgraded. Every other
