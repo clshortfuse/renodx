@@ -78,6 +78,7 @@ struct ShaderInjectData {
   float tone_map_hue_shift_method;      // 0 clip, 1 sdr modified, 2 ap1 roll-off, 3/4 aces fitted
   float tone_map_hue_shift_modifier;    // saturation of the SDR_MODIFIED reference color
   float swap_chain_output_dither_bits;  // 0 off, 8/10/12-bit output dither
+  float sdr_output;                     // 1 = SDR display fallback: scale/clamp to 1.0 instead of nits
 };
 
 #ifndef __cplusplus
@@ -128,6 +129,8 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_TONE_MAP_HUE_SHIFT_METHOD       shader_injection.tone_map_hue_shift_method
 #define RENODX_TONE_MAP_HUE_SHIFT_MODIFIER     shader_injection.tone_map_hue_shift_modifier
 #define RENODX_SWAP_CHAIN_OUTPUT_DITHER_BITS   shader_injection.swap_chain_output_dither_bits
+#define RENODX_SWAP_CHAIN_SCALING_NITS (shader_injection.sdr_output > 0.5f ? 1.f : RENODX_GRAPHICS_WHITE_NITS)
+#define RENODX_SWAP_CHAIN_CLAMP_NITS   (shader_injection.sdr_output > 0.5f ? 1.f : RENODX_PEAK_WHITE_NITS)
 
 #include "../../shaders/renodx.hlsl"
 

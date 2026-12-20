@@ -43,12 +43,17 @@ enum HealthState : int {
   HEALTH_NO_SCENE_SHADER = 2,
   HEALTH_NOT_HDR = 3,
   HEALTH_SIZE_MISMATCH = 4,
+  HEALTH_SDR_FALLBACK = 5,
 };
 
 std::atomic<int> g_health_state = HEALTH_PENDING;
 std::atomic<uint32_t> g_health_width = 0;
 std::atomic<uint32_t> g_health_height = 0;
 std::atomic<bool> g_peak_auto_done = false;
+std::atomic<bool> g_sdr_auto_done = false;
+std::atomic<bool> g_sdr_fallback = false;
+static bool g_startup_sdr = false;
+static bool g_tone_map_key_existed = false;
 
 // Reads the peak luminance of the monitor the game window is on.
 // Returns 0 when the information is unavailable (HDR off, remote session, ...).
@@ -90,6 +95,79 @@ static float DetectDisplayPeakNits(void* hwnd) {
   return peak;
 }
 
+// True when the monitor the game window is on is currently in HDR mode
+// (DXGI output ColorSpace == ST.2084). MaxLuminance is hardware capability and stays
+// >0 with the system HDR toggle off, so it cannot be used for the current state.
+static bool DetectDisplayHdrActive(void* hwnd) {
+  const HMONITOR monitor =
+      (hwnd == nullptr)
+          ? ::MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY)
+          : ::MonitorFromWindow(static_cast<HWND>(hwnd), MONITOR_DEFAULTTOPRIMARY);
+  if (monitor == nullptr) return false;
+  IDXGIFactory1* factory = nullptr;
+  if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+
+  bool active = false;
+  for (UINT adapter_index = 0;; ++adapter_index) {
+    IDXGIAdapter1* adapter = nullptr;
+    if (FAILED(factory->EnumAdapters1(adapter_index, &adapter)) || adapter == nullptr) break;
+
+    for (UINT output_index = 0;; ++output_index) {
+      IDXGIOutput* output = nullptr;
+      if (FAILED(adapter->EnumOutputs(output_index, &output)) || output == nullptr) break;
+
+      DXGI_OUTPUT_DESC output_desc = {};
+      if (SUCCEEDED(output->GetDesc(&output_desc)) && output_desc.Monitor == monitor) {
+        IDXGIOutput6* output6 = nullptr;
+        if (SUCCEEDED(output->QueryInterface(IID_PPV_ARGS(&output6)))) {
+          DXGI_OUTPUT_DESC1 desc1 = {};
+          if (SUCCEEDED(output6->GetDesc1(&desc1))) {
+            active = desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+          }
+          output6->Release();
+        }
+      }
+      output->Release();
+    }
+    adapter->Release();
+  }
+  factory->Release();
+  return active;
+}
+
+// Runs before the swap chain is created (registered before mods::swapchain::Use, so it is
+// called before the swapchain mod's own handler). CreateDXGIFactory1 fails inside DllMain,
+// so this is the first point where the system HDR state can be detected reliably.
+static bool OnCreateSwapchainDetect(reshade::api::device_api, reshade::api::swapchain_desc&, void* hwnd) {
+  const bool system_hdr_on = DetectDisplayHdrActive(hwnd);
+  g_startup_sdr = !system_hdr_on;
+  if (g_startup_sdr) {
+    // SDR display: keep the game's SDR swap chain (r8g8b8a8) and encode sRGB; scale/clamp
+    // to 1.0 instead of nits. HDR10 PQ on an SDR display gets tonemapped again by Windows.
+    renodx::mods::swapchain::SetUseHDR10(false);
+    renodx::mods::swapchain::target_format = reshade::api::format::r8g8b8a8_unorm;
+    renodx::mods::swapchain::target_color_space = reshade::api::color_space::srgb;
+    shader_injection.swap_chain_encoding = 1.f;              // ENCODING_SRGB
+    shader_injection.swap_chain_encoding_color_space = 0.f;  // BT709
+    shader_injection.swap_chain_clamp_color_space = 0.f;     // BT709
+    shader_injection.swap_chain_decoding = 0.f;              // linear (scene output is linear)
+    shader_injection.sdr_output = 1.f;                       // swap-chain scaling/clamp = 1.0
+  }
+  if (!g_tone_map_key_existed) {
+    g_tone_map_key_existed = true;
+    if (g_startup_sdr) {
+      renodx::utils::settings::UpdateSetting("ToneMapType", 3.f);
+      reshade::log::message(reshade::log::level::info,
+                            "[CS2] first launch on SDR: Tone Mapper set to RenoDRT (shadow detail); HDR defaults to Vanilla.");
+    }
+  }
+  reshade::log::message(reshade::log::level::info,
+                        g_startup_sdr
+                            ? "[CS2] swap chain: SDR display detected (Windows HDR off) -> SDR output"
+                            : "[CS2] swap chain: HDR display detected (Windows HDR on) -> HDR10 output");
+  return false;
+}
+
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "SettingsMode",
@@ -128,13 +206,17 @@ renodx::utils::settings::Settings settings = {
               snprintf(text, sizeof(text), "HDR active - %ux%u, scene shader replaced",
                        g_health_width.load(), g_health_height.load());
               break;
+            case HEALTH_SDR_FALLBACK:
+              color = ImVec4(1.f, 0.85f, 0.2f, 1.f);
+              snprintf(text, sizeof(text), "SDR mode - Windows HDR off, shadow-preserving tonemap active");
+              break;
             case HEALTH_NO_SCENE_SHADER:
               color = ImVec4(1.f, 0.35f, 0.35f, 1.f);
               snprintf(text, sizeof(text), "HDR inactive - scene shader was not replaced (game update?)");
               break;
             case HEALTH_NOT_HDR:
               color = ImVec4(1.f, 0.35f, 0.35f, 1.f);
-              snprintf(text, sizeof(text), "HDR inactive - swap chain is not HDR");
+              snprintf(text, sizeof(text), "HDR inactive - Windows HDR is on but the swap chain is not HDR");
               break;
             case HEALTH_SIZE_MISMATCH:
               color = ImVec4(1.f, 0.55f, 0.2f, 1.f);
@@ -565,9 +647,13 @@ void OnHealthCheckPresent(reshade::api::command_queue* queue,
   auto* device = queue->get_device();
   const auto back_buffer_desc = device->get_resource_desc(swapchain->get_current_back_buffer());
   const auto swapchain_format = static_cast<uint32_t>(back_buffer_desc.texture.format);
-  const bool hdr_output = swapchain_format == static_cast<uint32_t>(reshade::api::format::r10g10b10a2_unorm)
-                          || swapchain_format == static_cast<uint32_t>(reshade::api::format::r16g16b16a16_float);
-
+  // hdr_output must reflect the swap chain's present color space, not the (MOD-upgraded)
+  // back buffer format: the upgrade forces the back buffer to 16F even on SDR swap chains,
+  // which previously read as "HDR active" and showed a green status on SDR displays.
+  const auto present_cs = swapchain->get_color_space();
+  const bool hdr_output = present_cs == reshade::api::color_space::hdr10_pq
+                          || present_cs == reshade::api::color_space::hdr10_hlg
+                          || present_cs == reshade::api::color_space::scrgb;
 
   bool size_matches = true;
   if (auto hwnd = swapchain->get_hwnd(); hwnd != nullptr) {
@@ -581,10 +667,24 @@ void OnHealthCheckPresent(reshade::api::command_queue* queue,
   g_health_width = back_buffer_desc.texture.width;
   g_health_height = back_buffer_desc.texture.height;
 
+  // Windows HDR state: MaxLuminance is hardware capability (stays >0 with the HDR toggle
+  // off) and the swap chain color space reflects the MOD's own upgrade, so neither can be
+  // used here. Read the game display's current DXGI output color space instead.
+  const bool system_hdr_on = DetectDisplayHdrActive(swapchain->get_hwnd());
+  g_sdr_fallback = !system_hdr_on;
+  if (!system_hdr_on && !g_sdr_auto_done.exchange(true)) {
+    reshade::log::message(reshade::log::level::info,
+                          "[CS2] SDR display detected (Windows HDR off): RenoDRT tone mapper, 16F scene chain.");
+  }
+
   if (!replaced) {
     g_health_state = HEALTH_NO_SCENE_SHADER;
     reshade::log::message(reshade::log::level::warning,
                           "[CS2] WARNING: scene shader was never replaced - the game may have been updated. HDR is inactive.");
+  } else if (!system_hdr_on) {
+    g_health_state = HEALTH_SDR_FALLBACK;
+    reshade::log::message(reshade::log::level::info,
+                          "[CS2] SDR mode: Windows HDR is off on the game's display - HDR output inactive, shadow-preserving path active.");
   } else if (!hdr_output) {
     g_health_state = HEALTH_NOT_HDR;
     const std::string format_warning = "[CS2] WARNING: swap chain is not HDR (format "
@@ -901,6 +1001,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateSwapchainDetect);
       reshade::unregister_addon(h_module);
       break;
   }
@@ -908,6 +1009,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
 
   if (fdw_reason == DLL_PROCESS_ATTACH) {
+    float existing_tone_map = 0.f;
+    g_tone_map_key_existed = reshade::get_config_value(
+        nullptr, renodx::utils::settings::global_name.c_str(), "ToneMapType", existing_tone_map);
     // One-time migration: "Tone Mapper" used to be a dead setting - no shader read
     // tone_map_type - and installs carry the old default RenoDRT (3) in ReShade.ini.
     // Now that the tone mapper is actually applied in the scene encode shaders,
@@ -919,6 +1023,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::log::message(reshade::log::level::info,
                             "[CS2] tone mapper migration: legacy ToneMapType reset to Vanilla.");
     }
+    reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateSwapchainDetect);
   }
 
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
