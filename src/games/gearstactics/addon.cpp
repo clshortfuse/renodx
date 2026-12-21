@@ -586,8 +586,8 @@ renodx::utils::settings::Settings settings = {
 
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
 
-        // PsychoV35 target zero is BT.709.
-        .default_value = 0.f,
+        // PsychoV35 target one is BT.2020.
+        .default_value = 1.f,
 
         .label = "Gamut Target",
         .section = "PsychoV35",

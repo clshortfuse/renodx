@@ -980,7 +980,7 @@ float3 ApplyPsychoV35Tonemap(float3 linearColor)
         RENODX_PSYCHOV35_GAMUT_MODE > 0.5f ? 1 : 0,
         1.f, RENODX_PSYCHOV35_COMPRESSION,
         renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
-        false, false, 3, 2.f);
+        false, false, 2, 0.f);
     // Reject the complete triplet: per-channel NaN cleanup creates colored
     // flashes. Use a finite, hue-preserving scene shoulder for invalid pixels.
     if (any((asuint(mapped) & 0x7F800000u) == 0x7F800000u)) {
@@ -1196,6 +1196,32 @@ float3 ApplyBO2LUTCorrectionHDR(float3 linearColor)
 }
 
 
+float3 ApplyBO2LUTBridgePostTonemap(float3 hdrColor)
+{
+    hdrColor = SafePositive(hdrColor);
+
+#if RENODX_BO2_USE_ORIGINAL_LUT
+    float lutStrength = saturate(RENODX_BO2_LUT_STRENGTH * RENODX_COLOR_GRADE_STRENGTH);
+    if (lutStrength <= 0.0f) {
+        return hdrColor;
+    }
+
+    float3 neutralSdrEncoded = ApplyBO2OriginalShoulder(sqrt(hdrColor));
+    float3 gradedSdrEncoded = SampleBO2PackedLUT(neutralSdrEncoded);
+    float3 neutralSdrLinear = GammaDecode2(neutralSdrEncoded);
+    float3 gradedSdrLinear = GammaDecode2(gradedSdrEncoded);
+
+    return SafePositive(renodx::tonemap::UpgradeToneMap(
+        hdrColor,
+        neutralSdrLinear,
+        gradedSdrLinear,
+        lutStrength));
+#else
+    return hdrColor;
+#endif
+}
+
+
 // ============================================================================
 // Main shader
 // ============================================================================
@@ -1267,20 +1293,19 @@ void main(
     }
     else
     {
-        // Preserve BO2's packed LUT colour grade, but remove its original SDR
-        // shoulder so RenoDRT or PsychoV35 is the only active tonemapper.
-        float3 toneMapInput = ApplyBO2LUTCorrectionHDR(
-            combinedLinear
-        );
-
+        // Run the selected HDR tonemapper on ungraded scene-linear light, then
+        // apply BO2's display-referred packed LUT via an SDR LUT bridge so the
+        // tonemapper does not distort the LUT grade or blow up additive deltas.
+        //
         // common.hlsl ordering:
         //   1. HDR Boost
         //   2. Exposure/Contrast/Flare/Highlights/Shadows
-        //   3. RenoDRT or PsychoV35 display mapping
+        //   3. RenoDRT, PsychoV35, or PrismTM display mapping
         //   4. Legacy highlight restoration for RenoDRT only
-        //   5. Saturation/Blowout/Highlight Saturation
+        //   5. BO2 packed 3D LUT bridge
+        //   6. Saturation/Blowout/Highlight Saturation
         float3 commonPreTonemapColor = ApplyCommonPreTonemapPipeline(
-            toneMapInput
+            combinedLinear
         );
 
         toneMappedColor = ApplyRenoDXTonemap(
@@ -1290,6 +1315,10 @@ void main(
         if (!IsPsychoV35Mode() && !IsPrismMode()) {
             toneMappedColor = RestoreHDRHighlights(toneMappedColor, commonPreTonemapColor);
         }
+
+        toneMappedColor = ApplyBO2LUTBridgePostTonemap(
+            toneMappedColor
+        );
 
         toneMappedColor = ApplyCommonPostTonemapPipeline(
             toneMappedColor

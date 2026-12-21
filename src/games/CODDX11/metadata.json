@@ -1,0 +1,9 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "coddx11",
+  "title": "Call of Duty DX11 (AW / MWR / IW / MW2CR)",
+  "deploy": {
+    "api": "d3d11",
+    "architecture": "x64"
+  }
+}

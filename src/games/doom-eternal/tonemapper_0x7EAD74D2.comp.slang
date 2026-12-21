@@ -606,7 +606,7 @@ void main() {
   float _1596 = _1533;
   float _1598 = _1537;
   vec3 _1593;
-  if (RENODX_TONE_MAP_TYPE) {
+  if (RENODX_TONE_MAP_TYPE != DOOM_TM_VANILLA) {
     _1593 = Tonemap(untonemapped.rgb) * RENODX_DIFFUSE_WHITE_NITS;
   } else {
     _1593 = _133(_1594, _1596, _1598);

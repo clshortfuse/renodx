@@ -58,7 +58,7 @@ renodx::utils::settings::Settings settings = {
           if (value < 2.5f) return GEARS4_TONE_MAP_PSYCHOV35;
           return GEARS4_TONE_MAP_PRISM;
         },
-        .is_visible = []() { return current_settings_mode >= 1; },
+        .is_visible = []() { return true; },
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapPeakNits",
@@ -70,6 +70,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the value of peak white in nits",
         .min = 48.f,
         .max = 4000.f,
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapGameNits",
@@ -80,6 +81,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the value of 100% white in nits",
         .min = 48.f,
         .max = 500.f,
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapUINits",
@@ -100,6 +102,7 @@ renodx::utils::settings::Settings settings = {
         .section = "Tone Mapping",
         .tooltip = "Emulates a display EOTF.",
         .labels = {"Off", "2.2", "BT.1886"},
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
     new renodx::utils::settings::Setting{
@@ -125,6 +128,18 @@ renodx::utils::settings::Settings settings = {
         .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
         .parse = [](float value) { return value * 0.01f; },
         .is_visible = []() { return current_settings_mode >= 2; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ColorGradeShadowTint",
+        .binding = &shader_injection.color_grade_shadow_tint,
+        .default_value = 100.f,
+        .label = "Shadow Tint",
+        .section = "Scene Grading",
+        .tooltip = "Controls the game's legacy shadow tint. 0% removes the tint and 100% retains the original grading.",
+        .min = 0.f,
+        .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeHueCorrection",
@@ -185,6 +200,7 @@ renodx::utils::settings::Settings settings = {
         .section = "Custom Color Grading",
         .max = 2.f,
         .format = "%.2f",
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
     new renodx::utils::settings::Setting{
@@ -194,6 +210,7 @@ renodx::utils::settings::Settings settings = {
         .label = "Highlights",
         .section = "Custom Color Grading",
         .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -204,6 +221,7 @@ renodx::utils::settings::Settings settings = {
         .label = "Shadows",
         .section = "Custom Color Grading",
         .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -214,6 +232,7 @@ renodx::utils::settings::Settings settings = {
         .label = "Contrast",
         .section = "Custom Color Grading",
         .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .parse = [](float value) { return value * 0.02f; },
     },
     new renodx::utils::settings::Setting{
@@ -223,6 +242,7 @@ renodx::utils::settings::Settings settings = {
         .label = "Saturation",
         .section = "Custom Color Grading",
         .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .parse = [](float value) { return value * 0.02f; },
     },
     new renodx::utils::settings::Setting{
@@ -233,7 +253,7 @@ renodx::utils::settings::Settings settings = {
         .section = "Custom Color Grading",
         .tooltip = "Adds or removes highlight color.",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
@@ -245,6 +265,7 @@ renodx::utils::settings::Settings settings = {
         .section = "Custom Color Grading",
         .tooltip = "Controls highlight desaturation due to overexposure.",
         .max = 100.f,
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
@@ -255,20 +276,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Custom Color Grading",
         .tooltip = "Flare/Glare Compensation",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type == 3; },
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .parse = [](float value) { return value * 0.02f; },
-        .is_visible = []() { return current_settings_mode >= 1; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ColorGradeClip",
-        .binding = &shader_injection.reno_drt_white_clip,
-        .default_value = 65.f,
-        .label = "White Clip",
-        .section = "Custom Color Grading",
-        .tooltip = "Clip point for white in nits",
-        .min = 1.f,
-        .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type == 3; },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
     new renodx::utils::settings::Setting{
@@ -290,6 +299,7 @@ renodx::utils::settings::Settings settings = {
             "US CRT",
             "JPN CRT",
         },
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .is_visible = []() { return settings[0]->GetValue() >= 1; },
     },
     new renodx::utils::settings::Setting{
@@ -329,7 +339,7 @@ renodx::utils::settings::Settings settings = {
         .key = "PsychoV30GamutTarget",
         .binding = &shader_injection.psychov30_gamut_target,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
+        .default_value = 1.f,
         .label = "Gamut Target",
         .section = "PsychoV35",
         .tooltip = "Selects the gamut that gamut compression targets.",
@@ -442,11 +452,11 @@ void OnPresetOff() {
       {"ToneMapGameNits", 203.f},
       {"ToneMapUINits", 203.f},
       {"GammaCorrection", 0.f},
-      {"ToneMapHueCorrection", 0.f},
+      {"ColorGradeHueCorrection", 0.f},
       {"ColorGradeStrength", 100.f},
+      {"ColorGradeShadowTint", 100.f},
       {"ColorGradeSaturationCorrection", 0.f},
       {"ColorGradeBlowoutRestoration", 0.f},
-      {"ColorGradeHueShift", 100.f},
       {"ColorGradeHueShift", 100.f},
       {"ColorGradeExposure", 1.f},
       {"ColorGradeHighlights", 50.f},
@@ -456,7 +466,6 @@ void OnPresetOff() {
       {"ColorGradeSaturation", 50.f},
       {"ColorGradeBlowout", 0.f},
       {"ColorGradeFlare", 0.f},
-      {"ColorGradeClip", 4.f},
       {"ColorGradeColorSpace", 0.f},
   });
 }
@@ -1512,8 +1521,8 @@ bool initialized = false;
 
 }  // namespace
 
-extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX";
-extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Unreal Engine";
+extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX - Gears of War 4";
+extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Gears of War 4";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {

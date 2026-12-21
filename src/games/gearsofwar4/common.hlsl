@@ -82,16 +82,17 @@ float3 Gears4ToneMapPass(float3 color, renodx::draw::Config config) {
     return renodx::draw::ToneMapPass(color, config);
   }
 
-  // One shared grade, as in Gears Redux: both mappers receive the same signal.
-  color = renodx::color::grade::UserColorGrading(
-      color,
-      config.tone_map_exposure,
-      config.tone_map_highlights,
-      config.tone_map_shadows,
-      config.tone_map_contrast,
-      config.tone_map_saturation,
-      0.f,
-      0.f);
+  // One shared pre-tonemap grade for both PsychoV35 and PrismTM so Blowout,
+  // Highlight Saturation, and Flare operate on untonemapped scene luminance.
+  float3 mapper_input = renodx::color::grade::config::ApplyUserColorGrading(
+      max(color, 0.f),
+      renodx::color::grade::config::Create(
+          config.tone_map_exposure, config.tone_map_highlights, config.tone_map_shadows,
+          config.tone_map_contrast, 0.10f * pow(config.tone_map_flare, 10.f),
+          config.tone_map_saturation, config.tone_map_blowout, 0.f, 0.f,
+          renodx::color::grade::config::hue_correction_type::INPUT,
+          1.f - config.tone_map_highlight_saturation));
+  mapper_input = max(mapper_input, 0.f);
 
   float peak = config.peak_white_nits / config.diffuse_white_nits;
   // RenderIntermediatePass applies gamma correction after this mapper.
@@ -103,19 +104,19 @@ float3 Gears4ToneMapPass(float3 color, renodx::draw::Config config) {
     peak = renodx::color::correct::GammaSafe(peak, true, 2.4f);
   }
 
-  // Reconstructed legacy grades can leave the positive signal domain.
-  float3 mapper_input = max(color, 0.f);
   [branch]
   if (config.tone_map_type == GEARS4_TONE_MAP_PSYCHOV35) {
     color = renodx::tonemap::psychov::psychotm_test35(
         mapper_input, peak, 1.f, 1.f, 1.f, 1.f,
         RENODX_PSYCHOV35_PURITY_SCALE, 1.f, 100.f, 1.f, 1.f, 0,
-        max(RENODX_PSYCHOV35_CONE_RESPONSE, 1.e-4f), 0.18f, 0.18f,
+        max(RENODX_PSYCHOV35_CONE_RESPONSE, 1.e-4f), 0.18f.xxx, 0.18f.xxx,
         RENODX_PSYCHOV35_GAMUT_COMPRESSION,
         RENODX_PSYCHOV35_GAMUT_TARGET >= 0.5f ? 1 : 0, 1.f,
-        RENODX_PSYCHOV35_COMPRESSION);
+        RENODX_PSYCHOV35_COMPRESSION,
+        renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
+        false, false, 3, 2.f);
   } else {
-    color = prism(mapper_input, peak);
+    color = max(prism(mapper_input, peak), 0.f);
   }
   // Reject the entire invalid triplet before writing the generated LUT;
   // a single NaN cell can contaminate many interpolated scene pixels.
@@ -123,23 +124,24 @@ float3 Gears4ToneMapPass(float3 color, renodx::draw::Config config) {
     color = mapper_input / (1.f + max(mapper_input.r, max(mapper_input.g, mapper_input.b)) / max(peak, 1e-6f));
   }
 
-  [branch]
-  if (config.tone_map_blowout != 0.f || config.tone_map_highlight_saturation != 1.f) {
-    color = renodx::color::grade::config::ApplyUserColorGrading(
-        color,
-        renodx::color::grade::config::Create(
-            1.f, 1.f, 1.f, 1.f, 0.f, 1.f, config.tone_map_blowout,
-            0.f, 0.f, renodx::color::grade::config::hue_correction_type::INPUT,
-            1.f - config.tone_map_highlight_saturation));
+  // Contain Prism's outset. PsychoV already fits its selected target gamut,
+  // which can legitimately exceed the BT.709 channel bounds.
+  if (config.tone_map_type == GEARS4_TONE_MAP_PRISM) {
+    color *= min(1.f, peak / max(max(color.r, max(color.g, color.b)), 1e-6f));
   }
 
-  // PsychoV35 smoothly fits its selected target gamut. Its BT.709-encoded
-  // output can exceed the BT.709 channel ceiling when targeting BT.2020;
-  // clipping that representation would discard valid wide-gamut highlights.
-  if (config.tone_map_type == GEARS4_TONE_MAP_PSYCHOV35) return color;
-
-  // Prism's outset and the chroma controls can overshoot; scale RGB evenly so hue holds.
-  return color * min(1.f, peak / max(max(color.r, max(color.g, color.b)), 1e-6f));
+  // As the mapper's channels converge, retain some of the graded RGB ratios.
+  // The max-channel curve has unit initial slope and approaches peak more
+  // gradually than Reinhard, leaving separation between bright LUT nodes.
+  float intensity = max(mapper_input.r, max(mapper_input.g, mapper_input.b));
+  if (intensity > 1.f) {
+    float relative = intensity / peak;
+    float shoulder = peak * (1.f - pow(1.f + 1.5f * relative, -2.f / 3.f));
+    // Let the brightest cores move toward white over successive stops.
+    float weight = 0.65f * smoothstep(1.f, max(peak, 2.f), intensity) * pow(1.f + relative, -0.125f);
+    color = lerp(color, mapper_input * (shoulder / intensity), weight);
+  }
+  return color;
 }
 
 float3 GenerateToneMap() {

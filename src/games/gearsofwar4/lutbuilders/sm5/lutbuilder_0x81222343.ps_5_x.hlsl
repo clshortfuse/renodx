@@ -139,8 +139,6 @@ void main(
   r0.xyz = r0.xyz * cb0[41].xyz + cb0[42].xyz;
 
   SetGearsUntonemappedBT709(r0.xyz);
-  bool legacy_tonemapper = cb0[28].w == 0.f;
-  float3 legacy_curve_input = 0.f;
   r0.w = cmp(cb0[28].w == 0.000000);
   if (r0.w != 0) {
     r1.x = dot(r0.xyz, cb0[21].xyz);
@@ -150,9 +148,8 @@ void main(
     r0.w = 1 + r0.w;
     r0.w = rcp(r0.w);
     r2.xyz = cb0[28].xyz * r0.www + cb0[27].xyz;
-    r1.xyz = r2.xyz * r1.xyz;
+    r1.xyz = ApplyGearsShadowTint(r1.xyz, r2.xyz);
     r1.xyz = max(float3(0, 0, 0), r1.xyz);
-    legacy_curve_input = r1.xyz;
     r2.xyz = cb0[24].xxx + -r1.xyz;
     r2.xyz = max(float3(0, 0, 0), r2.xyz);
     r3.xyz = max(cb0[24].zzz, r1.xyz);
@@ -305,17 +302,7 @@ void main(
     r1.xyz = max(float3(0, 0, 0), r2.xyz);
   }
 
-  // Keep the SDR curve for the grading LUT; carry its extended highlights
-  // separately so the 16x16 LUT's required saturation cannot discard them.
-  float3 neutral_legacy = saturate(r1.xyz);
-  if (RENODX_TONE_MAP_TYPE != 0.f) {
-    if (legacy_tonemapper) {
-      SetGearsUntonemappedBT709(GetGearsLegacyHdrInput(
-          legacy_curve_input, r1.xyz, cb0[24].z, cb0[24].w,
-          cb0[25].x, cb0[25].y));
-    }
-    SetTonemappedBT709(r1.xyz);
-  }
+  SetTonemappedBT709(r1.xyz);
 
   r1.xyz = saturate(r1.xyz);
   r0.xyz = float3(12.9200001, 12.9200001, 12.9200001) * r1.xyz;
@@ -353,13 +340,14 @@ void main(
   r1.xyz = cb0[35].yzw * r0.xyz;
   r0.xyz = -r0.xyz * cb0[35].yzw + cb0[36].xyz;
   r0.xyz = cb0[36].www * r0.xyz + r1.xyz;
+  if (RENODX_TONE_MAP_TYPE != 0.f) {
+    o0 = GenerateGearsLutOutput(max(r0.xyz, 0.f), asuint(cb0[42].w));
+    return;
+  }
+  // Only vanilla applies UE's display gamma. RenoDX handles its own gamma after mapping.
   r0.xyz = log2(r0.xyz);
   r0.xyz = cb0[20].yyy * r0.xyz;
   r1.xyz = exp2(r0.xyz);
-  if (RENODX_TONE_MAP_TYPE != 0.f) {
-    o0 = GenerateGearsLutOutput(r1.xyz, neutral_legacy, legacy_tonemapper, asuint(cb0[42].w));
-    return;
-  }
   if (asuint(cb0[42].w) == 0u) {
     r2.xyz = float3(12.9200001, 12.9200001, 12.9200001) * r1.xyz;
     r3.xyz = cmp(r1.xyz >= float3(0.00313066994, 0.00313066994, 0.00313066994));

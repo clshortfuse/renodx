@@ -306,7 +306,7 @@ void main(
   r0.xyz = r0.xyz + -r1.xyz;
   r0.xyz = r2.xyz * r0.xyz + r1.xyz;
   float3 extended_filmic = 0.f;
-  if (GEARS5_CUSTOM_HDR_ENABLED && RENODX_TONE_MAP_TYPE == GEARS5_TONE_MAP_TYPE_VANILLA_PLUS) {
+  if (GEARS5_CUSTOM_HDR_ENABLED) {
     extended_filmic = Gears5ExtendFilmic(filmic_input, r0.xyz,
         cb0[29].w, cb0[30].x, cb0[30].y, cb0[30].z, cb0[30].w);
   }

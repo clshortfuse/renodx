@@ -183,7 +183,7 @@ inline PipelineShaderDetails::PipelineShaderDetails(
     s << ", Type: " << subobject.type;
     s << ", Stage: " << identity.stage;
     if (is_vulkan) {
-      s << ", Entry Point: " << desc.entry_point;
+      s << ", Entry Point: " << (desc.entry_point != nullptr ? desc.entry_point : "(null)");
     }
     s << ", Count: " << subobject.count;
     s << ", Code Size: " << desc.code_size;

@@ -4513,7 +4513,9 @@ void OnInitPipeline(
   data->live_pipelines.emplace(pipeline.handle);
 
   for (const auto& subobject : std::span<const reshade::api::pipeline_subobject>(subobjects, subobject_count)) {
-    if (subobject.type == reshade::api::pipeline_subobject_type::blend_state) {
+    if (subobject.type == reshade::api::pipeline_subobject_type::blend_state
+        && subobject.count > 0u
+        && subobject.data != nullptr) {
       const auto* blend_desc = reinterpret_cast<const reshade::api::blend_desc*>(subobject.data);
       data->pipeline_blends[pipeline.handle] = *blend_desc;
     }
