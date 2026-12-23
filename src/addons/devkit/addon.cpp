@@ -88,6 +88,7 @@
 #include "./mcp/snapshot_graph.hpp"
 #include "./mcp/snapshot_tools.hpp"
 #include "./mcp/texture_replace.hpp"
+#include "./mcp/virtual_input.hpp"
 #include "./tools_path.hpp"
 
 namespace {
@@ -99,6 +100,7 @@ namespace devkit_resource_analysis = renodx::addons::devkit::mcp::resource_analy
 namespace devkit_resource_clone = renodx::addons::devkit::mcp::resource_clone;
 namespace devkit_resource_view_summary = renodx::addons::devkit::mcp::resource_view_summary;
 namespace devkit_texture_replace = renodx::addons::devkit::mcp::texture_replace;
+namespace devkit_virtual_input = renodx::addons::devkit::mcp::virtual_input;
 namespace devkit_device_selection = renodx::addons::devkit::mcp::device_selection;
 namespace devkit_device_summary = renodx::addons::devkit::mcp::device_summary;
 namespace devkit_draw_summary = renodx::addons::devkit::mcp::draw_summary;
@@ -4294,8 +4296,20 @@ void RegisterDevkitMcpTools(renodx::utils::mcp::Server& server) {
                                                        .clear_observations = ClearTextureReplaceObservationsForMcp,
                                                        .dump_observation = DumpTextureReplaceObservationForMcp,
                                                    }; },
+      .build_virtual_input_tool_context = []() { return devkit_virtual_input::ToolContext{
+                                                     .resolve_device_index = BuildResolveDeviceIndexCallback(),
+                                                     .get_primary_swapchain_hwnd = [](uint32_t device_index) -> HWND {
+                                                       std::shared_lock list_lock(device_data_list_mutex);
+                                                       if (device_index >= device_data_list.size()) return nullptr;
+                                                       auto* device_data = device_data_list[device_index];
+                                                       if (device_data == nullptr) return nullptr;
+                                                       std::shared_lock device_lock(device_data->mutex);
+                                                       return device_data->primary_swapchain_hwnd;
+                                                     },
+                                                 }; },
       .set_tools_path = devkit_tools_path::SetToolsPath,
   };
+  server.SetConnectionClosedHandler([](std::uint64_t) { devkit_virtual_input::ClearAll(); });
   devkit_mcp_runtime::RegisterTools(server, context);
 }
 
@@ -9478,6 +9492,7 @@ void OnPresent(
   };
 
   EnsureDevkitMcpServerStarted();
+  devkit_virtual_input::TickExpired();
 
   if (auto* device_data = get_data(); device_data != nullptr) {
     uint32_t device_index = 0u;
@@ -9743,6 +9758,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(devkit_resource_preview::OnDestroySourceDevice);
       renodx::utils::device_proxy::UnregisterSwapchainHandler(&device_proxy_handler);
       devkit_mcp_server_session::Stop(*devkit_mcp_session);
+      devkit_virtual_input::Shutdown();
 
       renodx::utils::trace::Use(fdw_reason);
       renodx::utils::constants::Use(fdw_reason);

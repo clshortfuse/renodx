@@ -85,6 +85,7 @@ This keeps tool definitions readable without building large raw JSON blobs by ha
 | [`resource_analysis.hpp`](/C:/Mods/renodx/src/addons/devkit/mcp/resource_analysis.hpp) | Resource readback, preview, EXR/PNG dump, and hash-named dump handlers. |
 | [`resource_clone.hpp`](/C:/Mods/renodx/src/addons/devkit/mcp/resource_clone.hpp) | Clone hotswap toggle tool handler. |
 | [`texture_replace.hpp`](/C:/Mods/renodx/src/addons/devkit/mcp/texture_replace.hpp) | Texture replacement rule, observation, dump, and enable-state tool handlers. |
+| [`virtual_input.hpp`](/C:/Mods/renodx/src/addons/devkit/mcp/virtual_input.hpp) | Focus-free in-process virtual keyboard, Raw Input mouse, XInput gamepad, and scoped focus-spoof tool handlers (`devkit_send_input`, `devkit_clear_input`). |
 
 ## Runtime Flow
 
@@ -122,6 +123,7 @@ sequenceDiagram
 - Use `devkit_dump_texture_replace_observation` with `outputPath` set to the `boot/` directory to create the canonical replacement filename, edit that PNG, then reload with `devkit_reload_texture_replace_boot_cache` or restart the game.
 - Use resource clone tools for immediate live hotswap comparison.
 - `devkit_search_shaders` searches tracked shader disassembly for a case-insensitive literal match. It accepts an optional shader stage and result limit, and reports shaders whose disassembly was unavailable.
+- `devkit_send_input` lazily installs in-process `user32.dll` Raw Input / key-state / focus-spoof hooks and XInput detours (preferring the `System32` copy when a proxy DLL is loaded) without calling OS-global `SendInput` or stealing foreground focus. Holds release automatically on timeout, request cancellation, client disconnect, `devkit_clear_input`, or addon detach. Pass a `sequence` array of up to 64 steps (sharing top-level defaults such as `delivery`, `holdMs`, `holdFrames`, `waitAfterMs`, `waitAfterFrames`, `gamepadUserIndex`, `gamepadKeepConnected`, `spoofFocus`, and `steps`) to execute multi-step input scripts in one call; all steps are pre-validated before execution. Frame-counted holds/waits (`holdFrames`, `waitAfterFrames`) track `OnPresent` count (`telemetry.presentCount`), `clear: true` steps call `ClearAll()`, and `timeoutMs` (default `60000`, max `120000`) bounds total call duration.
 - Shader decompilation is best-effort. Disassembly is generally available first. DXBC SM4/5 decompilation uses `cmd_Decompiler.exe` from the configured tools path; DXIL SM6 decompilation uses the internal DXC decompiler path.
 
 ## Why `ToolContext` Exists

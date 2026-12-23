@@ -20,6 +20,7 @@
 #include "snapshot_tools.hpp"
 #include "texture_replace.hpp"
 #include "tool_catalog.hpp"
+#include "virtual_input.hpp"
 
 namespace renodx::addons::devkit::mcp::runtime {
 
@@ -31,13 +32,14 @@ struct RegistrationContext {
   std::function<resource_analysis::ToolContext()> build_analyze_resource_tool_context;
   std::function<resource_clone::ToolContext()> build_resource_clone_tool_context;
   std::function<texture_replace::ToolContext()> build_texture_replace_tool_context;
+  std::function<virtual_input::ToolContext()> build_virtual_input_tool_context;
   std::function<renodx::utils::mcp::ToolResult(const std::optional<std::string>&)> set_tools_path;
 };
 
 inline void RegisterTools(renodx::utils::mcp::Server& server, const RegistrationContext& context) {
   server.ClearTools();
 
-  auto register_tool = [&server](std::string_view tool_name, const auto& handler) {
+  auto register_tool = [&server](std::string_view tool_name, const auto& handler, bool deferred_response = false) {
     const auto metadata_iterator = tool_catalog::METADATA.find(tool_name);
     if (metadata_iterator == tool_catalog::METADATA.end()) {
       throw std::logic_error("Unknown devkit MCP tool metadata");
@@ -50,6 +52,7 @@ inline void RegisterTools(renodx::utils::mcp::Server& server, const Registration
         .description = std::string(metadata.description),
         .input_schema = metadata.input_schema,
         .annotations = metadata.annotations,
+        .deferred_response = deferred_response,
         .handler = handler,
     });
   };
@@ -170,6 +173,13 @@ inline void RegisterTools(renodx::utils::mcp::Server& server, const Registration
   register_tool("devkit_queue_snapshot", [build_snapshot_tools_context = context.build_snapshot_tools_context](
                                              const renodx::utils::mcp::json& arguments) {
     return snapshot_tools::HandleQueueSnapshotTool(arguments, build_snapshot_tools_context());
+  });
+  register_tool("devkit_send_input", [build_context = context.build_virtual_input_tool_context](
+                                           const renodx::utils::mcp::json& arguments) {
+    return virtual_input::HandleSendInputTool(arguments, build_context());
+  }, true);
+  register_tool("devkit_clear_input", [](const renodx::utils::mcp::json&) {
+    return virtual_input::HandleClearInputTool();
   });
 }
 
