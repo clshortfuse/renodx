@@ -5676,18 +5676,23 @@ bool TryBlitDX9SDRToFloatClone(
   }
 
   if (source_texture == nullptr) return false;
-  if (FAILED(cache.state_block->Capture())) return false;
-
-  struct StateRestorer {
-    IDirect3DStateBlock9* block = nullptr;
-    ~StateRestorer() {
-      if (block != nullptr) block->Apply();
-    }
-  } restore{cache.state_block};
 
   ScopedDX9ReplacementCopy guard;
+  // D3D9 state blocks omit render targets and the depth-stencil surface.
+  ScopedDX9RenderStateRestore restore;
+  if (!restore.Capture(native_device, cache.state_block)) return false;
+
+  static bool logged_depth_binding = false;
+  if (restore.has_depth_stencil && !logged_depth_binding) {
+    logged_depth_binding = true;
+    reshade::log::message(reshade::log::level::info, "[CoD2] Preserving active depth surface during SDR to FP16 blit.");
+  }
+
   if (FAILED(native_device->SetRenderTarget(0u, dst_surface.surface))) return false;
-  native_device->SetDepthStencilSurface(nullptr);
+  for (uint32_t slot = 1u; slot < restore.render_target_count; ++slot) {
+    if (restore.has_render_target[slot] && FAILED(native_device->SetRenderTarget(slot, nullptr))) return false;
+  }
+  if (FAILED(native_device->SetDepthStencilSurface(nullptr))) return false;
 
   const uint32_t vp_x = dest_box != nullptr ? dest_box->left : 0u;
   const uint32_t vp_y = dest_box != nullptr ? dest_box->top : 0u;

@@ -519,8 +519,13 @@ function(build_shader_target ADDON ADDON_PATH)
     endif()
 
     if(GLSL_BACKEND STREQUAL "vk")
+      set(GLSL_VULKAN_ENV vulkan1.3)
+      if(ADDON STREQUAL "doom2016")
+        # DOOM's Vulkan 1.1 device accepts up to SPIR-V 1.3.
+        set(GLSL_VULKAN_ENV vulkan1.1)
+      endif()
       set(SPIRV_COMPILE_COMMAND
-        ${GLSLANG_BIN} -V --target-env vulkan1.3 -S ${SHADER_STAGE} -O
+        ${GLSLANG_BIN} -V --target-env ${GLSL_VULKAN_ENV} -S ${SHADER_STAGE} -O
         ${SHADER_GLSLANG_NDEBUG_FLAG}
         -o ${EMBED_FOLDER}/${GLSL_OUTPUT_STEM}.spv ${FILE})
       add_stage_spirv_shader(${GLSL_OUTPUT_STEM})
@@ -767,6 +772,10 @@ foreach(FILE ${ADDON_FILES})
   add_compile_options(/bigobj)
   add_compile_definitions(NOMINMAX)
   add_library(${ADDON} MODULE ${FILE})
+  if(ADDON STREQUAL "doom2016")
+    target_include_directories(doom2016 SYSTEM PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/external/DLSS/NVIDIAImageScaling/samples/third_party/glfw/deps")
+  endif()
   build_shader_target(${ADDON} ${ADDON_PATH})
   generate_resource_rc(${ADDON})
   add_dependencies(${ADDON} ${ADDON}-shaders)
