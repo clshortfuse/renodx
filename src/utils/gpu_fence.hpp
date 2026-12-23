@@ -22,8 +22,6 @@
 #include <array>
 #include <atomic>
 #include <cassert>
-#include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <exception>
@@ -34,6 +32,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -48,6 +47,7 @@
 #include "./minhook.hpp"
 #include "./opengl.hpp"
 #include "./platform.hpp"
+#include "./vulkan.hpp"
 
 namespace renodx::utils::gpu_fence {
 
@@ -141,6 +141,7 @@ struct D3DKMTFence {
     // Keep child objects alive until the primary object's destruction completes.
     // The submission wrappers in joined_contexts are destroyed before this owner.
     std::vector<std::shared_ptr<Native>> joined_fences;
+    D3DKMT_HANDLE device = 0;
     D3DKMT_HANDLE object = 0;
     volatile const UINT64* completed = nullptr;
     decltype(&D3DKMTDestroySynchronizationObject) destroy = nullptr;
@@ -219,6 +220,7 @@ struct D3DKMTFence {
                             ("utils::gpu_fence KMT fence creation NTSTATUS=" + std::to_string(result)).c_str());
       return false;
     }
+    native->device = producer_device;
     native->object = args.hSyncObject;
     native->completed = static_cast<const volatile UINT64*>(args.Info.MonitoredFence.FenceValueCPUVirtualAddress);
     if (native->completed == nullptr || reinterpret_cast<std::uintptr_t>(native->completed) % alignof(UINT64) != 0) {
@@ -566,6 +568,7 @@ struct OpenGLFence {
         },
     };
     require(reinterpret_cast<decltype(&D3DKMTCreateSynchronizationObject2)>(load("D3DKMTCreateSynchronizationObject2"))(&create), "GL backing create fence");
+    fence->device = device.hDevice;
     fence->object = create.hSyncObject;
     fence->completed = static_cast<const volatile UINT64*>(create.Info.MonitoredFence.FenceValueCPUVirtualAddress);
     if (fence->completed == nullptr || reinterpret_cast<std::uintptr_t>(fence->completed) % alignof(UINT64) != 0) {
@@ -580,6 +583,7 @@ struct OpenGLFence {
 };
 
 struct ReShadeFence {
+  vulkan::DeviceDispatch dispatch;
   struct Native {
     reshade::api::device* device = nullptr;
     reshade::api::fence fence = {};
@@ -594,6 +598,10 @@ struct ReShadeFence {
   std::uint64_t value = 0;
   explicit ReShadeFence(reshade::api::device* device) {
     // The host must retain the ReShade device until the fence is destroyed.
+    if (!vulkan::Initialize(reinterpret_cast<void*>(static_cast<std::uintptr_t>(device->get_native())), &dispatch)) {
+      throw std::runtime_error("Vulkan completion requires vkGetDeviceProcAddr");
+    }
+    if (dispatch.pVkWaitSemaphores == nullptr) throw std::runtime_error("Vulkan completion requires timeline semaphore waits");
     native = std::make_shared<Native>();
     native->device = device;
     if (!native->device->create_fence(0, reshade::api::fence_flags::none, &native->fence)) {
@@ -615,15 +623,15 @@ struct NativeBinding {
 };
 // Each module owns its device bindings; no STL ownership is transferred through
 // cross-addon shared state.
-static data::ParallelFlatHashMap<IUnknown*, NativeBinding, std::shared_mutex> native_device_contexts;
+static data::ParallelFlatHashMap<IUnknown*, NativeBinding, platform::SharedMutex> native_device_contexts;
 
 struct NativeDiscoveryCapture {
   QueueContext binding;
   bool ambiguous = false;
 };
 
-struct __declspec(uuid("D9A8F82B-A79C-458B-B027-925F516BDA37")) NativeDiscoveryHooks {
-  std::shared_mutex mutex;
+struct __declspec(uuid("ff8645b4-0d79-4226-86b9-f206c4768e9e")) NativeDiscoveryHooks {
+  platform::SharedMutex mutex;
   bool installed = false;
   decltype(&D3DKMTGetDeviceState) get_state = nullptr;
   decltype(&D3DKMTGetContextSchedulingPriority) get_priority = nullptr;
@@ -895,14 +903,14 @@ class Fence {
   std::map<HGLRC, std::unique_ptr<internal::OpenGLSemaphore>> imports_by_gl_context;
 
   struct CallbackDelivery {
-    std::shared_mutex mutex;
-    std::condition_variable_any condition;
+    platform::SharedMutex mutex;
+    platform::ConditionVariable condition;
     struct Pending {
       std::uint64_t value;
       std::function<void()> callback;
     };
     std::deque<Pending> pending;
-    bool stopping = false;
+    std::stop_source stop;
     std::thread worker;
   };
   std::shared_ptr<CallbackDelivery> callback_delivery;
@@ -1013,7 +1021,7 @@ class Fence {
       // Cancel CPU delivery; the caller is responsible for retiring GPU work.
       {
         std::unique_lock lock(callback_delivery->mutex);
-        callback_delivery->stopping = true;
+        callback_delivery->stop.request_stop();
       }
       if (callback_delivery->worker.get_id() == std::this_thread::get_id()) {
         reshade::log::message(reshade::log::level::error, "utils::gpu_fence destruction from its own callback");
@@ -1044,13 +1052,35 @@ class Fence {
   }
   [[nodiscard]] bool IsComplete(std::uint64_t value) const { return GetCompletedValue() >= value; }
   // Wait for an accepted point, not queue idle. Submit/flush producer work first.
-  // False means an unsupported backend or a wait failure, not GPU retirement.
-  [[nodiscard]] bool WaitForCompletion(std::uint64_t value) const {
+  // False means cancellation or a logged wait failure, not GPU retirement.
+  [[nodiscard]] bool WaitForCompletion(std::uint64_t value, std::stop_token stop = {}) const {
+    if (stop.stop_requested()) return false;
     if (value == NO_SIGNAL) return true;
-    return std::visit([value](const auto& implementation) {
-      using Backend = std::decay_t<decltype(implementation)>;
-      if constexpr (std::is_same_v<Backend, std::unique_ptr<internal::D3D11Fence>>
-                    || std::is_same_v<Backend, std::unique_ptr<internal::D3D12Fence>>) {
+    if (IsComplete(value)) return true;
+    return std::visit([value, stop](const auto& implementation) {
+      if constexpr (std::is_same_v<std::decay_t<decltype(implementation)>, std::unique_ptr<internal::ReShadeFence>>) {
+        // Vulkan timeline waits have no cancellation event. Bound only the
+        // cancellable wait so callback teardown can interrupt delivery.
+        do {
+          const auto semaphore = implementation->native->fence.handle;
+          const vulkan::SemaphoreWaitInfo args{
+              .semaphore_count = 1,
+              .semaphores = &semaphore,
+              .values = &value,
+          };
+          const auto result = implementation->dispatch.pVkWaitSemaphores(
+              reinterpret_cast<void*>(static_cast<std::uintptr_t>(implementation->native->device->get_native())),
+              &args, stop.stop_possible() ? 1000000u : UINT64_MAX);
+          if (result == vulkan::SUCCESS) return !stop.stop_requested();
+          if (stop.stop_requested()) return false;
+          if (result != vulkan::TIMEOUT) {
+            reshade::log::message(reshade::log::level::error,
+                                  ("utils::gpu_fence Vulkan completion VkResult=" + std::to_string(result)).c_str());
+            assert(false && "Required Vulkan completion wait failed");
+            return false;
+          }
+        } while (true);
+      } else {
         const std::unique_ptr<void, decltype([](HANDLE event) { CloseHandle(event); })>
             event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         if (event == nullptr) {
@@ -1059,20 +1089,47 @@ class Fence {
           assert(false && "Completion event creation failed");
           return false;
         }
-        const auto result = implementation->fence->SetEventOnCompletion(value, event.get());
-        if (FAILED(result)) {
-          reshade::log::message(reshade::log::level::error,
-                                ("utils::gpu_fence completion registration HRESULT=" + std::to_string(result)).c_str());
-          assert(false && "Completion registration failed");
-          return false;
+        if constexpr (std::is_same_v<std::decay_t<decltype(implementation)>, std::unique_ptr<internal::D3D11Fence>>
+                || std::is_same_v<std::decay_t<decltype(implementation)>, std::unique_ptr<internal::D3D12Fence>>) {
+          const auto result = implementation->fence->SetEventOnCompletion(value, event.get());
+          if (FAILED(result)) {
+            reshade::log::message(reshade::log::level::error,
+                                  ("utils::gpu_fence completion registration HRESULT=" + std::to_string(result)).c_str());
+            assert(false && "Completion registration failed");
+            return false;
+          }
+        } else {
+          const HMODULE gdi32 = GetModuleHandleW(L"gdi32.dll");
+          const auto wait_cpu = gdi32 != nullptr
+                                    ? reinterpret_cast<decltype(&D3DKMTWaitForSynchronizationObjectFromCpu)>(
+                                          GetProcAddress(gdi32, "D3DKMTWaitForSynchronizationObjectFromCpu"))
+                                    : nullptr;
+          if (wait_cpu == nullptr) {
+            reshade::log::message(reshade::log::level::error, "utils::gpu_fence KMT CPU completion wait export unavailable");
+            assert(false && "KMT CPU completion wait unavailable");
+            return false;
+          }
+          D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU args{
+              .hDevice = implementation->fence->device,
+              .ObjectCount = 1,
+              .ObjectHandleArray = &implementation->fence->object,
+              .FenceValueArray = &value,
+              .hAsyncEvent = event.get(),
+          };
+          const auto result = wait_cpu(&args);
+          if (result < 0) {
+            reshade::log::message(reshade::log::level::error,
+                                  ("utils::gpu_fence KMT CPU completion wait NTSTATUS=" + std::to_string(result)).c_str());
+            assert(false && "KMT CPU completion registration failed");
+            return false;
+          }
         }
-        const auto wait_result = WaitForSingleObject(event.get(), INFINITE);
-        if (wait_result == WAIT_OBJECT_0) return true;
+        std::stop_callback cancel(stop, [handle = event.get()] { SetEvent(handle); });
+        const auto result = WaitForSingleObject(event.get(), INFINITE);
+        if (result == WAIT_OBJECT_0) return !stop.stop_requested();
         reshade::log::message(reshade::log::level::error,
                               ("utils::gpu_fence completion event wait Win32 error=" + std::to_string(GetLastError())).c_str());
         assert(false && "Completion event wait failed");
-        return false;
-      } else {
         return false;
       }
     }, backend);
@@ -1095,15 +1152,15 @@ class Fence {
 // Backend completion values are preserved, including UINT64_MAX. Callbacks are
 // threshold notifications, not a guarantee of successful GPU execution.
 // Callback exceptions are logged and asserted; NDEBUG builds continue later callbacks.
-// Query exceptions stop delivery; submission exceptions propagate. GL signals its
-// imported monitored fence on the application context; completion queries and CPU
-// callback delivery use the native mapping without binding or creating GL contexts.
+// Completion-wait failures stop delivery; submission exceptions propagate. GL signals
+// its imported monitored fence on the application context; CPU callback delivery
+// waits on the native KMT object without binding or creating GL contexts.
 template <QueueSubmitter Submitter>
 [[nodiscard]] std::uint64_t QueueSignal(Submitter* source, Fence* fence, std::function<void()> callback) {
   if (source == nullptr || fence == nullptr) throw std::invalid_argument("QueueSignal requires a source and fence");
   if (fence->callback_delivery != nullptr) {
     std::shared_lock lock(fence->callback_delivery->mutex);
-    if (fence->callback_delivery->stopping) {
+    if (fence->callback_delivery->stop.stop_requested()) {
       reshade::log::message(reshade::log::level::error, "utils::gpu_fence callback delivery has stopped");
       return NO_SIGNAL;
     }
@@ -1200,7 +1257,7 @@ template <QueueSubmitter Submitter>
     if (!matches) throw std::invalid_argument("QueueSignal source does not own this fence timeline");
   }
   return std::visit([&](auto& implementation) -> std::uint64_t {
-    std::unique_lock<std::shared_mutex> delivery_lock;
+    std::unique_lock<platform::SharedMutex> delivery_lock;
     bool callback_reserved = false;
     std::uint64_t completion = NO_SIGNAL;
 
@@ -1217,14 +1274,17 @@ template <QueueSubmitter Submitter>
               std::unique_lock lock(delivery->mutex);
               while (true) {
                 delivery->condition.wait(lock, [delivery]() {
-                  return delivery->stopping || !delivery->pending.empty();
+                  return delivery->stop.stop_requested() || !delivery->pending.empty();
                 });
-                if (delivery->stopping) return;
-                if (fence->GetCompletedValue() < delivery->pending.front().value) {
-                  delivery->condition.wait_for(lock, std::chrono::milliseconds(1), [delivery]() {
-                    return delivery->stopping;
-                  });
-                  continue;
+                if (delivery->stop.stop_requested()) return;
+                const auto completion = delivery->pending.front().value;
+                lock.unlock();
+                const bool completed = fence->WaitForCompletion(completion, delivery->stop.get_token());
+                lock.lock();
+                if (delivery->stop.stop_requested()) return;
+                if (!completed) {
+                  delivery->stop.request_stop();
+                  return;
                 }
                 auto completed_callback = std::move(delivery->pending.front().callback);
                 delivery->pending.pop_front();
@@ -1248,14 +1308,14 @@ template <QueueSubmitter Submitter>
               assert(false && "Fence callback delivery failed");
               // Stop CPU delivery; this does not establish GPU retirement.
               std::unique_lock lock(delivery->mutex);
-              delivery->stopping = true;
+              delivery->stop.request_stop();
             }
           });
         }
       }
       if (fence->callback_delivery != nullptr) {
         delivery_lock = std::unique_lock(fence->callback_delivery->mutex);
-        if (fence->callback_delivery->stopping) {
+        if (fence->callback_delivery->stop.stop_requested()) {
           reshade::log::message(reshade::log::level::error, "utils::gpu_fence callback delivery has stopped");
           return NO_SIGNAL;
         }
