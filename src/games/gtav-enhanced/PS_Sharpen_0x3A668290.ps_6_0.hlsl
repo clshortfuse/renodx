@@ -18,7 +18,18 @@ float4 main(
   float4 _30 = t12_space1.Sample(s1_space1, float2((SharpenParams_000.y + TEXCOORD.x), TEXCOORD.y));
   float4 _38 = t12_space1.Sample(s1_space1, float2(TEXCOORD.x, (SharpenParams_000.z + TEXCOORD.y)));
 
-  // Move to BT2020 to retain colorspace
+  // CUSTOM: Keep the game's encoded-domain filter, but apply the BT.2020 bound in linear light.
+  if (RENODX_TONE_MAP_TYPE != 0.f && RENODX_SWAP_CHAIN_OUTPUT_PRESET == renodx::draw::SWAP_CHAIN_OUTPUT_PRESET_HDR10) {
+    float4 custom_sharpened = (((-_9 - _17 + _22 * 4.f) - _30) - _38) * SharpenParams_000.x + _22;
+    if (any(custom_sharpened.rgb < 0.f)) {
+      float custom_encoding = renodx::draw::BuildConfig().intermediate_encoding;
+      float3 custom_linear = renodx::draw::DecodeColor(custom_sharpened.rgb, custom_encoding);
+      custom_sharpened.rgb = renodx::draw::EncodeColor(renodx::color::bt709::clamp::BT2020(custom_linear), custom_encoding);
+    }
+    return float4(custom_sharpened.rgb, max(custom_sharpened.a, 0.f));
+  }
+
+  // Preserve the existing Vanilla and SDR paths.
   _9.rgb = renodx::color::bt2020::from::BT709(_9.rgb);
   _17.rgb = renodx::color::bt2020::from::BT709(_17.rgb);
   _22.rgb = renodx::color::bt2020::from::BT709(_22.rgb);
