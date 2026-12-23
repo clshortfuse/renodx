@@ -26,6 +26,7 @@ inline constexpr std::string_view METHOD_PING = "ping";
 inline constexpr std::string_view METHOD_TOOLS_LIST = "tools/list";
 inline constexpr std::string_view METHOD_TOOLS_CALL = "tools/call";
 inline constexpr std::string_view NOTIFICATION_INITIALIZED = "notifications/initialized";
+inline constexpr std::string_view NOTIFICATION_CANCELLED = "notifications/cancelled";
 inline constexpr int SESSION_NOT_INITIALIZED = -32000;
 
 struct InitializeToolsCapabilities {

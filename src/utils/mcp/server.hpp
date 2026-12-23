@@ -6,15 +6,18 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -42,6 +45,8 @@ class Server {
       : config(server_config) {}
   Server(const Server&) = delete;
   Server& operator=(const Server&) = delete;
+  using ConnectionClosedHandler = std::function<void(std::uint64_t connection_id)>;
+  using RequestCancelledHandler = std::function<void(std::uint64_t connection_id, const json& request_id)>;
 
   bool Start() {
     if (config.pipe_name.empty()) return false;
@@ -62,6 +67,13 @@ class Server {
                                   },
                                   [this](std::uint64_t connection_id, utils::ipc::Server&) {
                                     ClearSessionState(connection_id);
+
+                                    ConnectionClosedHandler handler;
+                                    {
+                                      const std::shared_lock lock(connection_closed_handler_mutex);
+                                      handler = connection_closed_handler;
+                                    }
+                                    if (handler) handler(connection_id);
                                   });
   }
 
@@ -71,6 +83,8 @@ class Server {
       session_states.clear();
     }
     transport_server.Stop();
+    const std::unique_lock lock(deferred_workers_mutex);
+    deferred_workers.clear();
   }
 
   [[nodiscard]] bool IsRunning() const {
@@ -87,6 +101,29 @@ class Server {
 
   [[nodiscard]] const ServerConfig& GetConfig() const {
     return config;
+  }
+
+  [[nodiscard]] static std::uint64_t GetCurrentConnectionId() {
+    return current_connection_id;
+  }
+
+  [[nodiscard]] static std::optional<json> GetCurrentRequestId() {
+    return current_request_id;
+  }
+
+  [[nodiscard]] static bool IsCurrentRequestCancelled() {
+    return current_request_cancelled != nullptr
+           && current_request_cancelled->load(std::memory_order_acquire);
+  }
+
+  void SetConnectionClosedHandler(ConnectionClosedHandler handler) {
+    const std::unique_lock lock(connection_closed_handler_mutex);
+    connection_closed_handler = std::move(handler);
+  }
+
+  void SetRequestCancelledHandler(RequestCancelledHandler handler) {
+    const std::unique_lock lock(request_cancelled_handler_mutex);
+    request_cancelled_handler = std::move(handler);
   }
 
   [[nodiscard]] size_t GetToolCount() const {
@@ -118,7 +155,12 @@ class Server {
     std::string description;
     InputSchema input_schema;
     ToolAnnotations annotations;
+    bool deferred_response = false;
     std::function<ToolResult(const json& arguments)> handler;
+  };
+
+  struct DeferredRequestState {
+    std::atomic_bool cancelled = false;
   };
 
   static json ParsePayload(std::span<const std::uint8_t> payload) {
@@ -143,6 +185,7 @@ class Server {
             .description = tool.description,
             .input_schema = tool.input_schema,
             .annotations = tool.annotations,
+            .deferred_response = tool.deferred_response,
             .handler = tool.handler,
         });
       }
@@ -163,6 +206,7 @@ class Server {
           .description = iterator->second.description,
           .input_schema = iterator->second.input_schema,
           .annotations = iterator->second.annotations,
+          .deferred_response = iterator->second.deferred_response,
           .handler = iterator->second.handler,
       };
     }
@@ -304,6 +348,7 @@ class Server {
               .text = exception.what(),
               .structured_content = json{
                   {"tool", tool_name},
+                  {"error", exception.what()},
               },
               .is_error = true,
           },
@@ -315,6 +360,7 @@ class Server {
               .text = "Tool call threw an unknown exception.",
               .structured_content = json{
                   {"tool", tool_name},
+                  {"error", "Tool call threw an unknown exception."},
               },
               .is_error = true,
           },
@@ -338,6 +384,36 @@ class Server {
     const auto& params = parsed.params;
 
     if (method == NOTIFICATION_INITIALIZED) {
+      return std::nullopt;
+    }
+
+    if (method == NOTIFICATION_CANCELLED) {
+      if (IsSessionInitialized(connection_id) && params.is_object() && params.contains("requestId")) {
+        const auto& request_id = params["requestId"];
+        if (request_id.is_string() || request_id.is_number_integer() || request_id.is_number_unsigned()) {
+          std::shared_ptr<DeferredRequestState> state;
+          {
+            const std::shared_lock lock(deferred_requests_mutex);
+            if (const auto connection_iterator = deferred_requests.find(connection_id);
+                connection_iterator != deferred_requests.end()) {
+              if (const auto request_iterator = connection_iterator->second.find(request_id.dump());
+                  request_iterator != connection_iterator->second.end()) {
+                state = request_iterator->second;
+              }
+            }
+          }
+          if (state != nullptr) {
+            state->cancelled.store(true, std::memory_order_release);
+
+            RequestCancelledHandler handler;
+            {
+              const std::shared_lock lock(request_cancelled_handler_mutex);
+              handler = request_cancelled_handler;
+            }
+            if (handler) handler(connection_id, request_id);
+          }
+        }
+      }
       return std::nullopt;
     }
 
@@ -374,7 +450,14 @@ class Server {
     }
 
     if (method == METHOD_TOOLS_CALL) {
-      return HandleToolsCall(id, params);
+      const auto previous_connection_id = current_connection_id;
+      const auto previous_request_id = current_request_id;
+      current_connection_id = connection_id;
+      current_request_id = id;
+      auto response = HandleToolsCall(id, params);
+      current_connection_id = previous_connection_id;
+      current_request_id = previous_request_id;
+      return response;
     }
 
     return renodx::utils::json_rpc::ErrorResponseMessage{
@@ -427,6 +510,48 @@ class Server {
       return;
     }
 
+    if (expect_response
+        && request.is_object()
+        && request.value("method", std::string{}) == METHOD_TOOLS_CALL
+        && request.contains("params")
+        && request["params"].is_object()
+        && request["params"].contains("name")
+        && request["params"]["name"].is_string()) {
+      const auto tool = FindTool(request["params"]["name"].get<std::string>());
+      if (tool.has_value() && tool->deferred_response) {
+        const auto request_id = request["id"];
+        const auto request_key = request_id.dump();
+        auto state = std::make_shared<DeferredRequestState>();
+        {
+          const std::unique_lock lock(deferred_requests_mutex);
+          deferred_requests[message.connection_id][request_key] = state;
+        }
+        const std::unique_lock lock(deferred_workers_mutex);
+        deferred_workers.emplace_back([this, message, request = std::move(request), request_key, state]() {
+          const auto* previous_request_cancelled = current_request_cancelled;
+          current_request_cancelled = &state->cancelled;
+          auto response = HandleRequestObject(request, true, message.connection_id);
+          current_request_cancelled = previous_request_cancelled;
+
+          bool cancelled = state->cancelled.load(std::memory_order_acquire);
+          {
+            const std::unique_lock request_lock(deferred_requests_mutex);
+            if (auto connection_iterator = deferred_requests.find(message.connection_id);
+                connection_iterator != deferred_requests.end()) {
+              connection_iterator->second.erase(request_key);
+              if (connection_iterator->second.empty()) {
+                deferred_requests.erase(connection_iterator);
+              }
+            }
+          }
+          if (!cancelled && response.has_value()) {
+            transport_server.SendResponse(message, EncodePayload(response.value()), message.name);
+          }
+        });
+        return;
+      }
+    }
+
     auto response = HandleRequestObject(request, expect_response, message.connection_id);
     if (expect_response && response.has_value()) {
       transport.SendResponse(message, EncodePayload(response.value()), message.name);
@@ -434,11 +559,22 @@ class Server {
   }
 
   ServerConfig config;
+  inline static thread_local std::uint64_t current_connection_id = 0u;
+  inline static thread_local std::optional<json> current_request_id = std::nullopt;
+  inline static thread_local const std::atomic_bool* current_request_cancelled = nullptr;
   utils::ipc::Server transport_server;
   mutable std::mutex tools_mutex;
   mutable std::mutex session_state_mutex;
+  mutable std::shared_mutex connection_closed_handler_mutex;
+  mutable std::shared_mutex request_cancelled_handler_mutex;
+  mutable std::shared_mutex deferred_requests_mutex;
+  mutable std::shared_mutex deferred_workers_mutex;
   std::unordered_map<std::string, Tool> tools;
   std::unordered_map<std::uint64_t, SessionState> session_states;
+  std::unordered_map<std::uint64_t, std::unordered_map<std::string, std::shared_ptr<DeferredRequestState>>> deferred_requests;
+  ConnectionClosedHandler connection_closed_handler;
+  RequestCancelledHandler request_cancelled_handler;
+  std::vector<std::jthread> deferred_workers;
 };
 
 }  // namespace renodx::utils::mcp
