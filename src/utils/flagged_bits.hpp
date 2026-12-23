@@ -57,8 +57,47 @@ class FlaggedBits {
       const auto offset = first % WORD_BITS;
       const auto take = length < WORD_BITS - offset ? length : WORD_BITS - offset;
       set(first);  // Establish summaries before marking the rest of this word.
-      words_[first / WORD_BITS] |= static_cast<Word>((std::numeric_limits<Word>::max() >> (WORD_BITS - take)) << offset);
+      words_[first / WORD_BITS] |= static_cast<Word>(((std::numeric_limits<Word>::max)() >> (WORD_BITS - take)) << offset);
       first += take;
+      length -= take;
+    }
+  }
+  // Source and destination ranges must not overlap when copying within this object.
+  void copyRange(std::size_t first, const FlaggedBits& source, std::size_t source_first, std::size_t length) {
+    assert(first <= Count && length <= Count - first);
+    assert(source_first <= Count && length <= Count - source_first);
+    assert(this != &source || first + length <= source_first || source_first + length <= first || length == 0u);
+    while (length != 0u) {
+      const auto offset = first % WORD_BITS;
+      const auto source_offset = source_first % WORD_BITS;
+      auto take = (length < WORD_BITS - offset ? length : WORD_BITS - offset);
+      take = (take < WORD_BITS - source_offset ? take : WORD_BITS - source_offset);
+      const auto bits = static_cast<Word>((source.words_[source_first / WORD_BITS] >> source_offset)
+                                          & ((std::numeric_limits<Word>::max)() >> (WORD_BITS - take)));
+      const auto mask = static_cast<Word>(((std::numeric_limits<Word>::max)() >> (WORD_BITS - take)) << offset);
+      auto& destination = words_[first / WORD_BITS];
+      const auto previous = destination;
+      destination = static_cast<Word>((previous & ~mask) | (bits << offset));
+      if (previous == 0u && destination != 0u) {
+        auto index = first / WORD_BITS;
+        for (std::size_t level = 1u; level < LEVEL_COUNT; ++level) {
+          auto& parent = words_[LEVEL_OFFSETS[level] + index / WORD_BITS];
+          const auto previous_parent = parent;
+          parent |= Word{1} << (index % WORD_BITS);
+          if (previous_parent != 0u) break;
+          index /= WORD_BITS;
+        }
+      } else if (previous != 0u && destination == 0u) {
+        auto index = first / WORD_BITS;
+        for (std::size_t level = 1u; level < LEVEL_COUNT; ++level) {
+          auto& parent = words_[LEVEL_OFFSETS[level] + index / WORD_BITS];
+          parent &= static_cast<Word>(~(Word{1} << (index % WORD_BITS)));
+          if (parent != 0u) break;
+          index /= WORD_BITS;
+        }
+      }
+      first += take;
+      source_first += take;
       length -= take;
     }
   }
@@ -124,7 +163,7 @@ class FlaggedBits {
       const auto take = length < WORD_BITS - offset ? length : WORD_BITS - offset;
       auto& word = words_[first / WORD_BITS];
       const auto previous = word;
-      word &= static_cast<Word>(~((std::numeric_limits<Word>::max() >> (WORD_BITS - take)) << offset));
+      word &= static_cast<Word>(~(((std::numeric_limits<Word>::max)() >> (WORD_BITS - take)) << offset));
       if (previous != 0u && word == 0u) {
         reset(first);
       }
@@ -136,6 +175,103 @@ class FlaggedBits {
     return index < Count && (words_[index / WORD_BITS] & (Word{1} << (index % WORD_BITS))) != 0u;
   }
   bool operator[](std::size_t index) const { return test(index); }
+  template <bool ReadOnly>
+  class BitSpan {
+    using Owner = std::conditional_t<ReadOnly, const FlaggedBits, FlaggedBits>;
+
+   public:
+    class Reference {
+     public:
+      Reference(FlaggedBits* owner, std::size_t index) : owner_(owner), index_(index) {}
+      // Bit proxies must implicitly read as bool and be writable through const
+      // proxy temporaries to satisfy indirectly_readable/indirectly_writable.
+      // NOLINTNEXTLINE(google-explicit-constructor,hicpp-explicit-conversions)
+      operator bool() const { return owner_->test(index_); }
+      // NOLINTNEXTLINE(misc-unconventional-assign-operator)
+      const Reference& operator=(bool value) const {
+        if (value) {
+          owner_->set(index_);
+        } else {
+          owner_->reset(index_);
+        }
+        return *this;
+      }
+      // NOLINTNEXTLINE(misc-unconventional-assign-operator)
+      const Reference& operator=(const Reference& other) const {
+        return *this = static_cast<bool>(other);
+      }
+
+     private:
+      FlaggedBits* owner_;
+      std::size_t index_;
+    };
+    class BitIterator {
+     public:
+      using value_type = bool;
+      using difference_type = std::ptrdiff_t;
+      using iterator_concept = std::forward_iterator_tag;
+      using iterator_category = std::input_iterator_tag;
+
+      BitIterator() = default;
+      BitIterator(Owner* owner, std::size_t index) : owner_(owner), index_(index) {}
+      auto operator*() const {
+        if constexpr (ReadOnly) {
+          return owner_->test(index_);
+        } else {
+          return Reference{owner_, index_};
+        }
+      }
+      BitIterator& operator++() {
+        ++index_;
+        return *this;
+      }
+      BitIterator operator++(int) {
+        auto previous = *this;
+        ++*this;
+        return previous;
+      }
+      bool operator==(const BitIterator&) const = default;
+
+     private:
+      Owner* owner_ = nullptr;
+      std::size_t index_ = 0u;
+    };
+
+    BitSpan(Owner* owner, std::size_t first, std::size_t length)
+        : owner_(owner), first_(first), length_(length) {
+      assert(first <= Count && length <= Count - first);
+    }
+    BitIterator begin() const { return {owner_, first_}; }
+    BitIterator end() const { return {owner_, first_ + length_}; }
+    std::size_t size() const { return length_; }
+    bool empty() const { return length_ == 0u; }
+    void fill(bool value) const requires(!ReadOnly) {
+      if (value) {
+        owner_->setRange(first_, length_);
+      } else {
+        owner_->reset(first_, length_);
+      }
+    }
+    // Packed copy; ranges on the same owner must not overlap.
+    template <bool SourceReadOnly>
+    void copy_from(BitSpan<SourceReadOnly> source) const requires(!ReadOnly) {
+      assert(length_ == source.size());
+      owner_->copyRange(first_, *source.owner_, source.first_, length_);
+    }
+
+   private:
+    template <bool>
+    friend class BitSpan;
+    Owner* owner_;
+    std::size_t first_;
+    std::size_t length_;
+  };
+  // Borrowed bit ranges include both zero and one bits; indexes()/ranges()
+  // remain the sparse set-bit projections. Do not outlive the owning bitset.
+  BitSpan<false> bits(std::size_t first, std::size_t length) & { return {this, first, length}; }
+  BitSpan<true> bits(std::size_t first, std::size_t length) const& { return {this, first, length}; }
+  auto bits(std::size_t, std::size_t) && = delete;
+  auto bits(std::size_t, std::size_t) const&& = delete;
   bool none() const {
     if constexpr (Count == 0u) {
       return true;
@@ -207,7 +343,7 @@ class FlaggedBits {
     const auto word_count = LEVEL_OFFSETS[level + 1u] - LEVEL_OFFSETS[level];
     if (word >= word_count) return Count;
     Word remaining = words_[LEVEL_OFFSETS[level] + word]
-                     & static_cast<Word>(std::numeric_limits<Word>::max() << (first % WORD_BITS));
+                     & static_cast<Word>((std::numeric_limits<Word>::max)() << (first % WORD_BITS));
     if (remaining == 0u) {
       if (level + 1u == LEVEL_COUNT) return Count;
       word = FindNext(level + 1u, word + 1u);
