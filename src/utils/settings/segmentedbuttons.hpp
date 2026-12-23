@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <string_view>
@@ -106,7 +107,7 @@ inline bool SegmentedButtons(
   const bool group_hovered = ImGui::IsItemHovered();
   const bool group_active = ImGui::IsItemActive();
   const bool group_focused = ImGui::IsItemFocused();
-  const int hovered_index = group_hovered
+  const int hovered_index = (group_hovered && width > 0.f)
                                 ? std::clamp(
                                       static_cast<int>(
                                           ((ImGui::GetMousePos().x - frame_min.x) / width)
@@ -115,23 +116,63 @@ inline bool SegmentedButtons(
                                       option_count - 1)
                                 : -1;
 
-  if (pressed
-      && hovered_index >= 0
-      && *selected_index != hovered_index) {
-    *selected_index = hovered_index;
-    changed = true;
+  ImGuiStorage* storage = ImGui::GetStateStorage();
+  const ImGuiID mouse_drag_id = ImGui::GetID("##MouseDrag");
+  if (ImGui::IsItemActivated()) {
+    storage->SetBool(
+        mouse_drag_id,
+        group_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left));
   }
-  if (group_focused
-      && *selected_index > 0
-      && (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)
-          || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft))) {
-    --*selected_index;
-    changed = true;
-  } else if (group_focused
-             && *selected_index + 1 < option_count
-             && (ImGui::IsKeyPressed(ImGuiKey_RightArrow)
-                 || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight))) {
-    ++*selected_index;
+  if (!group_active) {
+    storage->SetBool(mouse_drag_id, false);
+  }
+
+  int next_index = *selected_index;
+  if (group_active
+      && storage->GetBool(mouse_drag_id)
+      && ImGui::IsMouseDown(ImGuiMouseButton_Left)
+      && width > 0.f) {
+    next_index = static_cast<int>(
+        std::clamp((ImGui::GetMousePos().x - frame_min.x) / width, 0.f, 1.f)
+        * option_count);
+  } else if (pressed && hovered_index >= 0) {
+    next_index = hovered_index;
+  }
+  if (group_focused) {
+    // Register every route even at endpoints so navigation cannot leave sideways.
+    for (const ImGuiKey key : {
+             ImGuiKey_LeftArrow,
+             ImGuiKey_RightArrow,
+             ImGuiKey_GamepadDpadLeft,
+             ImGuiKey_GamepadDpadRight,
+             ImGuiKey_Home,
+             ImGuiKey_End,
+         }) {
+      if (ImGui::Shortcut(key, ImGuiInputFlags_Repeat)) {
+        switch (key) {
+          case ImGuiKey_LeftArrow:
+          case ImGuiKey_GamepadDpadLeft:
+            --next_index;
+            break;
+          case ImGuiKey_RightArrow:
+          case ImGuiKey_GamepadDpadRight:
+            ++next_index;
+            break;
+          case ImGuiKey_Home:
+            next_index = 0;
+            break;
+          case ImGuiKey_End:
+            next_index = option_count - 1;
+            break;
+          default:
+            break;
+        }
+      }
+    }
+  }
+  next_index = std::clamp(next_index, 0, option_count - 1);
+  if (*selected_index != next_index) {
+    *selected_index = next_index;
     changed = true;
   }
 

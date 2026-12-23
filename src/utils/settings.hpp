@@ -3,6 +3,7 @@
 #define ImTextureID ImU64
 
 #include <algorithm>
+#include <cassert>
 #include <cstring>
 #include <functional>
 #include <optional>
@@ -490,8 +491,94 @@ static bool IsPresetOff() {
   return use_presets && preset_index == 0;
 }
 
+static void RegisterOnPresetOffCallback(void (*callback)()) {
+  if (callback == nullptr) return;
+  const bool exists = std::any_of(
+      on_preset_off_callbacks.begin(),
+      on_preset_off_callbacks.end(),
+      [callback](const auto& registered) {
+        const auto* target = registered.template target<void (*)()>();
+        return target != nullptr && *target == callback;
+      });
+  if (!exists) {
+    on_preset_off_callbacks.emplace_back(callback);
+  }
+}
+
+static void RegisterOnPresetChangedCallback(void (*callback)()) {
+  if (callback == nullptr) return;
+  const bool exists = std::any_of(
+      on_preset_changed_callbacks.begin(),
+      on_preset_changed_callbacks.end(),
+      [callback](const auto& registered) {
+        const auto* target = registered.template target<void (*)()>();
+        return target != nullptr && *target == callback;
+      });
+  if (!exists) {
+    on_preset_changed_callbacks.emplace_back(callback);
+  }
+}
+
+static void UnregisterOnPresetOffCallback(void (*callback)()) {
+  std::erase_if(on_preset_off_callbacks, [callback](const auto& registered) {
+    const auto* target = registered.template target<void (*)()>();
+    return target != nullptr && *target == callback;
+  });
+}
+
+static void UnregisterOnPresetChangedCallback(void (*callback)()) {
+  std::erase_if(on_preset_changed_callbacks, [callback](const auto& registered) {
+    const auto* target = registered.template target<void (*)()>();
+    return target != nullptr && *target == callback;
+  });
+}
+
 // Runs first
 // https://pthom.github.io/imgui_manual_online/manual/imgui_manual.html
+static bool DrawResetButton(Setting* setting) {
+  assert(setting != nullptr);
+  if (setting == nullptr) return false;
+  if (IsPresetOff() || !setting->can_reset || !setting->SupportsReset()) return false;
+
+  const float previous_item_height = ImGui::GetItemRectSize().y;
+  ImGui::SameLine();
+  const bool is_using_default = setting->IsUsingDefault();
+  ImGui::BeginDisabled(is_using_default);
+  if (is_using_default) {
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(ImColor::HSV(0, 0, 0.6f)));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(ImColor::HSV(0, 0, 0.7f)));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(ImColor::HSV(0, 0, 0.8f)));
+  }
+  // Keep the host-owned font immutable; size belongs to the scoped font stack.
+  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.75f);
+  const auto current_font_size = ImGui::GetFontSize();
+  ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, current_font_size * 2);
+  ImVec2 cursor_pos = ImGui::GetCursorPos();
+  cursor_pos.y += std::max(0.f, (previous_item_height - ImGui::GetFrameHeight()) * 0.5f);
+  ImGui::SetCursorPos(cursor_pos);
+
+  const auto& identifier = (setting->key.empty() ? setting->label : setting->key);
+  ImGui::PushID("##Reset");
+  ImGui::PushID(identifier.c_str());
+  const bool changed = ImGui::Button(renodx::utils::icons::View(renodx::utils::icons::UNDO));
+  if (changed) {
+    if (setting->value_type == SettingValueType::INPUT_TEXT) {
+      setting->Set(setting->default_text);
+    } else {
+      setting->Set(setting->default_value);
+    }
+  }
+  ImGui::PopID();
+  ImGui::PopID();
+  if (is_using_default) {
+    ImGui::PopStyleColor(3);
+  }
+  ImGui::PopStyleVar();
+  ImGui::PopFont();
+  ImGui::EndDisabled();
+  return changed;
+}
+
 static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
   bool changed_preset = false;
   bool has_drawn_presets = !use_presets;
@@ -771,55 +858,14 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
           break;
       }
       ImGui::PopID();
-      if (changed) {
-        setting->on_change();
-      }
       if (!setting->tooltip.empty()) {
         ImGui::SetItemTooltip("%s", setting->tooltip.c_str());
       }
 
-      if (preset_index != 0
-          && setting->can_reset
-          && setting->SupportsReset()) {
-        ImGui::SameLine();
-        const bool is_using_default = setting->IsUsingDefault();
-        ImGui::BeginDisabled(is_using_default);
-        if (is_using_default) {
-          ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(ImColor::HSV(0, 0, 0.6f)));
-          ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(ImColor::HSV(0, 0, 0.7f)));
-          ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(ImColor::HSV(0, 0, 0.8f)));
-        }
-        const auto previous_font_size = ImGui::GetFontSize();
-        // Keep the host-owned font immutable; size belongs to the scoped font stack.
-        ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.75f);
-        const auto current_font_size = ImGui::GetFontSize();
-
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, current_font_size * 2);
-
-        ImVec2 cursor_pos = ImGui::GetCursorPos();
-        cursor_pos.y += (previous_font_size - current_font_size) * 0.5f;
-        ImGui::SetCursorPos(cursor_pos);
-
-        ImGui::PushID(("##Reset" + identifier).c_str());
-        if (ImGui::Button(renodx::utils::icons::View(renodx::utils::icons::UNDO))) {
-          if (setting->value_type == SettingValueType::INPUT_TEXT) {
-            setting->Set(setting->default_text);
-          } else {
-            setting->Set(setting->default_value);
-          }
-          changed = true;
-        }
-        ImGui::PopID();
-
-        if (is_using_default) {
-          ImGui::PopStyleColor(3);
-        }
-        ImGui::PopStyleVar();
-        ImGui::PopFont();
-        ImGui::EndDisabled();
-      }
+      changed |= DrawResetButton(setting);
 
       if (changed) {
+        setting->on_change();
         const std::unique_lock lock(renodx::utils::mutex::global_mutex);
         setting->Write();
         any_change = true;
@@ -872,12 +918,8 @@ static void Use(
       attached = true;
 
       settings = new_settings;
-      if (new_on_preset_off != nullptr) {
-        on_preset_off_callbacks.emplace_back(new_on_preset_off);
-      }
-      if (new_on_preset_changed != nullptr) {
-        on_preset_changed_callbacks.emplace_back(new_on_preset_changed);
-      }
+      RegisterOnPresetOffCallback(new_on_preset_off);
+      RegisterOnPresetChangedCallback(new_on_preset_changed);
       LoadGlobalSettings();
       LoadSettings(global_name + "-preset1");
       reshade::register_overlay(overlay_title.c_str(), OnRegisterOverlay);
