@@ -16,6 +16,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <shared_mutex>
 #include <span>
@@ -45,8 +46,10 @@
 #include "../cross_addon.hpp"
 #include "../data.hpp"
 #include "../detour.hpp"
+#include "../directx.hpp"
 #include "../platform.hpp"
 #include "../resource.hpp"
+#include "./streamline_buffer_types.hpp"
 #include "./streamline_callback_registry.hpp"
 #include "./streamline_constants.hpp"
 #include "./streamline_evaluation.hpp"
@@ -63,6 +66,7 @@ static evaluation::BeforeCallback dispatch_evaluation_before = nullptr;
 static evaluation::AfterCallback dispatch_evaluation_after = nullptr;
 static constants::Callback dispatch_constants = nullptr;
 static decltype(&slInit) Real_slInit = nullptr;
+static decltype(&slGetFeatureVersion) Real_slGetFeatureVersion = nullptr;
 static decltype(&slSetD3DDevice) Real_slSetD3DDevice = nullptr;
 static decltype(&slGetFeatureFunction) Real_slGetFeatureFunction = nullptr;
 static bool rewrite_resource_tags_to_clones = false;
@@ -110,13 +114,14 @@ struct ResourceTagReplacement {
   reshade::api::resource_desc desc;
   reshade::api::resource_usage state = reshade::api::resource_usage::undefined;
   sl::Resource streamline_resource;
+  std::optional<sl::BufferType> type;
 };
 using ResourceTagOverrideCallback = ResourceTagAction (*)(const sl::ViewportHandle& viewport,
                                                           const ResourceTagInfo& tag,
                                                           reshade::api::command_list* cmd_list,
                                                           ResourceTagReplacement* replacement);
 static ResourceTagOverrideCallback override_tag = nullptr;
-struct __declspec(uuid("c8769fa6-b542-4131-9dd0-b6a591de8de4")) ResourceTagOverrideCallbackSharedData {
+struct __declspec(uuid("a7e3d4c1-2b89-4f56-9a14-6c8f3e2d5b71")) ResourceTagOverrideCallbackSharedData {
   CallbackRegistry<ResourceTagOverrideCallback> callbacks;
 };
 static cross_addon::Shared<ResourceTagOverrideCallbackSharedData> resource_tag_override_callback_shared;
@@ -229,7 +234,7 @@ struct CallbackSlots {
   ResourceTagsObserverCallback* tags = &observe_resource_tags;
   ConstantsObserverCallback* constants = &observe_constants;
 };
-struct __declspec(uuid("bdd23457-bef9-4913-a24d-f0d4991ea44f")) CallbackSlotSharedData {
+struct __declspec(uuid("9d41b7e2-5c83-4a19-b6f0-3e72c8a41d65")) CallbackSlotSharedData {
   cross_addon::vector<CallbackSlots*> modules;
 };
 static CallbackSlots callback_slots;
@@ -247,6 +252,7 @@ static void AttachCallbackRegistryModules() {
   dlssg_state_callback_shared.RegisterModule();
   resource_tag_override_callback_shared.RegisterModule();
   evaluation_callback_shared.RegisterModule();
+  observed_streamline_version_shared.RegisterModule();
 }
 
 static void DetachCallbackRegistryModules() {
@@ -271,6 +277,7 @@ static void DetachCallbackRegistryModules() {
   dlssg_callback_shared.UnregisterModule();
   dlssg_state_callback_shared.data->callbacks.WithdrawModule();
   dlssg_state_callback_shared.UnregisterModule();
+  observed_streamline_version_shared.UnregisterModule();
 }
 
 template <typename Callback>
@@ -498,6 +505,8 @@ SL_API sl::Result Hooked_slInit(const sl::Preferences& pref, uint64_t sdkVersion
   log::d(s.str());
 #endif
 
+  renodx::utils::dlss::streamline::SetStreamlineSDKVersion(sdkVersion);
+
 #if defined(DEBUG_LEVEL_3) && !defined(NDEBUG)
   auto pref_copy = pref;
   pref_copy.showConsole = true;
@@ -507,11 +516,108 @@ SL_API sl::Result Hooked_slInit(const sl::Preferences& pref, uint64_t sdkVersion
 #else
   const auto ret = Real_slInit(pref, sdkVersion);
 #endif
-  if (ret == sl::Result::eOk && command_list_shared.data != nullptr) {
-    command_list_shared.data->render_api.store(pref.renderAPI, std::memory_order_release);
+  if (ret == sl::Result::eOk) {
+    if (command_list_shared.data != nullptr) {
+      command_list_shared.data->render_api.store(pref.renderAPI, std::memory_order_release);
+    }
+    if (Real_slGetFeatureVersion != nullptr) {
+      sl::FeatureVersion version{};
+      sl::Feature queried_feature = sl::kFeatureDLSS_G;
+      auto version_result = Real_slGetFeatureVersion(queried_feature, version);
+      if (version_result != sl::Result::eOk || !version.versionSL) {
+        queried_feature = sl::kFeatureCommon;
+        version = {};
+        version_result = Real_slGetFeatureVersion(queried_feature, version);
+      }
+      if (version_result == sl::Result::eOk && version.versionSL) {
+        renodx::utils::dlss::streamline::SetStreamlineFeatureVersion(version.versionSL);
+        log::i(std::format(
+                   "utils::streamline_v2::Hooked_slInit(feature={}, sl={}.{}.{}, ngx={}.{}.{})",
+                   (queried_feature == sl::kFeatureDLSS_G ? "DLSS_G" : "Common"),
+                   version.versionSL.major, version.versionSL.minor, version.versionSL.build,
+                   version.versionNGX.major, version.versionNGX.minor, version.versionNGX.build)
+                   .c_str());
+      } else {
+        log::w(std::format(
+                   "utils::streamline_v2::Hooked_slInit(feature version failed result={})",
+                   static_cast<uint32_t>(version_result))
+                   .c_str());
+      }
+    }
   }
 
   return ret;
+}
+
+SL_API sl::Result Hooked_slGetFeatureVersion(sl::Feature feature, sl::FeatureVersion& version) {
+  const auto ret = Real_slGetFeatureVersion(feature, version);
+  if (ret == sl::Result::eOk && (feature == sl::kFeatureDLSS_G || feature == sl::kFeatureCommon)) {
+    renodx::utils::dlss::streamline::SetStreamlineFeatureVersion(version.versionSL);
+  }
+  return ret;
+}
+
+static constexpr GUID SKID_SWAP_CHAIN_COLOR_SPACE = {
+    0x18b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5}};
+static constexpr GUID STREAMLINE_RETRIEVE_BASE_INTERFACE = {
+    0xadec44e2, 0x61f0, 0x45c3, {0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff}};
+
+static bool SyncSwapChainColorSpace(reshade::api::swapchain* swapchain, reshade::api::color_space color_space) {
+  DXGI_COLOR_SPACE_TYPE dx_color_space = DXGI_COLOR_SPACE_CUSTOM;
+  switch (color_space) {
+    case reshade::api::color_space::srgb_nonlinear:       dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709; break;
+    case reshade::api::color_space::extended_srgb_linear: dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709; break;
+    case reshade::api::color_space::hdr10_st2084:         dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020; break;
+    case reshade::api::color_space::hdr10_hlg:            dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020; break;
+    default:                                              dx_color_space = DXGI_COLOR_SPACE_CUSTOM; break;
+  }
+  if (dx_color_space == DXGI_COLOR_SPACE_CUSTOM || swapchain == nullptr) return false;
+
+  auto* native_swapchain = reinterpret_cast<IUnknown*>(swapchain->get_native());
+  if (native_swapchain == nullptr) return false;
+
+  const auto get_streamline_base = [](IUnknown* proxy) -> IUnknown* {
+    if (proxy == nullptr) return nullptr;
+    IUnknown* native_base = nullptr;
+    if (SUCCEEDED(proxy->QueryInterface(STREAMLINE_RETRIEVE_BASE_INTERFACE, reinterpret_cast<void**>(&native_base)))) {
+      return native_base;
+    }
+    return nullptr;
+  };
+
+  const auto apply_dxgi_color_space = [dx_color_space](IUnknown* target) -> bool {
+    if (target == nullptr) return false;
+    IDXGISwapChain3* swapchain3 = nullptr;
+    if (FAILED(target->QueryInterface(IID_PPV_ARGS(&swapchain3)))) return false;
+    const HRESULT result = swapchain3->SetColorSpace1(dx_color_space);
+    if (SUCCEEDED(result)) {
+      swapchain3->SetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, sizeof(DXGI_COLOR_SPACE_TYPE), &dx_color_space);
+    }
+    swapchain3->Release();
+    return SUCCEEDED(result);
+  };
+
+  bool synced = apply_dxgi_color_space(native_swapchain);
+
+  if (auto* streamline_base = get_streamline_base(native_swapchain); streamline_base != nullptr) {
+    synced |= apply_dxgi_color_space(streamline_base);
+    streamline_base->Release();
+  }
+
+  renodx::utils::directx::ReShadeRetrieveBaseInterface* reshade_base = nullptr;
+  if (SUCCEEDED(native_swapchain->QueryInterface(&reshade_base)) && reshade_base != nullptr) {
+    auto* reshade_native = reinterpret_cast<IUnknown*>(reshade_base);
+    synced |= apply_dxgi_color_space(reshade_native);
+
+    if (auto* streamline_base = get_streamline_base(reshade_native); streamline_base != nullptr) {
+      synced |= apply_dxgi_color_space(streamline_base);
+      streamline_base->Release();
+    }
+
+    reshade_base->Release();
+  }
+
+  return synced;
 }
 
 struct __declspec(uuid("7278d9cc-220b-4b89-bb85-e9cc4bd22b88")) ReShadeCommandListPrivateData {};
@@ -1156,11 +1262,54 @@ static sl::Result SubmitResourceTags(const sl::ViewportHandle& viewport, uint32_
       rewritten_tags[output_tag_count++] = tags[last_written_tag_index++];
     }
   };
+  const auto invoke_override_callbacks = [&](const ResourceTagInfo& tag_info, ResourceTagReplacement* replacement) {
+    auto action = ResourceTagAction::KEEP;
+    for (const auto callback : GetSlotCallbacks(&CallbackSlots::tag)) {
+      action = callback(viewport, tag_info, reshade_command_list, replacement);
+      if (action != ResourceTagAction::KEEP) break;
+    }
+    if (action == ResourceTagAction::KEEP && resource_tag_override_callback_shared.data != nullptr) {
+      for (const auto callback : resource_tag_override_callback_shared.data->callbacks.Callbacks()) {
+        action = callback(viewport, tag_info, reshade_command_list, replacement);
+        if (action != ResourceTagAction::KEEP) break;
+      }
+    }
+    return action;
+  };
   for (auto i = 0u; i < numTags; ++i) {
     const auto& tag = tags[i];
     // A null resource removes an existing Streamline tag. Preserve that operation;
     // suppressing the removal could leave a stale resource registered.
-    if (tag.resource == nullptr || tag.resource->native == nullptr) continue;
+    if (tag.resource == nullptr || tag.resource->native == nullptr) {
+      if (has_override_callbacks) {
+        ResourceTagReplacement replacement = {};
+        const ResourceTagInfo tag_info = {
+            .type = tag.type,
+            .lifecycle = tag.lifecycle,
+            .extent = tag.extent,
+            .tagged_resource = {
+                .resource = {},
+                .desc = {},
+                .state = reshade::api::resource_usage::undefined,
+                .streamline_resource = nullptr,
+            },
+            .streamline_tag = &tag,
+            .frame_index = frame_index,
+            .batch_sequence = batch_sequence,
+            .batch_tag_index = i,
+            .batch_tag_count = numTags,
+        };
+        const auto action = invoke_override_callbacks(tag_info, &replacement);
+        if (action == ResourceTagAction::REPLACE && replacement.type.has_value() && *replacement.type != tag.type) {
+          tag_list_modified = true;
+          copy_tags_until(i);
+          rewritten_tags[output_tag_count] = tag;
+          rewritten_tags[output_tag_count++].type = *replacement.type;
+          last_written_tag_index = i + 1u;
+        }
+      }
+      continue;
+    }
 
     sl::Resource redirected_resource = *tag.resource;
     reshade::api::resource_desc redirected_desc = GetResourceTagDesc(redirected_resource);
@@ -1201,17 +1350,7 @@ static sl::Result SubmitResourceTags(const sl::ViewportHandle& viewport, uint32_
           .batch_tag_index = i,
           .batch_tag_count = numTags,
       };
-      auto action = ResourceTagAction::KEEP;
-      for (const auto callback : GetSlotCallbacks(&CallbackSlots::tag)) {
-        action = callback(viewport, tag_info, reshade_command_list, &replacement);
-        if (action != ResourceTagAction::KEEP) break;
-      }
-      if (action == ResourceTagAction::KEEP && resource_tag_override_callback_shared.data != nullptr) {
-        for (const auto callback : resource_tag_override_callback_shared.data->callbacks.Callbacks()) {
-          action = callback(viewport, tag_info, reshade_command_list, &replacement);
-          if (action != ResourceTagAction::KEEP) break;
-        }
-      }
+      const auto action = invoke_override_callbacks(tag_info, &replacement);
       switch (action) {
         case ResourceTagAction::DROP:
           tag_list_modified = true;
@@ -1219,26 +1358,44 @@ static sl::Result SubmitResourceTags(const sl::ViewportHandle& viewport, uint32_
           last_written_tag_index = i + 1u;
           continue;
         case ResourceTagAction::REPLACE: {
+          const bool type_rewritten = replacement.type.has_value() && *replacement.type != tag.type;
           if (replacement.streamline_resource.native != nullptr) {
             redirected_resource = replacement.streamline_resource;
             resource_rewritten = true;
-            break;
-          }
-          if (replacement.resource.handle == 0u) break;
-          auto desc = replacement.desc;
-          if (desc.type == reshade::api::resource_type::unknown && reshade_command_list != nullptr) {
-            if (auto* device = reshade_command_list->get_device(); device != nullptr) {
-              desc = device->get_resource_desc(replacement.resource);
+          } else if (replacement.resource.handle != 0u) {
+            auto desc = replacement.desc;
+            if (desc.type == reshade::api::resource_type::unknown && reshade_command_list != nullptr) {
+              if (auto* device = reshade_command_list->get_device(); device != nullptr) {
+                desc = device->get_resource_desc(replacement.resource);
+              }
+            }
+            if (desc.type != reshade::api::resource_type::unknown) {
+              redirected_resource.native = reinterpret_cast<void*>(static_cast<uintptr_t>(replacement.resource.handle));
+              if (replacement.state != reshade::api::resource_usage::undefined) {
+                redirected_resource.state = static_cast<uint32_t>(replacement.state);
+              }
+              apply_resource_desc(&redirected_resource, desc);
+              resource_rewritten = true;
             }
           }
-          if (desc.type == reshade::api::resource_type::unknown) break;
-          redirected_resource.native = reinterpret_cast<void*>(static_cast<uintptr_t>(replacement.resource.handle));
-          if (replacement.state != reshade::api::resource_usage::undefined) {
-            redirected_resource.state = static_cast<uint32_t>(replacement.state);
+          if (resource_rewritten || type_rewritten) {
+            tag_list_modified = true;
+            if (resource_rewritten && rewritten_resource_count == 0u && rewritten_resources.size() < numTags) {
+              rewritten_resources.resize(numTags);
+            }
+            copy_tags_until(i);
+            rewritten_tags[output_tag_count] = tag;
+            if (resource_rewritten) {
+              rewritten_resources[rewritten_resource_count] = redirected_resource;
+              rewritten_tags[output_tag_count].resource = &rewritten_resources[rewritten_resource_count++];
+            }
+            if (type_rewritten) {
+              rewritten_tags[output_tag_count].type = *replacement.type;
+            }
+            ++output_tag_count;
+            last_written_tag_index = i + 1u;
           }
-          apply_resource_desc(&redirected_resource, desc);
-          resource_rewritten = true;
-          break;
+          continue;
         }
         case ResourceTagAction::KEEP:
         default:                      break;
@@ -1247,8 +1404,8 @@ static sl::Result SubmitResourceTags(const sl::ViewportHandle& viewport, uint32_
 
     if (resource_rewritten) {
       tag_list_modified = true;
-      if (rewritten_resource_count == 0u) {
-        if (rewritten_resources.size() < numTags) rewritten_resources.resize(numTags);
+      if (rewritten_resource_count == 0u && rewritten_resources.size() < numTags) {
+        rewritten_resources.resize(numTags);
       }
       copy_tags_until(i);
 
@@ -1309,6 +1466,7 @@ SL_API sl::Result Hooked_slSetD3DDevice(void* device) {
 
 static const std::vector<renodx::utils::detour::Export> INIT_INTERPOSER_HOOKS = {
     {"slInit", reinterpret_cast<void**>(&Real_slInit), &Hooked_slInit},
+    {"slGetFeatureVersion", reinterpret_cast<void**>(&Real_slGetFeatureVersion), &Hooked_slGetFeatureVersion},
     {"slSetD3DDevice", reinterpret_cast<void**>(&Real_slSetD3DDevice), &Hooked_slSetD3DDevice},
 };
 
