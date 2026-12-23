@@ -37,6 +37,7 @@ build.ninja/**
 build32.ninja/**
 build.vs/**
 build32.vs/**
+/build-*/
 
 bin/**
 **/.vshistory/
@@ -56,3 +57,6 @@ __pycache__/
 .test/
 .venv-analysis/
 tmp/*
+
+# .dev folder
+.dev/
