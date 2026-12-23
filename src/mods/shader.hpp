@@ -38,6 +38,7 @@
 #include "../utils/descriptor.hpp"
 #include "../utils/device.hpp"
 #include "../utils/format.hpp"
+#include "../utils/platform.hpp"
 #include "../utils/resource.hpp"
 #include "../utils/shader.hpp"
 #include "../utils/state.hpp"
@@ -226,7 +227,7 @@ static bool using_custom_replace = false;
 static bool using_custom_inject = false;
 static bool using_counted_shaders = false;
 
-struct __declspec(uuid("2766d895-47f9-46fa-b956-fd306399f90a")) DeviceData {
+struct __declspec(uuid("94ffc3b1-fec0-40a9-b5f1-e3f2c563cf63")) DeviceData {
   bool use_pipeline_layout_cloning = false;
   // bool force_pipeline_cloning = false;
   int32_t expected_constant_buffer_index = -1;
@@ -236,7 +237,7 @@ struct __declspec(uuid("2766d895-47f9-46fa-b956-fd306399f90a")) DeviceData {
   reshade::api::resource shared_buffer_range_resource = {0u};
   reshade::api::buffer_range root_signature_buffer_range = {};
   struct RootSignatureBufferState {
-    std::shared_mutex mutex;
+    utils::platform::SharedMutex mutex;
     std::once_flag init;
     std::atomic_bool ready = false;
   } root_signature_buffer_state;
@@ -330,7 +331,7 @@ static void OnInitDevice(reshade::api::device* device) {
             initial_range.view_binding->get_constants_range =
               [get_constants = initial_range.view_binding->get_constants,
                range,
-               buffer_mutex = std::make_shared<std::shared_mutex>()](
+               buffer_mutex = std::make_shared<utils::platform::Mutex>()](
                 reshade::api::command_list* cmd_list) -> reshade::api::buffer_range {
               const std::unique_lock lock(*buffer_mutex);
               const auto constants = get_constants();

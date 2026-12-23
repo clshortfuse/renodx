@@ -11,12 +11,13 @@
 #include <shared_mutex>
 
 #include "../../utils/dlss/frame_generation.hpp"
+#include "../../utils/platform.hpp"
 
 namespace renodx::mods::dlss::frame_generation {
 
 class Settings {
  protected:
-  mutable std::shared_mutex mutex;
+  mutable utils::platform::SharedMutex mutex;
   utils::dlss::frame_generation::Options options;
   bool requested = false;
 

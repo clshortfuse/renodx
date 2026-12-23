@@ -24,6 +24,7 @@
 
 #include "../ipc/ipc.hpp"
 #include "../json_rpc.hpp"
+#include "../platform.hpp"
 #include "./protocol.hpp"
 #include "./types.hpp"
 
@@ -563,12 +564,12 @@ class Server {
   inline static thread_local std::optional<json> current_request_id = std::nullopt;
   inline static thread_local const std::atomic_bool* current_request_cancelled = nullptr;
   utils::ipc::Server transport_server;
-  mutable std::mutex tools_mutex;
-  mutable std::mutex session_state_mutex;
-  mutable std::shared_mutex connection_closed_handler_mutex;
-  mutable std::shared_mutex request_cancelled_handler_mutex;
-  mutable std::shared_mutex deferred_requests_mutex;
-  mutable std::shared_mutex deferred_workers_mutex;
+  mutable platform::Mutex tools_mutex;
+  mutable platform::Mutex session_state_mutex;
+  mutable platform::SharedMutex connection_closed_handler_mutex;
+  mutable platform::SharedMutex request_cancelled_handler_mutex;
+  mutable platform::SharedMutex deferred_requests_mutex;
+  mutable platform::SharedMutex deferred_workers_mutex;
   std::unordered_map<std::string, Tool> tools;
   std::unordered_map<std::uint64_t, SessionState> session_states;
   std::unordered_map<std::uint64_t, std::unordered_map<std::string, std::shared_ptr<DeferredRequestState>>> deferred_requests;

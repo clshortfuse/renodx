@@ -23,6 +23,7 @@
 #include "../utils/format.hpp"
 #include "../utils/hash.hpp"
 #include "../utils/log.hpp"
+#include "../utils/platform.hpp"
 
 namespace renodx::utils::resource {
 
@@ -357,8 +358,8 @@ struct ResourceViewInfo {
   bool is_swap_chain = false;
 };
 
-using ResourceInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceInfo, std::shared_mutex>;
-using ResourceViewInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceViewInfo, std::shared_mutex>;
+using ResourceInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceInfo, platform::SharedMutex>;
+using ResourceViewInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceViewInfo, platform::SharedMutex>;
 
 template <typename T>
 using TypedCallback = void (*)(T*);
@@ -369,7 +370,7 @@ using CallbackList = cross_addon::vector<TypedCallback<T>>;
 using VoidCallback = void (*)();
 using VoidCallbackList = cross_addon::vector<VoidCallback>;
 
-struct __declspec(uuid("ef814d58-88a1-41ca-a11d-aaf4d52f0a92")) SharedData {
+struct __declspec(uuid("9628c493-64cd-4073-92d5-a345da6accf7")) SharedData {
   ResourceInfoMap resource_infos;
   ResourceViewInfoMap resource_view_infos;
 

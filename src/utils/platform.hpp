@@ -3,6 +3,8 @@
 #pragma comment(lib, "version.lib")
 
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -10,8 +12,11 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <shared_mutex>
 #include <shellapi.h>
+#include <type_traits>
 #include <utility>
 #include <windows.h>
 #include <winver.h>
@@ -25,9 +30,265 @@
 #include <optional>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace renodx::utils::platform {
+
+// Direct 8-byte Win32 SRWLOCK and CONDITION_VARIABLE wrappers: avoids MSVC std::mutex's ~80-byte
+// _Mtx_internal_imp_t DLL-call path and std::condition_variable_any's heap-allocated internal std::mutex.
+class SharedMutex {
+  SRWLOCK lock_ = SRWLOCK_INIT;
+
+ public:
+  constexpr SharedMutex() noexcept = default;
+  SharedMutex(const SharedMutex&) = delete;
+  SharedMutex& operator=(const SharedMutex&) = delete;
+
+  void lock() noexcept { AcquireSRWLockExclusive(&lock_); }
+  [[nodiscard]] bool try_lock() noexcept { return TryAcquireSRWLockExclusive(&lock_) != FALSE; }
+  void unlock() noexcept { ReleaseSRWLockExclusive(&lock_); }
+
+  void lock_shared() noexcept { AcquireSRWLockShared(&lock_); }
+  [[nodiscard]] bool try_lock_shared() noexcept { return TryAcquireSRWLockShared(&lock_) != FALSE; }
+  void unlock_shared() noexcept { ReleaseSRWLockShared(&lock_); }
+
+  [[nodiscard]] SRWLOCK* native_handle() noexcept { return &lock_; }
+};
+
+static_assert(sizeof(SharedMutex) == sizeof(SRWLOCK));
+using Mutex = SharedMutex;
+
+class ConditionVariable {
+  CONDITION_VARIABLE cv_ = CONDITION_VARIABLE_INIT;
+
+  [[nodiscard]] static constexpr ULONG LockModeFlags(const std::unique_lock<SharedMutex>&) noexcept { return 0u; }
+  [[nodiscard]] static constexpr ULONG LockModeFlags(const std::shared_lock<SharedMutex>&) noexcept {
+    return CONDITION_VARIABLE_LOCKMODE_SHARED;
+  }
+
+ public:
+  constexpr ConditionVariable() noexcept = default;
+  ConditionVariable(const ConditionVariable&) = delete;
+  ConditionVariable& operator=(const ConditionVariable&) = delete;
+
+  void notify_one() noexcept { WakeConditionVariable(&cv_); }
+  void notify_all() noexcept { WakeAllConditionVariable(&cv_); }
+
+  template <typename Lock>
+  void wait(Lock& lock) noexcept {
+    assert(lock.owns_lock());
+    [[maybe_unused]] const BOOL ok =
+        SleepConditionVariableSRW(&cv_, lock.mutex()->native_handle(), INFINITE, LockModeFlags(lock));
+    assert(ok != FALSE);
+  }
+
+  template <typename Lock, typename Predicate>
+  void wait(Lock& lock, Predicate pred) {
+    while (!pred()) {
+      wait(lock);
+    }
+  }
+
+  template <typename Lock, typename Clock, typename Duration>
+  std::cv_status wait_until(Lock& lock, const std::chrono::time_point<Clock, Duration>& abs_time) noexcept {
+    assert(lock.owns_lock());
+    const auto now = Clock::now();
+    if (abs_time <= now) return std::cv_status::timeout;
+    const auto remaining = abs_time - now;
+    constexpr std::int64_t max_timeout_ms = static_cast<std::int64_t>(INFINITE - 1u);
+    const auto remaining_ms = (std::chrono::duration<long double, std::milli>(remaining)
+                                       >= std::chrono::duration<long double, std::milli>(max_timeout_ms)
+                                   ? max_timeout_ms
+                                   : std::chrono::ceil<std::chrono::milliseconds>(remaining).count());
+    const DWORD timeout_ms = static_cast<DWORD>(remaining_ms);
+    assert(timeout_ms >= 1u);
+    if (SleepConditionVariableSRW(&cv_, lock.mutex()->native_handle(), timeout_ms, LockModeFlags(lock)) != FALSE) {
+      return std::cv_status::no_timeout;
+    }
+    assert(GetLastError() == ERROR_TIMEOUT);
+    return (Clock::now() >= abs_time ? std::cv_status::timeout : std::cv_status::no_timeout);
+  }
+
+  template <typename Lock, typename Clock, typename Duration, typename Predicate>
+  bool wait_until(Lock& lock, const std::chrono::time_point<Clock, Duration>& abs_time, Predicate pred) {
+    while (!pred()) {
+      if (wait_until(lock, abs_time) == std::cv_status::timeout) return pred();
+    }
+    return true;
+  }
+
+  template <typename Lock, typename Rep, typename Period>
+  std::cv_status wait_for(Lock& lock, const std::chrono::duration<Rep, Period>& rel_time) noexcept {
+    assert(lock.owns_lock());
+    if (rel_time <= std::chrono::duration<Rep, Period>::zero()) return std::cv_status::timeout;
+    const auto now = std::chrono::steady_clock::now();
+    const auto max_duration = (std::chrono::steady_clock::time_point::max)() - now;
+    const bool overflows = std::chrono::duration<long double, std::nano>(rel_time)
+                           >= std::chrono::duration<long double, std::nano>(max_duration);
+    const auto deadline = (overflows
+                               ? (std::chrono::steady_clock::time_point::max)()
+                               : now + std::chrono::ceil<std::chrono::steady_clock::duration>(rel_time));
+    return wait_until(lock, deadline);
+  }
+
+  template <typename Lock, typename Rep, typename Period, typename Predicate>
+  bool wait_for(Lock& lock, const std::chrono::duration<Rep, Period>& rel_time, Predicate pred) {
+    if (pred()) return true;
+    if (rel_time <= std::chrono::duration<Rep, Period>::zero()) return false;
+    const auto now = std::chrono::steady_clock::now();
+    const auto max_duration = (std::chrono::steady_clock::time_point::max)() - now;
+    const bool overflows = std::chrono::duration<long double, std::nano>(rel_time)
+                           >= std::chrono::duration<long double, std::nano>(max_duration);
+    const auto deadline = (overflows
+                               ? (std::chrono::steady_clock::time_point::max)()
+                               : now + std::chrono::ceil<std::chrono::steady_clock::duration>(rel_time));
+    return wait_until(lock, deadline, std::move(pred));
+  }
+
+  [[nodiscard]] CONDITION_VARIABLE* native_handle() noexcept { return &cv_; }
+};
+
+static_assert(sizeof(ConditionVariable) == sizeof(CONDITION_VARIABLE));
+
+enum class WindowsSwapEffectUpgradeSetting : std::uint8_t { UNKNOWN, DISABLED, ENABLED };
+enum class WindowsGameClassification : std::uint8_t { UNKNOWN, NOT_CLASSIFIED, CLASSIFIED };
+enum class WindowsSwapEffectUpgradeSource : std::uint8_t { NONE, GLOBAL, APPLICATION };
+
+struct WindowsSwapEffectUpgradePolicy {
+  WindowsSwapEffectUpgradeSetting setting = WindowsSwapEffectUpgradeSetting::UNKNOWN;
+  WindowsGameClassification game_classification = WindowsGameClassification::UNKNOWN;
+  WindowsSwapEffectUpgradeSource source = WindowsSwapEffectUpgradeSource::NONE;
+};
+
+// Registry observations are not a documented query of effective swapchain behavior.
+inline WindowsSwapEffectUpgradePolicy GetWindowsSwapEffectUpgradePolicy() {
+  struct RegistryKeyDeleter {
+    void operator()(HKEY key) const noexcept {
+      if (key != nullptr) RegCloseKey(key);
+    }
+  };
+
+  // Returns no value if the REG_SZ value cannot be read; the key remains owned by the caller.
+  const auto get_registry_string = [](HKEY key, const wchar_t* value_name) -> std::optional<std::wstring> {
+    DWORD byte_count = 0u;
+    if (RegGetValueW(key, nullptr, value_name, RRF_RT_REG_SZ, nullptr, nullptr, &byte_count) != ERROR_SUCCESS
+        || byte_count < sizeof(wchar_t)) {
+      return std::nullopt;
+    }
+    std::wstring value(byte_count / sizeof(wchar_t), L'\0');
+    DWORD buffer_bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+    if (RegGetValueW(key, nullptr, value_name, RRF_RT_REG_SZ, nullptr, value.data(), &buffer_bytes) != ERROR_SUCCESS) {
+      return std::nullopt;
+    }
+    while (!value.empty() && value.back() == L'\0') {
+      value.pop_back();
+    }
+    return value;
+  };
+
+  const auto parse_setting = [](std::wstring_view preferences) {
+    constexpr std::wstring_view field = L"SwapEffectUpgradeEnable=";
+    size_t begin = 0u;
+    while (begin <= preferences.size()) {
+      const size_t separator = preferences.find(L';', begin);
+      std::wstring_view token = preferences.substr(
+          begin, (separator == std::wstring_view::npos ? std::wstring_view::npos : separator - begin));
+      while (!token.empty() && (token.front() == L' ' || token.front() == L'\t')) {
+        token.remove_prefix(1u);
+      }
+      while (!token.empty() && (token.back() == L' ' || token.back() == L'\t')) {
+        token.remove_suffix(1u);
+      }
+      if (token.size() >= field.size()
+          && CompareStringOrdinal(token.data(), static_cast<int>(field.size()),
+                                  field.data(), static_cast<int>(field.size()), TRUE) == CSTR_EQUAL) {
+        token.remove_prefix(field.size());
+        if (token == L"0") return WindowsSwapEffectUpgradeSetting::DISABLED;
+        if (token == L"1") return WindowsSwapEffectUpgradeSetting::ENABLED;
+        return WindowsSwapEffectUpgradeSetting::UNKNOWN;
+      }
+      if (separator == std::wstring_view::npos) break;
+      begin = separator + 1u;
+    }
+    return WindowsSwapEffectUpgradeSetting::UNKNOWN;
+  };
+
+  WindowsSwapEffectUpgradePolicy policy;
+  std::optional<std::wstring> executable_path;
+  std::vector<wchar_t> path(MAX_PATH);
+  while (path.size() <= 32768u) {
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (length == 0u) break;
+    if (length < path.size()) {
+      executable_path.emplace(path.data(), length);
+      break;
+    }
+    path.resize(path.size() * 2u);
+  }
+  HKEY raw_preferences_key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
+                    0u, KEY_QUERY_VALUE, &raw_preferences_key) == ERROR_SUCCESS) {
+    const std::unique_ptr<std::remove_pointer_t<HKEY>, RegistryKeyDeleter> preferences_key(raw_preferences_key);
+    if (executable_path.has_value()) {
+      const auto preferences = get_registry_string(preferences_key.get(), executable_path->c_str());
+      if (preferences.has_value()) {
+        policy.setting = parse_setting(*preferences);
+        if (policy.setting != WindowsSwapEffectUpgradeSetting::UNKNOWN) {
+          policy.source = WindowsSwapEffectUpgradeSource::APPLICATION;
+        }
+      }
+    }
+    if (policy.setting == WindowsSwapEffectUpgradeSetting::UNKNOWN) {
+      const auto preferences = get_registry_string(preferences_key.get(), L"DirectXUserGlobalSettings");
+      if (preferences.has_value()) {
+        policy.setting = parse_setting(*preferences);
+        if (policy.setting != WindowsSwapEffectUpgradeSetting::UNKNOWN) {
+          policy.source = WindowsSwapEffectUpgradeSource::GLOBAL;
+        }
+      }
+    }
+  }
+  if (executable_path.has_value()) {
+    HKEY raw_children_key = nullptr;
+    const LSTATUS open_result = RegOpenKeyExW(
+        HKEY_CURRENT_USER, L"System\\GameConfigStore\\Children", 0u, KEY_READ, &raw_children_key);
+    if (open_result == ERROR_SUCCESS) {
+      const std::unique_ptr<std::remove_pointer_t<HKEY>, RegistryKeyDeleter> children_key(raw_children_key);
+      DWORD child_count = 0u;
+      DWORD maximum_child_name_length = 0u;
+      if (RegQueryInfoKeyW(children_key.get(), nullptr, nullptr, nullptr, &child_count,
+                           &maximum_child_name_length, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+        policy.game_classification = WindowsGameClassification::NOT_CLASSIFIED;
+        std::vector<wchar_t> child_name(maximum_child_name_length + 1u);
+        for (DWORD index = 0u; index < child_count; ++index) {
+          DWORD child_name_length = static_cast<DWORD>(child_name.size());
+          if (RegEnumKeyExW(children_key.get(), index, child_name.data(), &child_name_length,
+                            nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+            policy.game_classification = WindowsGameClassification::UNKNOWN;
+            continue;
+          }
+          HKEY raw_child_key = nullptr;
+          if (RegOpenKeyExW(children_key.get(), child_name.data(), 0u, KEY_QUERY_VALUE, &raw_child_key) != ERROR_SUCCESS) {
+            policy.game_classification = WindowsGameClassification::UNKNOWN;
+            continue;
+          }
+          const std::unique_ptr<std::remove_pointer_t<HKEY>, RegistryKeyDeleter> child_key(raw_child_key);
+          const auto matched_path = get_registry_string(child_key.get(), L"MatchedExeFullPath");
+          if (!matched_path.has_value()) continue;
+          if (CompareStringOrdinal(matched_path->data(), static_cast<int>(matched_path->size()),
+                                   executable_path->data(), static_cast<int>(executable_path->size()), TRUE) == CSTR_EQUAL) {
+            policy.game_classification = WindowsGameClassification::CLASSIFIED;
+            break;
+          }
+        }
+      }
+    } else if (open_result == ERROR_FILE_NOT_FOUND) {
+      policy.game_classification = WindowsGameClassification::NOT_CLASSIFIED;
+    }
+  }
+  return policy;
+}
 
 // A pinned module cannot be unloaded before process exit; do not call this for temporary references.
 inline bool PinModule(const void* address) {

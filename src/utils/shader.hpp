@@ -36,6 +36,7 @@
 #include "./log.hpp"
 #include "./pipeline.hpp"
 #include "./pipeline_layout.hpp"
+#include "./platform.hpp"
 #include "./state.hpp"
 
 namespace renodx::utils::shader {
@@ -90,12 +91,12 @@ static void AddShaderReplacement(
 }
 
 using DeviceShaderKey = std::pair<reshade::api::device*, uint32_t>;
-using ShaderBytecodeMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, std::span<const uint8_t>, std::shared_mutex>;
+using ShaderBytecodeMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, std::span<const uint8_t>, platform::SharedMutex>;
 using ShaderPipelineHandleSet = cross_addon::unordered_set<uint64_t>;
-using ShaderPipelineHandlesMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, ShaderPipelineHandleSet, std::shared_mutex>;
+using ShaderPipelineHandlesMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, ShaderPipelineHandleSet, platform::SharedMutex>;
 
 namespace internal {
-struct __declspec(uuid("5034968b-31f6-401d-a43b-68841aa55dec")) SharedData {
+struct __declspec(uuid("c20aaba7-f060-4dcc-950d-ed31105bdcd1")) SharedData {
   ShaderBytecodeMap compile_time_replacements;
   ShaderBytecodeMap runtime_replacements;
   bool use_replace_on_create = true;
@@ -582,11 +583,11 @@ inline void ApplyDrawReplacements(reshade::api::command_list* cmd_list, [[maybe_
 }
 
 namespace internal {
-static data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, std::shared_mutex> compile_time_replacements;
-static data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, std::shared_mutex> initial_runtime_replacements;
-static std::unordered_map<reshade::api::device_api, data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, std::shared_mutex>>
+static data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, platform::SharedMutex> compile_time_replacements;
+static data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, platform::SharedMutex> initial_runtime_replacements;
+static std::unordered_map<reshade::api::device_api, data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, platform::SharedMutex>>
     device_based_compile_time_replacements;
-static std::unordered_map<reshade::api::device_api, data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, std::shared_mutex>>
+static std::unordered_map<reshade::api::device_api, data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, platform::SharedMutex>>
     device_based_initial_runtime_replacements;
 }  // namespace internal
 
@@ -743,7 +744,7 @@ static void OnInitDevice(reshade::api::device* device) {
   reshade::log::message(reshade::log::level::debug, s.str().c_str());
 
   auto insert_shaders = [device](
-                            const data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, std::shared_mutex>& source,
+                            const data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, platform::SharedMutex>& source,
                             ShaderBytecodeMap& dest,
                             const std::string& type = "") {
     for (const auto& [shader_hash, replacement] : source) {

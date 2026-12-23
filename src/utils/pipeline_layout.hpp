@@ -16,6 +16,7 @@
 #include "./cross_addon.hpp"
 #include "./hash.hpp"
 #include "./log.hpp"
+#include "./platform.hpp"
 
 namespace renodx::utils::pipeline_layout {
 
@@ -63,9 +64,9 @@ struct PipelineLayoutData {
 #endif
 };
 
-using PipelineLayoutDataMap = cross_addon::parallel_node_hash_map<uint64_t, PipelineLayoutData, std::shared_mutex>;
+using PipelineLayoutDataMap = cross_addon::parallel_node_hash_map<uint64_t, PipelineLayoutData, platform::SharedMutex>;
 
-struct __declspec(uuid("080a74f2-9a2a-4af6-bb2c-8d083e0a354d")) Data {
+struct __declspec(uuid("7d1029f0-ba97-4944-9045-7d0e6a92083e")) Data {
   PipelineLayoutDataMap pipeline_layout_data;
 };
 

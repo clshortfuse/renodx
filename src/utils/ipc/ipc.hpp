@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -24,6 +23,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "../platform.hpp"
 
 namespace renodx::utils::ipc {
 
@@ -282,7 +283,7 @@ class PipeConnection {
   HANDLE pipe = INVALID_HANDLE_VALUE;
   bool server_end = false;
   bool closing = false;
-  std::mutex operation_start_mutex;
+  platform::Mutex operation_start_mutex;
 };
 
 inline bool WriteExact(PipeConnection& pipe, const void* data, std::size_t size) {
@@ -425,7 +426,7 @@ class Server {
 
     std::uint64_t id;
     internal::PipeConnection pipe;
-    mutable std::mutex write_mutex;
+    mutable platform::Mutex write_mutex;
   };
 
  public:
@@ -770,8 +771,8 @@ class Server {
   std::atomic_bool running_ = false;
   std::atomic_size_t connection_count_ = 0u;
   std::atomic<std::uint64_t> next_connection_id_ = 1u;
-  mutable std::mutex state_mutex_;
-  std::condition_variable state_condition_;
+  mutable platform::Mutex state_mutex_;
+  platform::ConditionVariable state_condition_;
   HANDLE listener_pipe_ = INVALID_HANDLE_VALUE;
   std::unordered_map<std::uint64_t, std::shared_ptr<ConnectionState>> connections_;
 };
@@ -975,9 +976,9 @@ class Client {
     last_error_message_ = internal::FormatSystemMessage(error);
   }
 
-  mutable std::mutex state_mutex_;
-  std::mutex receive_mutex_;
-  std::mutex send_mutex_;
+  mutable platform::Mutex state_mutex_;
+  platform::Mutex receive_mutex_;
+  platform::Mutex send_mutex_;
   std::shared_ptr<internal::PipeConnection> connection_;
   std::wstring pipe_name_;
   std::optional<DWORD> last_error_code_;

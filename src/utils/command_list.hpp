@@ -20,6 +20,7 @@
 
 #include "./cross_addon.hpp"
 #include "./detour.hpp"
+#include "./platform.hpp"
 
 namespace renodx::utils::command_list {
 
@@ -42,8 +43,8 @@ using SubmitCancelledCallback = void (*)(BeforeSubmitCallback, reshade::api::com
 
 namespace internal {
 
-struct __declspec(uuid("a6920f3a-cb95-4dd2-aec5-3b5c46ea28b1")) SharedData {
-  std::shared_mutex mutex;
+struct __declspec(uuid("ecde92c2-f5f3-46da-a3cb-0892bad832f4")) SharedData {
+  platform::SharedMutex mutex;
   void* execute_target = nullptr;
   void* reset_target = nullptr;
   cross_addon::vector<BeforeSubmitCallback> on_before_submit_callbacks;
