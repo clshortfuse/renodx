@@ -165,10 +165,12 @@ static const renodx::utils::resource::ResourceViewUpgradeMap VIEW_UPGRADES_R9G9B
 // shares one exponent between the channels, so the small G channel (1) is quantized to 0
 // (2048 -> step 4) and the lighting, which reads GBuffer3, produces a warm tint over the
 // whole scene. Keep it at the original R11G11B10 format (per-channel exponents, exact
-// for that data) instead of upgrading it. The ordinal is the creation order among R11
-// upgrade targets (7 = GBuffer3 in the measured scene-chain capture; 6 =
-// CameraColorBufferMipChain1, 8 = CameraColor, ...).
-static constexpr int32_t kR11KeepOriginalOrdinal = 7;
+// for that data) instead of upgrading it. The ordinals are the creation order among R11
+// upgrade targets: the game creates a first camera scene chain at startup (0 =
+// CameraColorBufferMipChain1, 1 = GBuffer3, 2 = CameraColor, 3 = CameraSSSDiffuseLighting,
+// 4 = SSSCameraFiltering, 5 = CameraColorBufferMipChain0) and then the live one (6..,
+// 7 = GBuffer3).
+static constexpr int32_t kR11KeepOriginalOrdinals[] = {1, 7};
 
 static const renodx::utils::resource::ResourceViewUpgradeMap VIEW_UPGRADES_R11G11B10 = {
     {{reshade::api::resource_usage::shader_resource, reshade::api::format::r11g11b10_float}, reshade::api::format::r11g11b10_float},
@@ -177,22 +179,30 @@ static const renodx::utils::resource::ResourceViewUpgradeMap VIEW_UPGRADES_R11G1
 };
 
 static void EnsureR11KeepOriginalTarget() {
-  for (const auto& target : renodx::mods::swapchain::resource_upgrade_infos) {
-    if (target.old_format == reshade::api::format::r11g11b10_float
-        && target.index == kR11KeepOriginalOrdinal) {
-      return;
+  for (const int32_t ordinal : kR11KeepOriginalOrdinals) {
+    bool exists = false;
+    for (const auto& target : renodx::mods::swapchain::resource_upgrade_infos) {
+      if (target.old_format == reshade::api::format::r11g11b10_float
+          && target.index == ordinal) {
+        exists = true;
+        break;
+      }
     }
-  }
-  for (const auto& target : renodx::mods::swapchain::resource_upgrade_infos) {
-    if (target.old_format != reshade::api::format::r11g11b10_float || target.index != -1) continue;
-    auto keep = target;
-    keep.index = kR11KeepOriginalOrdinal;
-    keep.new_format = reshade::api::format::r11g11b10_float;
-    keep.view_upgrades = VIEW_UPGRADES_R11G11B10;
-    renodx::mods::swapchain::resource_upgrade_infos.push_back(keep);
-    reshade::log::message(reshade::log::level::info,
-                          "[CS2] GBuffer3 stays R11G11B10 (data buffer; the shared exponent would quantize its G channel).");
-    return;
+    if (exists) continue;
+    for (const auto& target : renodx::mods::swapchain::resource_upgrade_infos) {
+      if (target.old_format != reshade::api::format::r11g11b10_float || target.index != -1) continue;
+      auto keep = target;
+      keep.index = ordinal;
+      keep.new_format = reshade::api::format::r11g11b10_float;
+      keep.view_upgrades = VIEW_UPGRADES_R11G11B10;
+      renodx::mods::swapchain::resource_upgrade_infos.push_back(keep);
+      char buffer[128];
+      snprintf(buffer, sizeof(buffer),
+               "[CS2] GBuffer3 #%d stays R11G11B10 (data buffer; the shared exponent would quantize its G channel).",
+               ordinal);
+      reshade::log::message(reshade::log::level::info, buffer);
+      break;
+    }
   }
 }
 
