@@ -6,7 +6,9 @@ Scope: `src/games/{gamename}` folders.
 
 - Each folder under `src/games/` is a mod.
 - Keep changes local to one game folder unless cross-mod work is explicitly requested.
-- New mods should start from `src/games/generic`.
+- Build new mods from only the capabilities the game needs; `src/games/generic`
+  is a reference, not a folder to copy wholesale. Follow the capability inventory
+  in `.agents/skills/setup-game-mod-dev/SKILL.md` before retaining template code.
 
 ## Shader files
 
@@ -17,8 +19,13 @@ Scope: `src/games/{gamename}` folders.
 
 ## HLSL readability
 
+- Follow the file-scope include-placement rule in `docs/CXX_STYLE.md`: never
+  include executable statement fragments inside functions or control-flow blocks.
 - Follow the root HLSL readability rules instead of restating them here.
 - Keep decompiled/original shader edits readable at the point of use, with game-specific reusable logic in nearby shared includes when warranted.
+- Treat a decompiled shader body as a forensic baseline: do not rename its original registers/temporaries, refactor its expressions, reorder instructions, or silently replace original assignments.
+- Mark every injected region with `// CUSTOM:`. Preserve the original decompiled path in place, capture inputs with clearly prefixed custom locals when needed, and override only the narrow output or branch required by the mod.
+- Move substantial custom math into a nearby game-local include so future authors can distinguish the decompile from RenoDX logic without reconstructing intent from a broad rewrite.
 
 ## Addon targets
 
@@ -30,7 +37,21 @@ Scope: `src/games/{gamename}` folders.
 
 - Include concise manual verification steps in the mod README or PR description.
 - State the addon target to build, generated files to inspect, and runtime steps needed in the game.
-- Automated tests are usually impractical for game mods; prefer exact build and runtime checks.
+- For game-local work, validate with focused shader compilation, the specific
+  addon Debug build, and DevKit/in-game verification. Do not build Release unless
+  explicitly requested. Compilation alone does not establish visual correctness.
+- Do not create, expand, build, or run automated tests or test harnesses for game
+  mods unless the user explicitly requests them. This includes scratch Python
+  shader interpreters, randomized equivalence suites, synthetic regression apps,
+  and game-specific CTest targets. Putting a harness in `.dev/` does not exempt it.
+- Automated regression tests belong to shared/core utility work, under that
+  subsystem's guidance. A task that also changes a core utility may require a
+  focused utility regression test; that does not authorize a game-local suite.
+- Shader compilation probes and decompile/recompile checks are allowed build
+  validation, not permission to develop an automated testing framework. Keep
+  them narrowly scoped and proceed to real-game verification.
+- If live validation needs the game focused or the addon reloaded, ask the user
+  for that action instead of inventing a test harness or assuming a runtime bug.
 
 ## PR notes
 

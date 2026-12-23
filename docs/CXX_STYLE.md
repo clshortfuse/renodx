@@ -1,302 +1,242 @@
 # RenoDX C++ style guide
 
-This guide applies to RenoDX-authored C++ under `src/`. Vendored code under
-`external/` follows its upstream project. Existing code is not required to be
-rewritten solely to match this guide; apply it to new code and touched regions.
+Scope: applies to RenoDX-authored C++ under `src/` **outside `src/games/**`**.
+Game-local code uses `src/games/AGENTS.md` and domain/scaffold review. Vendored
+code under `external/` follows its upstream project. Apply to new code and
+touched regions; existing code does not need rewriting solely to match this guide.
 
-The rules below formalize conventions already present in committed RenoDX code
-and the constraints imposed by independent ReShade add-ons sharing process
-state.
+## Required pre-edit failure-handling gate
 
-## Formatting
+Before adding (or recommending keeping/staging) defensive validation, a catch,
+fallback, retry, failure flag, sentinel, or retention path, trace the concrete
+caller and backend and record briefly in the task's repository Markdown record:
 
-- Format C++ with the repository `.clang-format`, based on Google style with
-  two-space indentation and C++20 syntax.
-- Treat 120 columns as a readability target, not a mechanical limit. Break
-  declarations, expressions, and initializers when doing so makes them easier
-  to scan. Long URLs, diagnostic text, generated text, regular expressions,
-  SDK signatures, and similarly indivisible content may exceed 120 columns.
-- Do not rely on `clang-format` to enforce the target. The repository sets
-  `ColumnLimit: 0` because an enforced limit can flatten or distort deliberate
-  layout.
-- Preserve the surrounding include groups. Include the direct dependencies of
-  the file instead of relying on transitive includes.
-- Use braces and early returns to keep nesting shallow. A single-line `if` may
-  omit braces only when its body immediately transfers control, such as with
-  `return`, `break`, `continue`, or `throw`. Conditional application logic,
-  function calls, assignments, and other work must use braces even when the
-  body is one short statement.
-- For `if`/`else`, prefer a positive condition in the `if` branch and let the
-  `else` branch represent its implicit false case. Avoid `if (!condition) ...
-  else ...` when the branches can be ordered clearly as `if (condition) ...
-  else ...`. Reading the true case first makes the branch relationship easier
-  to follow. Keep a negated condition when it materially simplifies the logic
-  or enables a clear early control transfer without an `else`.
-- Do not create an empty statement or empty `if`/`else` branch merely to put the
-  positive condition first. Omit the empty branch and use the condition that
-  directly guards the actual work. Retain an intentional no-op branch only in
-  the rare case where making the complete set of cases explicit materially
-  improves readability; mark it with a concise `// No-op: ...` comment that
-  explains why the branch is intentionally empty.
-- Use the conditional (`?:`) operator only to select a value. Do not use it to
-  encode logic, trigger side effects, or exploit short-circuited evaluation.
-  Use `if` or `switch` for control flow.
-- Do not select an object with a conditional expression and immediately invoke
-  behavior on the result, such as `(condition ? first : second).Process(...)`.
-  Do not chain independent operations merely to avoid an intermediate variable.
-  Assign the selected value or reference to a clearly named variable, then
-  perform the common operation on it. Intermediate variables do not imply extra
-  runtime work; the compiler can eliminate them. Chaining is appropriate when
-  an API is deliberately designed as a fluent pipeline and each chained step is
-  the natural interface, not as a general substitute for readable sequential
-  statements. Use explicit `if`/`else` only when the branches perform different
-  behavior.
-- Use explicit parentheses when the extent of a conditional expression or one
-  of its branches could be visually ambiguous. For example, do not write
-  `value = a ? b : c * 5;`; write either `value = (a ? b : c) * 5;` or
-  `value = a ? b : (c * 5);` to state the intended grouping directly. Do not
-  rely on operator-precedence knowledge where a reader could reasonably parse
-  the expression differently at a glance.
-- Parenthesize a conditional expression used as the value of an assignment or
-  initialization: `const auto& selected = (index == target ? first : second);`.
-  This visually separates assignment from the conditional expression and avoids
-  dense sequences such as `a = b == c ? d : e`.
-- Prefer `switch` over a long `if`/`else if`/`else` chain when one expression
-  is repeatedly compared against distinct values that select unique results.
-  `switch` expresses that relationship directly, evaluates the controlling
-  expression once, and gives the compiler an appropriate construct to optimize.
-  Keep `if` for ranges, unrelated conditions, and cases that cannot be expressed
-  clearly as discrete values.
+- **Reachability:** cite the caller/backend contract or observed runtime
+  behavior. A generic error return, fault injection, or existing guard does not
+  prove reachability under valid use.
+- **Classification:** separate programmer precondition violation, unexpected
+  required-operation failure, device loss, and expected operational outcome.
+- **Response & owner:** pick a defined response at the earliest owning boundary
+  (follow the fatal-failure stopping rule below). No indefinite retention,
+  invented completion values, or speculative recovery.
+- **Normal-path cost:** note added queries, allocations, locks, branches, or
+  state, and why setup-time checks or debug assertions cannot cover it.
 
-## Files and implementation boundaries
+Flag unproven defensive machinery for removal. When selectively staging, do not
+pull in dependencies referenced only by unproven defensive code.
 
-- Do not add `.inl` files. Committed RenoDX source has no `.inl` files.
-- Do not use forward declarations in RenoDX-authored code merely to control
-  ordering, separate a declaration from its definition, or move implementation
-  out of a type. Reorder the definitions or define the function where it is
-  declared instead. A forward declaration is permitted only when it is
-  necessary, such as to express an unavoidable recursive dependency, and must
-  have an adjacent comment explaining the specific constraint that requires it.
-- Reserve `.cpp` files for binary entry points: add-ons, applications,
-  command-line tools, test executables, and comparable independently compiled
-  targets. Committed production code does not split reusable implementation
-  into matching `.hpp` and `.cpp` files.
-- Put reusable implementation in `.hpp` files. RenoDX add-ons are independent
-  binaries that compose utility and mod implementations directly rather than
-  linking a common RenoDX implementation library.
-- Do not create matching `.hpp` and `.cpp` files for a utility or feature. Keep
-  the binary-specific composition in its entry-point `.cpp` and reusable
-  behavior in the appropriate `.hpp`.
-- Use `.h` for C++/HLSL shared data layouts and generated or static embedded
-  assets. Use `.hpp` for C++ implementation.
-- Keep game entry-point implementation in its anonymous namespace. Put shared
-  utilities under `renodx::utils::<feature>` and reusable mod behavior under
-  `renodx::mods::<feature>`.
-- Keep platform- or SDK-specific implementation behind the narrowest useful
-  boundary. Game-specific hashes, resource slots, and scheduling remain in the
-  game adapter rather than shared utilities.
+## Required review evidence gate
 
-## Naming and linkage
+Before reporting a C++ implementation, cleanup, or review complete, verify the
+final source (not just the latest diff) using `.agents/skills/review-code/SKILL.md`
+and keep evidence in a repository Markdown review record:
 
-- Use `PascalCase` for types, type aliases, functions, and methods.
-- Use `snake_case` for namespaces, files, variables, data members, and
-  parameters.
-- Favor clear, specific variable and type names over vague names accompanied by
-  explanatory comments. Rename the value instead of documenting what an
-  unclear name means. Names should communicate the value's role, ownership,
-  unit, coordinate space, lifecycle state, or resource meaning where relevant.
-- Use `UPPER_SNAKE_CASE` for constants and enumerators. Preserve established
-  names when changing them would create unnecessary migration work.
-- Use `internal` for a named private implementation namespace. Do not introduce
-  a parallel `detail` convention.
-- In implementation headers, use `static` for state and callbacks intentionally
-  owned separately by each binary. Use `inline` where one definition is
-  required by C++ linkage or where the symbol is part of the reusable header
-  interface.
-- Do not mistake header linkage for process-wide ownership. State that must be
-  shared among independently loaded add-ons belongs in `cross_addon::Shared<T>`.
-- Preserve external API names and signatures exactly even when they do not
-  follow RenoDX naming conventions.
+- **Scope & snapshot:** reviewing a utility/file covers its entire
+  implementation; a changed feature covers its connected production path from
+  entry points through side effects and lifecycle. For staged reviews, inspect
+  index blobs and distinguish them from the working tree.
+- **P0 structural gate (blocking before behavioral review or validation):**
+  publish a function inventory table covering every function, export, method,
+  retained function, and anonymous callback in scope:
 
-## Comments
+  | file/symbol (including anonymous callbacks) | production owner/callers | consumed outputs | single-use status | disposition | concrete boundary justification if retained |
+  | --- | --- | --- | --- | --- | --- |
 
-- Clear names and straightforward control flow should make comments unnecessary
-  most of the time. Do not use comments to restate clearly named code, define a
-  vague variable name, or narrate individual statements.
-- Use comments when they explain functionality that is not apparent locally:
-  why an operation is required, which invariant it preserves, an external API
-  constraint, a non-obvious lifetime or ordering requirement, or the reason
-  for a compatibility workaround.
-- Keep useful comments even when nearby code is refactored. Update or remove a
-  comment when its explanation is no longer accurate.
-- Prefer a concise explanation beside the relevant code over a long historical
-  narrative. Put durable investigation history or migration plans in Markdown
-  documentation instead.
+  Dispositions: `inline`, `localize`, `remove`, or `retain`.
+  - **Classify API boundaries first:** public APIs and compatibility overloads
+    are not private helpers. Do not fold/remove them based on workspace caller
+    counts; preserve them unless an explicit migration is requested.
+  - **Locality first:** single-use private helpers must be inlined. Reuse
+    within one enclosing function uses a local lambda; broader-scope helpers
+    require callers in at least two distinct enclosing functions.
+  - **Code travel & dead paths:** flag single-use forwarding layers, test-only
+    options, fixed policy disguised as config, duplicate facilities, discarded
+    outputs, and unreachable/blocked branches (keep explicit unsupported-event
+    rejection). Multiple wrappers calling one helper do not justify it; re-run
+    caller/output review after simplifying.
+- **Behavioral & style checks:** inspect early/default/empty returns, catches,
+  ignored errors, Release behavior, DRY, ownership/lifetime, designated
+  initializers (flag avoidable zero-init-then-assign), and every section below.
+- **Completion rules:** mark each item `Pass`, `Needs comment`, `Not reviewed`,
+  or `N/A` (with reason). Builds/tests never establish style compliance or clear
+  missing coverage. Violations need location, rule, consequence, and fix. Do not
+  call code compliant while findings or `Not reviewed` items remain.
 
-## Initialization and declaration scope
+## Style and readability
 
-- Prefer aggregate types with default member initializers. Add a constructor
-  only when construction must enforce an invariant, acquire a resource, or
-  perform behavior that aggregate initialization cannot express clearly.
-- Heavily prefer designated initializers for aggregate construction. They make
-  call sites self-documenting and prevent positional arguments from obscuring
-  field meaning.
-- Keep designated initializers in declaration order. This avoids compiler
-  warnings and makes omitted fields apparent.
-- Prefer inline declarations: declare a variable where its value first becomes
-  meaningful and initialize it in the same statement. Do not collect
-  uninitialized declarations at the beginning of a scope.
-- Prefer clearly named intermediate variables over extremely long one-line
-  expressions when the names make the operation easier to understand. Do not
-  contort source code to preoptimize for the compiler; the optimizer can inline,
-  fold, and eliminate intermediate values as appropriate.
-- Use named intermediate variables when nested calls obscure the order of
-  evaluation or make the source read in the opposite order from the work being
-  performed. For example, avoid `Consume(Transform(Lookup(key)));` when each
-  step represents meaningful work. Store each meaningful result in a clearly
-  named variable before passing it to the next operation. Prefer code that can
-  be read sequentially in execution order.
-- Use initializer statements in `if`, `switch`, and range-based loops when the
-  value is only meaningful to that control-flow operation.
-- Keep a declaration's scope as narrow as practical. Do not retain a local
-  after its last use merely to reuse a name or defer cleanup that RAII already
-  handles.
-- Construct return values, callback registrations, settings, and container
-  entries with designated initializers at the use site when no intermediate
-  mutation or reuse is needed.
+### Formatting
+- Format with `.clang-format` (Google-derived, 2-space indent, C++20). Treat
+  120 columns as a readability target (`ColumnLimit: 0`).
+- Preserve include groups and include direct dependencies. Use explicit
+  relative paths for quoted project headers (`./`, `../`); keep system/vendor
+  headers in angle brackets on configured include paths.
+- Use braces for all conditional work; single-line `if` may omit braces only
+  for immediate control transfer (`return`, `break`, `continue`, `throw`).
+- No `goto`. Prefer positive `if`/`else` conditions without empty branches;
+  mark rare intentional no-ops with `// No-op: ...`.
+- Use `?:` only for value selection, never side effects or object-selection
+  chaining like `(cond ? a : b).Run()`. Parenthesize ambiguous ternaries and
+  ternary initializers/assignments.
+- Prefer `switch` over long `if`/`else if` chains on discrete values.
 
-## Design and reuse
+### Readability
+- Compare float-backed Booleans explicitly with `== 0.f` or `== 1.f`, never
+  thresholds, epsilons, or generic nonzero checks.
+- Name primitive-keyed maps for their role and key domain (e.g.,
+  `registrations_by_shader_hash`).
+- Do not introduce `using` aliases merely to shorten concrete container types;
+  keep aliases only for external API contracts or template/type machinery.
 
-- Apply DRY by keeping each behavior, invariant, policy, and piece of
-  authoritative knowledge in one clear source of truth. A future change should
-  have one obvious place to make it.
-- Do not treat repeated or similar-looking syntax as proof that an abstraction
-  is needed. Two local snippets may legitimately remain separate when they only
-  happen to look alike, may evolve independently, or are clearer in place.
-- Do not extract code merely because it appears twice or to make a caller
-  shorter. Preserve readable, sequential control flow and local context. Small
-  duplication is preferable to one-use helpers, unnecessary indirection,
-  unreadable jumping between definitions, or cascading refactors.
-- Do not create an empty or stateless `struct` or `class` merely to group or
-  qualify functions. Use free functions in the narrowest appropriate namespace
-  instead. Introduce a type only when it represents object state, enforces an
-  object invariant, provides required polymorphism, or satisfies an external
-  API contract.
-- Do not create or retain a helper with exactly one call site. Inline it at its
-  call site regardless of its length, complexity, invariant enforcement,
-  domain-specific name, or internal API-boundary role. Do not justify a
-  single-use helper as improving readability or hiding complexity. Externally
-  required entry points, callbacks, virtual overrides, and indirectly invoked
-  functions are not helpers with a single call site.
-- Add a helper only when it has at least two call sites. Reuse may then be
-  reinforced by invariant enforcement, hidden complexity, a stable domain
-  concept, or a deliberate API boundary.
-- If every call site is inside the same function or local scope, use a local
-  lambda. Do not create a class-, namespace-, or file-scope helper for reuse
-  confined to one enclosing function. A helper at one of those broader scopes
-  requires callers in at least two distinct enclosing functions.
-- Do not introduce a named local used only by the following call or return.
-  Construct the value at the use site unless it is mutated, reused, or
-  materially clarifies the code.
-- Prefer existing RenoDX abstractions over a parallel framework or wrapper.
-- Keep APIs narrow. Do not expose backend transaction state, native error
-  formats, or platform implementation details when standard C++ types describe
-  the contract.
+### Files and implementation boundaries
+- Keep `#include` directives at file scope in C++ and HLSL (never inside
+  functions or control-flow blocks).
+- No `.inl` files. Avoid forward declarations unless required (e.g., recursion)
+  with an adjacent comment explaining why.
+- Reserve `.cpp` for binary entry points; put reusable C++ implementation in
+  `.hpp` (no matching `.hpp`/`.cpp` split pairs). Use `.h` for shared C++/HLSL
+  layouts and generated/embedded assets.
+- Keep game entry-point implementation in its anonymous namespace; shared
+  utilities under `renodx::utils::<feature>`; reusable mods under
+  `renodx::mods::<feature>`. Keep game-specific hashes/slots in game adapters.
 
-## Standard C++ and platform APIs
+### Naming and linkage
+- `PascalCase` for types, aliases, functions, methods; `snake_case` for
+  namespaces, files, variables, members, parameters, and local constants;
+  `UPPER_SNAKE_CASE` for namespace/class constants and enumerators.
+- Use `indexes` / `INDEXES`, not `indices` / `INDICES`.
+- Use `internal` for private implementation namespaces (not `detail`).
+- Scope constants to their consumers (public sentinels beside the public API;
+  local math stays local).
+- In implementation headers, use `static` for per-binary state/callbacks and
+  `inline` for shared header interfaces/linkage. Process-wide state belongs in
+  `cross_addon::Shared<T>`. Preserve external API names exactly.
 
-- Prefer the C++ standard library over Microsoft-specific extensions when the
-  standard library provides equivalent behavior.
-- Use Win32, COM, DirectX, Detours, and vendor SDK types at the boundary that
-  actually requires them; translate to standard or ReShade types at shared
-  authoring boundaries.
-- Prefer RAII for locks, handles, transactions, and rollback.
-- Prefer `std::error_code`, standard exceptions, and standard containers over
-  backend-specific equivalents in public interfaces.
-- Use fixed-width integer types when width is part of storage, hashing, binary
-  layout, serialization, or ABI behavior.
+### Comments
+- Use Doxygen comments only for ambiguous/non-obvious contracts, placed
+  immediately above the declaration/definition. Match boolean names to their
+  contract (e.g., `TryConfigureLoadRetry` when returning success).
+- Explain *why*, invariants, external constraints, or ordering — not obvious
+  statements. Keep durable investigation history in Markdown docs.
 
-## Parameters, ownership, and lifetime
+### Initialization and declaration scope
+- Prefer aggregates with default member initializers and designated initializers
+  in declaration order (including nested aggregates like `.Info = { .Type = ... }`).
+  Avoid zero-initializing and immediately assigning known fields unless an API
+  or union layout prevents designated initialization.
+- Declare variables inline at first meaningful use in the narrowest scope.
+  Use explicit `if`/`else` when preferred and fallback branches do different
+  work, initializer statements in `if`/`switch`/range-for, and named
+  intermediates when nested calls obscure execution order.
+- Construct values directly at call/return sites unless mutated, reused, or
+  materially clarifying.
 
-- Pass a non-modified, nontrivial input by `const&` when the function only
-  observes or forwards it and copying is unnecessary.
-- Pass an argument by pointer when the function transforms it, mutates it, or
-  writes an output through it. Do not use a non-const reference for transformed
-  arguments.
-- Use a pointer for an optional borrowed argument, with `nullptr` representing
-  absence. Avoid non-const references except where an established callback or
-  external API requires one.
-- Pass cheap scalar values and intentionally copied values by value.
-- Make ownership explicit. Use values for copied state and smart pointers or
-  documented handles for owned resources.
-- Do not retain pointers, references, spans, or iterators after the lock,
-  callback, container operation, or SDK lifetime that makes them valid.
-- Keep attach/detach, registration/unregistration, create/destroy, and
-  install/uninstall paths symmetrical.
+## Engineering practices
 
-## Concurrent state
+### Design and reuse
+- DRY means one authoritative source of truth per behavior, invariant, or
+  policy — not extracting every similar snippet. Keep small duplication over
+  unnecessary indirection.
+- No empty/stateless `struct`/`class` just to group functions; use free
+  functions in the narrowest namespace.
+- Private helper rule (after classifying public APIs): require >= 2 call sites;
+  use a local lambda when all callers share one enclosing function; broader
+  scope requires >= 2 distinct enclosing functions. Exempt: external entry
+  points, callbacks, virtual overrides, and indirect uses.
+- Prefer existing RenoDX abstractions and keep shared APIs narrow (standard or
+  ReShade types rather than backend transaction/error internals).
 
-- Destructure key/value pairs with meaningful names (`auto& [device, feature]`
-  or `const auto& [device, feature]`) instead of accessing `.first` and `.second`.
-  Apply this inside map callbacks as well as range-based loops.
-- Use an atomic for isolated state whose value and invariant are independent.
-  Do not represent one logical state as multiple atomics when an operation reads
-  or writes several of them in sequence: separate atomic accesses do not provide
-  a coherent snapshot or transaction. Group the related fields in a state struct
-  protected by an owned `std::shared_mutex`; one lock acquisition makes the
-  invariant and access boundary explicit and avoids repeated synchronization.
-- Place an owned `std::shared_mutex` first in its state struct, next to the
-  data it protects. Do not reorder existing UUID-backed shared ABI fields.
-- Prefer a parallel hash map for shared mutable maps accessed from rendering,
-  presentation, callback, or worker threads.
-- Use `utils::data::ParallelFlatHashMap` or `ParallelNodeHashMap` for
-  module-local state. Use `cross_addon::parallel_flat_hash_map` or
-  `parallel_node_hash_map` for state shared by independently built add-ons.
-- Prefer a flat map unless stable element addresses are required; use a node
-  map when references or pointers must remain stable across map growth.
-- Supply `std::shared_mutex` to parallel maps that have concurrent readers and
-  writers. Use their callback-scoped accessors, such as `if_contains`,
-  `modify_if`, `lazy_emplace_l`, and `erase_if`, rather than adding an external
-  lock or returning an unsafe element pointer.
-- Prefer `std::shared_mutex` for nonrecursive synchronization, including
-  exclusive-only state: on the Windows/MSVC STL target it uses Win32 SRWLOCK.
-  Use exclusive locks for mutations and shared locks for valid read paths.
-  Exclusive-only access is not a reason to choose `std::mutex`; reserve it for
-  an API contract that specifically requires it, such as `std::condition_variable`.
-  Preserve recursive locks where reentrancy is required; `std::shared_mutex`
-  is not recursive.
-- Keep lock scope small and never invoke unknown callbacks while holding a lock
-  unless the API explicitly guarantees that behavior.
+### Standard C++ and platform APIs
+- No `std::bit_cast` (breaks x86 when converting 64-bit handles to pointers).
+  Use `std::uintptr_t` for handle/pointer conversions and `std::memcpy` with
+  size checks for representation copies. No aliasing-unsafe casts or union punning.
+- Prefer standard C++ library types, RAII, `std::error_code`, and fixed-width
+  integers for storage, hashing, binary layout, and ABI widths. Keep Win32, COM,
+  DirectX, Detours, and vendor SDK types at their required boundaries.
 
-## Cross-addon safety
+### Failures and invariants
+- No `(void)` casts to discard results or silence warnings. Use `[[nodiscard]]`
+  where callers must inspect results and `[[maybe_unused]]` for unused params.
+- Log concrete failures for violated invariants or failed core operations (debug
+  output before logging is ready). Propagate failures or stop the affected
+  feature; no silent returns, indefinite retries, or partially initialized
+  usable state.
+- Process termination (`std::terminate`, `abort`) is a rare last resort. Guard
+  escaping exceptions across global init and `noexcept` boundaries.
+- Assert programmer invariants and unexpected failures (keeping required work
+  and logging outside `assert` expressions). Do not assert expected outcomes
+  or accepted API sentinels. In Release, keep diagnostics and propagate/stop
+  without proceeding with dependent work.
+- Trust established internal contracts: validate at setup/construction instead
+  of repeating COM queries, locks, or wrapper discovery on hot paths.
+- **Fatal-failure stopping rule:** device removal/loss is fatal to rendering
+  on that device. Log/assert at the origin and stop or propagate — do not add
+  synthetic retirement values (`UINT64_MAX`), duplicate poison flags, caller
+  catch layers, indefinite retention, or speculative recovery/drain subsystems.
 
-Each RenoDX add-on is a separate module with its own C++ runtime state. Memory
-allocated by one module must not be freed by another module's allocator.
+### Parameters, ownership, and lifetime
+- Non-modified nontrivial inputs by `const&`; mutable/output/optional borrowed
+  arguments by pointer (`nullptr` for absence); cheap scalars and intended
+  copies by value. Avoid non-const references except required API/callback
+  signatures.
+- Keep ownership explicit and attach/detach, register/unregister, create/destroy,
+  and install/uninstall paths symmetrical. Never retain pointers, references,
+  spans, or iterators past their lifetime.
 
-- Store process-shared state through the established `cross_addon::Shared<T>`
-  mechanism.
-- Use `cross_addon` containers and strings for every owning object reachable
-  from shared state. Do not place ordinary `std::vector`, `std::string`, or
-  standard unordered containers inside shared structures.
-- Treat UUID-backed shared structures as append-only ABI. Add members at the
-  end; never reorder or reinterpret existing members.
-- Coordinate event ownership with the existing cross-addon handler-election
-  pattern so callbacks never target an unloaded module.
-- Balance every consumer registration before its module unloads. Shared hook
-  ownership and consumer registration are separate concerns.
-- Copy state across module boundaries unless an established shared allocator
-  and lifetime contract makes borrowing safe.
-- Rebuild all add-ons that embed a changed UUID-backed shared structure before
-  runtime validation.
+### Concurrent state
+- Use structured bindings (`const auto& [device, feature]`) instead of `.first`
+  and `.second` in map callbacks and range-for loops.
+- Use atomics only for isolated independent state. Group coupled fields in a
+  state struct with an owned `std::shared_mutex` (or `platform::SharedMutex`)
+  placed first.
+- Prefer `utils::data::Parallel{Flat,Node}HashMap` (module-local) or
+  `cross_addon::parallel_{flat,node}_hash_map` (cross-addon) with
+  `std::shared_mutex` and callback-scoped access (`if_contains`, `modify_if`,
+  `lazy_emplace_l`, `erase_if`) over an ordinary map paired with an external
+  mutex.
+  - Use **flat** maps when access stays inside callbacks or copies values out.
+  - Use **node** maps when callers retain pointers across unrelated insertions/rehashes
+    during a read-only lifecycle phase (note: sub-allocations like `std::vector`
+    elements can still relocate if mutated).
+- Prefer `renodx::utils::platform::SharedMutex`, `renodx::utils::platform::Mutex`
+  (alias to `SharedMutex`), and `renodx::utils::platform::ConditionVariable`
+  (direct 8-byte Win32 `SRWLOCK` / `CONDITION_VARIABLE` wrappers that avoid
+  MSVC `std::mutex`'s ~80-byte DLL-call path and `std::condition_variable_any`'s
+  heap-allocated internal mutex) for nonrecursive synchronization, including
+  exclusive-only state. Existing `std::shared_mutex` uses remain valid (also
+  `SRWLOCK` on Windows/MSVC STL). Reserve `std::mutex` for APIs that require it
+  (e.g., `std::condition_variable`), and recursive locks where reentrancy is
+  required.
+- Default to `std::scoped_lock` for scope-long exclusive locks (zero overhead
+  vs `std::unique_lock`'s pointer, ownership flag, and destructor branch).
+  Reserve `std::unique_lock` for condition-variable waits, early `.unlock()`,
+  `std::defer_lock`/`std::try_to_lock`, or ownership transfer. Use
+  `std::shared_lock` for read-only shared access.
+- Keep lock scopes small; never invoke unknown callbacks while holding a lock
+  unless explicitly guaranteed safe.
 
-## Change quality
+### Cross-addon safety
+- Share process-wide state through `cross_addon::Shared<T>` using
+  `cross_addon` containers/strings (never `std::vector`/`std::string`/standard
+  maps reachable from shared state).
+- Treat every UUID/GUID as one binary contract. Change the GUID whenever layout,
+  field types, nested structs, or callback argument layouts change. Remove
+  obsolete fields/tombstones instead of keeping legacy ABI padding, and rebuild
+  affected consumers together.
+- Treat each module's ReShade event and RenoDX callback registrations as fixed
+  between load and unload (do not add dynamic-registration locks for normal
+  rendering unless explicitly required). Coordinate ownership via handler
+  election, balance unregistration before unload, and copy data across module
+  boundaries unless a shared allocator/lifetime contract applies.
 
-- Keep commits scoped to one invariant or capability. Do not combine generic
-  utility changes with game-specific behavior unless the utility has no
-  independently buildable consumer.
-- Preserve source and API compatibility unless the change explicitly includes
-  a migration.
-- Validate with the smallest target and focused test that exercise the changed
-  utility. Broad shared-state, graphics-state, or backend changes also require
-  the relevant real-API E2E path.
-- Run `git diff --check` on the affected files before committing.
+### Change quality
+- Keep test-only code, probes, and temporary discovery hooks out of production
+  runtime paths (use test targets, or compile-gate behind `RENODX_TEST` /
+  `#ifndef NDEBUG` including declarations, hooks, and call sites).
+- Keep commits scoped to one invariant/capability. Do not mix generic utility
+  changes with game-specific work unless the utility has no other buildable
+  consumer.
+- Validate with the smallest relevant target and focused test; broad
+  shared-state/graphics/backend changes require real-API E2E tests (not mocks
+  inventing event orders excluded by ReShade's contract; ReShade add-on API
+  calls do not fire add-on events).
+- Run `git diff --check` on affected files before committing.

@@ -1,7 +1,7 @@
 ---
 name: handle-sdr-tonemap-lut
 description: "RenoDX HLSL/Slang shader workflow for proven shader-side SDR tonemap, hard clip, LUT, color grade, and HDR bridge changes. Use when editing game shaders for neutral-by-default ToneMapPass/RenoDRT, vanilla/0 ToneMapPass user grading, Preset Off vanilla reset, PsychoV17, vanilla midgray/slope or inflection matching, UpgradeToneMap delta, SDR LUT bridges, N2 max-channel reconstruction, gamut compression, hue/saturation clip emulation, internal/user LUTs, or shader-side tonemap/LUT replacements after upstream HDR/SDR signals are identified."
-argument-hint: "game shader, proven HDR/SDR signals, and goal, e.g. audit LUT bridge, add PsychoV17, fix hard-clip ToneMapPass, or verify Preset Off"
+argument-hint: "game shader, proven HDR/SDR signals, and goal, e.g. integrate a mapper, audit a LUT bridge, fix hard clipping, or verify Preset Off"
 ---
 
 # Handle SDR Tonemap + Optional LUT
@@ -24,6 +24,40 @@ RenoDX mods should be neutral out of the box. Treat HDR as extending the origina
 - `ToneMapPass` with `RENODX_TONE_MAP_TYPE == 0` / Vanilla is a valid mode for keeping the game's vanilla process as the tonemap while still allowing user grading controls such as exposure, contrast, and saturation. Do not treat that as the same thing as a full Off preset.
 - A Vanilla/0 path may explicitly `saturate` or clamp to emulate the original implicit RGBA8U/UNORM resource write clamp after a resource upgrade. Keep that scoped to vanilla preservation/reset behavior; do not reuse it as an HDR bridge, LUT proxy, or `neutral_sdr` recommendation.
 - A Preset Off or equivalent reset should restore true 100% vanilla as closely as practical by disabling custom grading, HDR-look controls, and effect overrides; exact equivalence may be impossible after resource upgrades, but the difference must be intentional and documented.
+
+## Current RenoDX tonemapping setup (not the legacy Daniele defaults)
+
+Modern RenoDX HDR mods generally use one of two schemes:
+
+- **Extend (Neutwo via `ToneMapPass`):** preserve and extend the game's vanilla look and SDR LUTs/grades into HDR using `NEUTWO` (and a reversible SDR LUT bridge when needed).
+- **Replace (PsychoV):** replace the game's tonemapper directly with PsychoV, matching the vanilla anchor/slope when appropriate and computing `peak_before_gamma` when output gamma correction is enabled.
+
+Calling `renodx::draw::ToneMapPass(...)` with bare defaults silently ships **legacy Daniele** (`RENODX_RENO_DRT_TONE_MAP_METHOD == 0.f`, `contrast = 1.1f`, `dechroma = 0.5f`). Modern 2026 mods (`overcookedallyoucaneat`, `totallyreliabledeliveryservice`, `billsmustbepaid`, `hellokittyislandadventure`, `hollowknight-silksong`) explicitly configure `shared.h` before `#include "../../shaders/renodx.hlsl"`:
+
+```hlsl
+#define RENODX_TONE_MAP_TYPE                 shader_injection.tone_map_type
+#define RENODX_PEAK_WHITE_NITS               shader_injection.peak_white_nits
+#define RENODX_DIFFUSE_WHITE_NITS            shader_injection.diffuse_white_nits
+#define RENODX_GRAPHICS_WHITE_NITS           shader_injection.graphics_white_nits
+#define RENODX_RENO_DRT_TONE_MAP_METHOD      renodx::tonemap::renodrt::config::tone_map_method::NEUTWO
+#define RENODX_TONE_MAP_CLAMP_PEAK           -1.f  // Avoid BT.709 peak clamping in wide-gamut output
+#define RENODX_TONE_MAP_HUE_CORRECTION       0.f   // Or bind to slider when desired
+#define RENODX_RENO_DRT_WHITE_CLIP           shader_injection.tone_map_white_clip  // When exposed
+#define RENODX_SWAP_CHAIN_OUTPUT_PRESET      shader_injection.swap_chain_output_preset
+// Gate gamma correction off in SDR output / Preset Off:
+#define RENODX_GAMMA_CORRECTION              ((shader_injection.swap_chain_output_preset == 0.f) ? 0.f : shader_injection.gamma_correction)
+#define RENODX_SWAP_CHAIN_GAMMA_CORRECTION   RENODX_GAMMA_CORRECTION
+```
+
+- **Modern reversible SDR LUT bridge** (reference: `src/games/billsmustbepaid/uber_post.hlsli` and `snippets/sdr_lut_bridge.hlsl`):
+  1. Optional luminance-preserving hue-clip emulation (e.g., `renodx::tonemap::neutwo::PerChannel` or vanilla filmic reference, restoring BT.709 relative luminance `Y`).
+  2. `ComputeGamutCompressionScaleBT709AdaptiveD65` + `GamutCompressBT709AdaptiveD65` around D65 LMS neutral.
+  3. `max_channel_scale = renodx::tonemap::neutwo::ComputeMaxChannelScale(compressed); lut_input = compressed * max_channel_scale;`
+  4. Sample the game LUT(s) in their exact proven domain (e.g., sRGB for Unity user LUT, linear for Unity internal LUT, `sqrt` for Prism gamma-2.0 LUTs), preserving `lut_strength`, `lut_scaling`, and `tetrahedral`.
+  5. Undo symmetrically: `DivideSafe(..., max_channel_scale, ...)` → `GamutDecompressBT709AdaptiveD65`.
+  6. Pass reconstructed linear HDR `graded_scene` into `renodx::draw::ToneMapPass(graded_scene)` (Neutwo/RenoDRT) or the selected PsychoV mapper.
+- **`peak_before_gamma` for direct mappers (PsychoV `test35`/`test37`):** compute `peak = max(1.f, RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS)`, and when `RENODX_GAMMA_CORRECTION != 0.f`, adjust `peak = renodx::color::correct::Gamma(peak, true, RENODX_GAMMA_CORRECTION == 1.f ? 2.2f : 2.4f)` before mapping so neutral highlights still reach the configured display peak after output gamma correction.
+- **Analytic filmic/ACES curve matching:** use `starfield` (`src/games/starfield/tonemapper/common.hlsli`) as the reference.
 
 ## Related skills and scope
 
@@ -60,11 +94,13 @@ scene / post exposure / bloom / vignette / fade
 
 - Keep changes local to the game/shader being worked on.
 - RenoDRT is `renodx::draw::ToneMapPass(...)`.
-- Prefer current `ToneMapPass` methods used in the repo such as Neutwo or Reinhard. Do not recommend Hermite or Daniele as new strategy choices.
+- **Do not rely on library defaults** — `src/shaders/draw.hlsl` and `src/shaders/tonemap/reno_drt.hlsl` still default `RENODX_RENO_DRT_TONE_MAP_METHOD` to `0.f` (`DANIELE`) for legacy mod compatibility. Always set modern defines in `shared.h` (see below). Do not recommend Hermite or Daniele for new work.
 - Do not extract helpers for local control flow, one-off math, basic field access, or short condition checks.
 - Do move substantial tonemap/LUT bridge functions into a game-local common include instead of pasting large logic blocks into every original shader.
 - When modifying decompiled/original shaders, keep edits minimal: capture the needed signal, call a common include helper or small scoped block, then assign the output.
-- Clearly mark custom snippets and preserve vanilla logic by leaving it intact or commenting out replaced lines where practical; avoid silently deleting vanilla code.
+- Treat the decompiled body as a forensic baseline. Do not rename original `r*`, `cb*`, `t*`, `u*`, or decompiler-generated inputs; do not algebraically simplify, reorder, or broadly rewrite original instructions merely for readability.
+- Clearly mark every injected region with `// CUSTOM:`. Preserve vanilla assignments and branches in place, then override the narrow result in a custom branch. If an original instruction must be disabled, leave it adjacent and commented with the reason rather than silently deleting it.
+- Prefix added capture locals with `custom_` (for example, `custom_untonemapped`) so their ownership is unmistakable. Put substantial custom math in a game-local include and keep the decompiled shader injection to capture/call/assignment when practical.
 - Prefer lightly injected snippets in original shaders over broad rewrites.
 
 ## Expected output from this skill
@@ -137,7 +173,7 @@ Use [ToneMapPass injection snippets](./snippets/tone_map_pass.hlsl) as starting 
 | `ToneMapPass(untonemapped, graded_sdr)` | Preferred | A trustworthy graded SDR result exists and default RenoDRT neutral SDR is acceptable. |
 | `ToneMapPass(untonemapped, graded_sdr, neutral_sdr)` | Preferred | Custom neutral/reference baseline that is safe for `UpgradeToneMap`; not a raw hard clip of `untonemapped`. |
 | `ToneMapPass` with Vanilla/0 config | Valid mode | Keep the game's vanilla process as the tonemap while allowing user grading controls; pair with a true Off preset/reset when no custom grading is requested. |
-| `direct-psychov17` | Preferred for PsychoV | User requests PsychoV17 or observer tonemap; handle LUT bridge after PsychoV unless final SDR look is the reference. |
+| `direct-psychov` | Version-specific PsychoV integration | Select the intended implementation explicitly; handle the LUT bridge after PsychoV unless the final SDR look is the reference. Use the V17 matching notes below when maintaining that version. |
 | `extended-vanilla` | Situational | Preserve an analytic vanilla curve shape above SDR range. |
 | `tonemap::config::Apply + LUT` | Legacy/compat | One-shot tonemap+LUT texture helper is already wired or low-risk. |
 | `UpgradeToneMap delta` | Legacy | Existing luminance-delta bridge must be preserved; avoid as a new default. |
@@ -185,9 +221,13 @@ Use inflection matching when the vanilla tonemap has a meaningful knee/pivot and
 
 If the curve has a black offset, flare, or toe crush, include that behavior while measuring vanilla slope. Do not force the HDR replacement or PsychoV path to reproduce unwanted crush unless explicitly requested.
 
-## Step 6: PsychoV17 shader matching options
+## Step 6: Version-specific PsychoV matching
 
-Only add PsychoV17 when requested or when the game already exposes it. Use `renodx::tonemap::psychov::psychotm_test17(...)`.
+Select the mapper and PsychoV version explicitly for the target mod. Neutwo uses the shared RenoDRT implementation configured for `NEUTWO`. Integrate the selected mapper with proven game signals and validate its output rather than assuming starter parameters match the game.
+
+### Existing PsychoV-17 integrations
+
+The matching options below describe `renodx::tonemap::psychov::psychotm_test17(...)` for maintenance of existing V17 integrations or an explicit request for that version. They are version-specific reference material, not the default recipe for a new mod. Verify the selected version's interface and parameter meanings before applying these formulas to another implementation.
 
 | Option | Meaning |
 |---|---|
@@ -291,12 +331,15 @@ Use these as references, not as templates to copy blindly. A committed mod can b
 
 | Game | Useful shader pattern |
 |---|---|
-| `starfield` | PsychoV17 vanilla output-midgray/slope matching; LUT strength/scaling/sampling/blend mask; N2/adaptive-D65 SDR grade bridge. |
-| `gtav-enhanced` | Hable/Uncharted analytic derivative and inflection anchor for PsychoV17; analytic post-tonemap grade preserved as `graded_sdr`, not an SDR LUT bridge. |
-| `batmanak` | Uncharted2 extended/extrapolate path, LUT strength/sampling, smooth clamp. |
+| `billsmustbepaid` | Modern 2026 `NEUTWO` `shared.h` setup; `EmulateHueClip` (`neutwo::PerChannel`) + Adaptive D65 gamut + `neutwo::ComputeMaxChannelScale` reversible Unity user/internal LUT bridge; `peak_before_gamma` + PsychoV `test37`. |
+| `overcookedallyoucaneat` | Modern `NEUTWO` `shared.h` with SDR/Preset-Off-gated `RENODX_GAMMA_CORRECTION` and `HUE_SHIFT_METHOD_SDR_MODIFIED`. |
+| `totallyreliabledeliveryservice` | Minimal modern `NEUTWO` `shared.h` and Prism `sqrt`/gamma-2.0 LUT bridge with `lut_scaling` / tetrahedral sampling. |
+| `starfield` | Reference for analytic vanilla filmic/ACES curve matching, PsychoV output-midgray/slope matching, LUT masks/strength/scaling, and N2/adaptive-D65 SDR grade bridge. |
+| `gtav-enhanced` | Hable/Uncharted analytic derivative and inflection anchor; analytic post-tonemap grade preserved as `graded_sdr`, not an SDR LUT bridge. |
 | `wobblylife` | SDR LUT Bridge shader paths; max-channel N2 for main LUT; gamma-gamut or Adaptive D65 gamut bridge for custom LUT draws. |
-| `hellokittyislandadventure` | Unity-style scene composite path; branch before vanilla `saturate`/user/internal LUTs, preserve post-exposure/fade, bridge through optional user LUT and generated internal LUT, then write a linear upgraded intermediate. |
-| `hollowknight-silksong` | SDR-like clipping controls; hard clip/no-tonemap style path; 1D LUT bridge with max-channel sRGB input; explicit `neutral_sdr` and `graded_sdr` feed three-argument `ToneMapPass`. |
+| `hellokittyislandadventure` | Unity scene composite path; modern `NEUTWO` `shared.h`; branch before vanilla `saturate`/user/internal LUTs into a linear upgraded intermediate. |
+| `hollowknight-silksong` | Modern `NEUTWO` + `REINHARD` neutral SDR defines; hard-clip/no-tonemap 1D LUT bridge with explicit `neutral_sdr` and `graded_sdr` into three-argument `ToneMapPass`. |
+| `batmanak` | Uncharted2 extended/extrapolate path, LUT strength/sampling, smooth clamp. |
 | `valheim` | PQ LUT encode/decode, neutral SDR LUT sampling, and legacy `UpgradeToneMap` bridge. |
 | `acecombat7` | LUT builder and output LUT shaders with SRGB/PQ sampling plus `UpgradeToneMap` compatibility. |
 | `angerfoot` | Unity-style LUT shaper, generated LUT variants, and tetrahedral LUT sampling across post shaders. |

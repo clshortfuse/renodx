@@ -1,9 +1,18 @@
 ---
 name: code-review
-description: "RenoDX pull request code review checklist for HDR/SDR matching, neutral defaults, tonemap/LUT shaders, SDR LUT clipping/domain mistakes, renodx::lut tooling, SwapChainPass, HDR10-preferred SDR/HDR output toggles, rare scRGB paths, resource upgrades, inverse-tonemap rejection, vanilla look preservation, actionable review comments, mod PR scope hygiene, unrelated core files, and sensible commits. Use when performing Copilot code review."
+description: "RenoDX pull request code review checklist for generic-template baggage, unsupported backend/OpenGL paths, unused settings and callbacks, minimal scaffold capability evidence, HDR/SDR matching, neutral defaults, tonemap/LUT domains, renodx::lut tooling, SwapChainPass, HDR10-preferred output, resource upgrades, inverse-tonemap rejection, vanilla preservation, actionable comments, and mod PR scope hygiene. Use when performing Copilot code review or auditing copied mod scaffolds."
 ---
 
 # RenoDX Code Review Skill
+
+The C++ authoring/style policy and P0 evidence gate referenced below apply only
+outside `src/games/**`. Game-local changes still receive the domain and scaffold
+review below; do not require the C++ style gate for them.
+
+Start with [the general review workflow](../../../.agents/skills/review-code/SKILL.md)
+for source inspection and the required C++ review evidence gate. This skill owns
+the additional PR/domain checks below; they do not replace helper, failure-path,
+readability, or lifecycle audits. Keep one review record for both workflows.
 
 Use this skill when reviewing RenoDX pull requests. Apply it together with root `AGENTS.md`, the nearest nested `AGENTS.md`, `.agents/skills/swapchain-resource-analysis/SKILL.md`, and `.agents/skills/handle-sdr-tonemap-lut/SKILL.md` when relevant.
 
@@ -24,6 +33,11 @@ Every Copilot code review must include a `RenoDX review checklist` section in th
 ## Required review checklist
 
 - PR scope and commits are tidy: mod PRs are mostly target game/mod changes plus required shared support.
+- Scaffold capabilities are justified: supported backends, callbacks, settings,
+  shared fields, proxy shaders, resource upgrades, and compatibility flags have
+  game-specific evidence and consumers; no unexplained generic-template carryover.
+- Dead and ineffective code is assessed using the general review workflow,
+  including feature activation, observable consumers, and API/ABI boundaries.
 - Review comments are helpful: each issue explains the risky behavior or missing proof and suggests a concrete RenoDX pattern.
 - Defaults preserve the original/vanilla look as closely as practical; extra HDR look, contrast, saturation, or brightness is opt-in.
 - Preset Off/reset and Vanilla/0 behavior are clear; Vanilla/0 is not treated as full Off if grading/effects remain active.
@@ -39,6 +53,9 @@ Every Copilot code review must include a `RenoDX review checklist` section in th
 
 Leave a review comment when changed code does any of the following:
 
+- Copies generic-template capabilities without game-specific evidence. Apply the
+  scaffold audit below; do not excuse unused backend paths because they compile
+  or are normally unreachable.
 - Makes the default output more contrasty, more saturated, brighter, or more stylized than vanilla without an explicit opt-in slider or named preset such as `HDR Look`.
 - Uses HDR headroom as a reason to redesign the image instead of matching the original/vanilla look as closely as practical at default settings.
 - Starts from the completed SDR swapchain/backbuffer and applies an inverse curve, peak-nits multiplier, AutoHDR/RTX HDR/ReShade-style expansion, or similar final-frame heuristic.
@@ -55,6 +72,31 @@ Leave a review comment when changed code does any of the following:
 - Uses `SwapChainPass` on a final SDR buffer as if it proves HDR. `SwapChainPass` is valid final encoding only after a high-precision intermediate or real pre-SDR signal is proven.
 - Defaults to scRGB or a floating-point swapchain output without a rare-case justification, or omits an SDR/HDR output toggle when an HDR10/PQ path is viable. A float proxy/intermediate is not by itself a reason to expose scRGB as the primary output mode.
 - Lets unrelated files creep into a mod PR: scratch files, generated/debug artifacts, unrelated global CMake/CI/vendor changes, core/shared utility edits without a clear dependency, or changes from another game/mod. Multiple commits are fine, but the PR and each commit group should be coherent and reviewable.
+
+## Scaffold audit for new or substantially copied mods
+
+Require the **Required scaffold capability inventory** in
+[`setup-game-mod-dev`](../../../.agents/skills/setup-game-mod-dev/SKILL.md).
+That section owns the inventory format and selection/removal procedure; do not
+maintain a second capability policy here.
+
+Inspect the complete added addon and its includes/shared fields/proxy shaders,
+not only changed hashes or custom HLSL. Compare claimed API support in metadata
+and the PR with retained backend paths. Trace settings to actual consumers and
+callbacks to registrations and work performed. Search hits such as `opengl`,
+`custom_flip_uv_y`, parsers, and extra proxy entries are leads, not findings by
+themselves: establish whether the game actually needs them.
+
+For each unexplained capability, comment with its symbol/location, the stated
+game/API contract, the unnecessary maintenance or runtime behavior, and a
+coherent removal suggestion covering registrations, fields, and consumers.
+Alternatively request evidence and validation for the additional supported path.
+Do not demand removal of genuinely supported OpenGL/multi-API behavior.
+
+Missing evidence must not receive Pass. Use `Needs comment` in the domain
+checklist and identify the unresolved capability; retain `Not reviewed` in the
+source-review record for checks not performed. A clean build does not satisfy
+this gate. Existing mods and generic itself are references, not exemptions.
 
 ## Expected review evidence
 
