@@ -1766,14 +1766,21 @@ static bool DispatchSwapchainPresent(IDXGISwapChain* swapchain, UINT interval, U
                                      const DXGI_PRESENT_PARAMETERS* parameters, bool present1,
                                      bool after, HRESULT result, swapchain::GameFacingPresentScope* game_facing) {
   bool continue_present = true;
-  for (const auto callback : shared.data->swapchain_present_callbacks.Callbacks()) {
-    continue_present = callback(swapchain, interval, flags, parameters, present1, after, result)
-                       && continue_present;
-  }
-  if (game_facing) {
-    for (const auto callback : shared.data->game_facing_present_callbacks.Callbacks()) {
-      continue_present = callback(swapchain, interval, flags, parameters, present1, after, result, game_facing)
-                         && continue_present;
+  // Pre-Present runs game-facing callbacks (e.g. NR) before swapchain conversion;
+  // post-Present reverses that order.
+  for (int phase = 0; phase < 2; ++phase) {
+    const bool dispatch_game_facing = (!after && phase == 0) || (after && phase == 1);
+    if (dispatch_game_facing) {
+      if (game_facing == nullptr) continue;
+      for (const auto callback : shared.data->game_facing_present_callbacks.Callbacks()) {
+        continue_present = callback(swapchain, interval, flags, parameters, present1, after, result, game_facing)
+                           && continue_present;
+      }
+    } else {
+      for (const auto callback : shared.data->swapchain_present_callbacks.Callbacks()) {
+        continue_present = callback(swapchain, interval, flags, parameters, present1, after, result)
+                           && continue_present;
+      }
     }
   }
   return continue_present;
