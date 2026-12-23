@@ -151,14 +151,15 @@ void main(uint3 vThreadID : SV_DispatchThreadID)
   } else {
     r0.w = cmp(0 != cb1[6].w);
     if (r0.w != 0) {
-      // Highlights: sample the LUT at the scene colour clamped to 1.0, then scale the
-      // graded result by the linear overshoot (brightest channel). The over-range part
-      // therefore keeps the LUT's chroma and grading direction instead of receiving a
-      // neutral additive boost, which keeps highlights consistent with the graded image.
+      // Highlights: normalise the scene colour by its brightest channel so it fits the
+      // LUT (max = 1.0), then scale the graded result back by that channel. The highlight
+      // keeps its own hue and saturation (the LUT is evaluated at its hue, not at white);
+      // white highlights are unchanged because (1,1,1) stays (1,1,1). Pixels with
+      // max <= 1 are untouched (r5.x = 1, so r3 = r0).
       r5.x = max(r0.x, r0.y);
       r5.x = max(r5.x, r0.z);
       r5.x = max(r5.x, 1.f);
-      r3.xyz = min(r0.xyz, float3(1.f, 1.f, 1.f));
+      r3.xyz = r0.xyz / r5.x;
       r1.xyz = cb1[6].zzz * r3.xyz;
       r1.xyz = r1.xyz * float3(5.55555582,5.55555582,5.55555582) + float3(0.0479959995,0.0479959995,0.0479959995);
       r1.xyz = max(float3(0,0,0), r1.xyz);
@@ -174,4 +175,3 @@ void main(uint3 vThreadID : SV_DispatchThreadID)
   u0[vThreadID.xyz] = r0.xyzw;
   return;
 }
-
