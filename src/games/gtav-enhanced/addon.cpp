@@ -18,6 +18,7 @@
 #include <embed/shaders.h>
 
 #include "../../mods/shader.hpp"
+#include "../../mods/streamline.hpp"
 #include "../../mods/swapchain.hpp"  // IWYU pragma: keep
 #include "../../utils/platform.hpp"
 #include "../../utils/random.hpp"
@@ -29,9 +30,14 @@ namespace {
 
 renodx::mods::shader::CustomShaders custom_shaders = {__ALL_CUSTOM_SHADERS};
 
+constexpr uint32_t DLSS_FG_HUDLESS_MODE_PQ_REPLACE = 0u;
+constexpr uint32_t DLSS_FG_HUDLESS_MODE_BLOCK_TAG = 1u;
+
 ShaderInjectData shader_injection;
 
 float current_settings_mode = 0;
+bool dlss_hooks_attached = false;
+float dlss_fg_hudless_mode = static_cast<float>(DLSS_FG_HUDLESS_MODE_PQ_REPLACE);
 renodx::utils::settings::Setting* output_mode_setting = nullptr;
 renodx::utils::settings::Setting* tone_map_peak_nits_setting = nullptr;
 renodx::utils::settings::Setting* tone_map_game_nits_setting = nullptr;
@@ -39,6 +45,10 @@ renodx::utils::settings::Setting* tone_map_ui_nits_setting = nullptr;
 std::optional<reshade::api::color_space> next_color_space = std::nullopt;
 std::optional<reshade::api::color_space> current_color_space = std::nullopt;
 reshade::api::swapchain* last_swapchain = nullptr;
+
+bool IsDlssFrameGenSelected() {
+  return renodx::utils::settings::FindSetting("FrameGenSupport")->GetValue() == 1.f;
+}
 
 inline bool IsSdrOutputSelected() {
   return output_mode_setting != nullptr && output_mode_setting->GetValue() == 0.f;
@@ -58,6 +68,26 @@ reshade::api::color_space GetSelectedSwapChainColorSpace() {
   return is_hdr10
       ? reshade::api::color_space::hdr10_st2084
       : reshade::api::color_space::extended_srgb_linear;
+}
+
+renodx::mods::streamline::HudlessMode GetStreamlineHudlessMode() {
+  return static_cast<uint32_t>(dlss_fg_hudless_mode) == DLSS_FG_HUDLESS_MODE_BLOCK_TAG
+             ? renodx::mods::streamline::HudlessMode::BLOCK_TAG
+             : renodx::mods::streamline::HudlessMode::PQ_REPLACEMENT;
+}
+
+bool IsStreamlineHudlessActive() {
+  return IsDlssFrameGenSelected() && !IsSdrOutputSelected()
+      && renodx::mods::swapchain::target_format == reshade::api::format::r10g10b10a2_unorm;
+}
+
+renodx::mods::streamline::Constants GetStreamlineConstants() {
+  return renodx::mods::streamline::MakeHudlessConstants(
+      shader_injection,
+      {
+          .gamma_correction = shader_injection.gamma_correction,
+          .swap_chain_clamp_color_space = renodx::mods::streamline::COLOR_SPACE_BT2020,
+      });
 }
 
 void SyncSwapChainOutputPreset() {
@@ -88,15 +118,22 @@ void SyncSwapChainOutputPreset() {
 
 bool ApplySwapChainColorSpace(reshade::api::swapchain* swapchain, reshade::api::color_space color_space) {
   bool changed = false;
+  bool synced_streamline_swapchain = false;
   if (swapchain != nullptr) {
     changed = renodx::utils::swapchain::ChangeColorSpace(swapchain, color_space);
+    synced_streamline_swapchain = renodx::utils::dlss::streamline::v2::SyncSwapChainColorSpace(swapchain, color_space);
   }
 
-  if (changed) {
+  if (changed || synced_streamline_swapchain) {
     current_color_space = color_space;
   }
 
-  return changed;
+  return changed || synced_streamline_swapchain;
+}
+
+void QueueDlssgOptionsRestart() {
+  if (!dlss_hooks_attached) return;
+  renodx::mods::streamline::QueueDLSSGOptionsRestart();
 }
 
 renodx::utils::settings::Setting* CreateDefault50PercentSetting(const renodx::utils::settings::Setting& setting) {
@@ -141,7 +178,10 @@ renodx::utils::settings::Settings settings = {
                    "\nSDR uses 10-bit sRGB and BT.709."
                    "\nHDR uses 10-bit PQ and BT.2020.",
         .labels = {"SDR", "HDR"},
-        .on_change_value = [](float, float) { SyncSwapChainOutputPreset(); },
+        .on_change_value = [](float, float) {
+          SyncSwapChainOutputPreset();
+          QueueDlssgOptionsRestart();
+        },
     },
     tone_map_peak_nits_setting = new renodx::utils::settings::Setting{
         .key = "ToneMapPeakNits",
@@ -446,6 +486,32 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.02f; },
     },
     new renodx::utils::settings::Setting{
+        .key = "FrameGenSupport",
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "DLSS Frame Generation",
+        .section = "Options",
+        .tooltip = "Enables HDR HUD-less resource handling for DLSS Frame Generation.",
+        .labels = {"Off", "DLSS FG"},
+        .on_change_value = [](float, float) { QueueDlssgOptionsRestart(); },
+        .is_global = true,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "DLSSFGHUDLessMode",
+        .binding = &dlss_fg_hudless_mode,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = static_cast<float>(DLSS_FG_HUDLESS_MODE_PQ_REPLACE),
+        .label = "DLSS FG HUDLess Handling",
+        .section = "Options",
+        .tooltip = "Controls Streamline HUDLessColor handling for DLSS Frame Generation."
+                   "\nPQ Replacement sends an HDR10/PQ RGB10A2 side-copy to DLSS Frame Generation."
+                   "\nBlock HUDLess drops the HUDLessColor tag before forwarding to Streamline.",
+        .labels = {"PQ Replacement", "Block HUDLess"},
+        .on_change_value = [](float, float) { QueueDlssgOptionsRestart(); },
+        .is_global = true,
+        .is_visible = []() { return IsDlssFrameGenSelected() && current_settings_mode >= 2; },
+    },
+    new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
         .label = "Reset All",
         .section = "Options",
@@ -561,6 +627,8 @@ extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for GTA:V Enhanced";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
+  bool attach_dlss_hooks = false;
+  bool detach_dlss_hooks = false;
   bool sync_swap_chain_output = false;
 
   switch (fdw_reason) {
@@ -580,6 +648,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         renodx::mods::swapchain::expected_constant_buffer_space = 50;
         renodx::mods::swapchain::use_resource_cloning = true;
         renodx::mods::swapchain::use_resource_cloning_dx12_only = true;
+        renodx::mods::swapchain::use_streamline = true;
         renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
         renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __swap_chain_proxy_vertex_shader;
         renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __swap_chain_proxy_pixel_shader;
@@ -599,6 +668,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       }
 
       sync_swap_chain_output = true;
+      attach_dlss_hooks = true;
 
       initialized = true;
 
@@ -611,6 +681,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      if (dlss_hooks_attached) {
+        detach_dlss_hooks = true;
+      }
       next_color_space = std::nullopt;
       current_color_space = std::nullopt;
       last_swapchain = nullptr;
@@ -623,6 +696,24 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   if (sync_swap_chain_output) SyncSwapChainOutputPreset();
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
+
+  if (attach_dlss_hooks) {
+    renodx::mods::streamline::RegisterHudlessPolicy({
+        .get_mode = &GetStreamlineHudlessMode,
+        .is_active = &IsStreamlineHudlessActive,
+        .get_constants = &GetStreamlineConstants,
+    });
+    renodx::mods::streamline::Use(DLL_PROCESS_ATTACH);
+    dlss_hooks_attached = true;
+  } else if (detach_dlss_hooks) {
+    renodx::mods::streamline::Use(DLL_PROCESS_DETACH);
+    renodx::mods::streamline::UnregisterHudlessPolicy({
+        .get_mode = &GetStreamlineHudlessMode,
+        .is_active = &IsStreamlineHudlessActive,
+        .get_constants = &GetStreamlineConstants,
+    });
+    dlss_hooks_attached = false;
+  }
 
   if (fdw_reason == DLL_PROCESS_DETACH) {
     reshade::unregister_addon(h_module);
