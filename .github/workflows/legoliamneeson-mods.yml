@@ -19,15 +19,15 @@ jobs:
             build-dir: build
             extension: addon64
             targets: >-
-              CODColdWar CODGHOSTS CODMW3 CODWW2 doom3 gearsofwar4
-              gearsofwarredux gearsreloaded generic_opengl skyrimse
+              CODColdWar CODGHOSTS CODMW3 CODWW2 gearsofwar4
+              gearsofwarredux gearsreloaded skyrimse
           - arch: x86
             msvc-arch: amd64_x86
             build-dir: build32
             extension: addon32
             targets: >-
-              AssassinsCreedLiberation AssassinsCreedRogue CODBLOPS CODBLOPS2
-              CODMW3x86 CODWAW doom3 generic_opengl residentevil6
+              CODBLOPS CODBLOPS2
+              CODMW3x86 CODWAW residentevil6
 
     defaults:
       run:

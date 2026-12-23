@@ -1,0 +1,55 @@
+name: Mirror numbered snapshots
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: mirror-snapshot
+
+jobs:
+  mirror:
+    if: >-
+      github.repository == 'legoliamneeson/renodx' &&
+      (github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'snapshot-'))
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Sync permanent snapshot with the newest dated release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            grep -Ex 'snapshot-[0-9]{8}' | sort | tail -1)
+          sha=$(gh api "repos/{owner}/{repo}/commits/$tag" --jq .sha)
+          gh release download "$tag" --dir assets
+          if [[ -f assets/SHA256SUMS.txt ]]; then
+            (cd assets && sha256sum --check SHA256SUMS.txt)
+          fi
+
+          # Keep the release ID and all unchanged downloads intact.
+          gh api repos/{owner}/{repo}/releases/tags/snapshot --jq '.assets[] | [.name,.digest] | @tsv' > previous
+          for file in assets/*; do
+            name=${file##*/}
+            digest=$(sha256sum "$file" | cut -d' ' -f1)
+            if ! grep -Fxq "$name"$'\t'"sha256:$digest" previous; then
+              gh release upload snapshot "$file" --clobber
+            fi
+          done
+          while IFS=$'\t' read -r name digest; do
+            if [[ ! -f "assets/$name" ]]; then
+              gh release delete-asset snapshot "$name" --yes
+            fi
+          done < previous
+
+          gh api --method PATCH 'repos/{owner}/{repo}/git/refs/tags/snapshot' \
+            -f sha="$sha" -F force=true --silent
+          gh release view "$tag" --json body --jq .body > notes.md
+          gh release edit snapshot --title "RenoDX Mods Snapshot ($tag)" \
+            --notes-file notes.md --latest=false
