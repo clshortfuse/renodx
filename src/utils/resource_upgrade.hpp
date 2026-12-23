@@ -22,6 +22,7 @@
 #include "./descriptor.hpp"
 #include "./log.hpp"
 #include "./opengl.hpp"
+#include "./platform.hpp"
 #include "./resource.hpp"
 #include "./swapchain.hpp"
 
@@ -48,14 +49,14 @@ struct HeapDescriptorInfo {
   bool is_active;
 };
 
-struct __declspec(uuid("4ebe8ef0-d15d-46da-beda-c6d765d10f43")) DeviceData {
+struct __declspec(uuid("5b7e91c4-3a28-4d6f-9e12-84c0a6f1d3b5")) DeviceData {
   std::shared_mutex mutex;
   cross_addon::vector<renodx::utils::resource::ResourceUpgradeInfo> upgrade_infos;
   cross_addon::vector<std::atomic<uint32_t>> upgrade_counts;
   cross_addon::vector<std::atomic<bool>> upgrade_completed;
   reshade::api::resource_desc back_buffer_desc;
   std::atomic<bool> resource_upgrade_finished = false;
-  std::unordered_map<uint64_t, std::unordered_map<uint32_t, HeapDescriptorInfo*>> heap_descriptor_infos;
+  cross_addon::unordered_map<uint64_t, cross_addon::unordered_map<uint32_t, HeapDescriptorInfo*>> heap_descriptor_infos;
   bool supports_vulkan_blit = false;
   // Fallbacks keyed by original application texture handle; values are old-format conversion images.
   cross_addon::parallel_node_hash_map<uint64_t, reshade::api::resource, std::shared_mutex>
@@ -873,8 +874,20 @@ inline void FlushDescriptors(reshade::api::command_list* cmd_list) {
   cmd_data->unpushed_updates.clear();
 }
 
+static DeviceData* GetOrCreateDeviceData(reshade::api::device* device) {
+  if (device == nullptr) return nullptr;
+  auto* data = renodx::utils::data::Get<DeviceData>(device);
+  if (data != nullptr) return data;
+  data = renodx::utils::platform::CreateSharedObject<DeviceData>();
+  if (data == nullptr) return nullptr;
+  device->set_private_data(
+      reinterpret_cast<const uint8_t*>(&__uuidof(DeviceData)),
+      reinterpret_cast<uintptr_t>(data));
+  return data;
+}
+
 static bool SetUpgradeInfos(reshade::api::device* device, std::span<renodx::utils::resource::ResourceUpgradeInfo> infos) {
-  auto* private_data = renodx::utils::data::Get<DeviceData>(device);
+  auto* private_data = GetOrCreateDeviceData(device);
   if (private_data == nullptr) return false;
 
   const std::unique_lock lock(private_data->mutex);
@@ -923,7 +936,13 @@ static bool SetUpgradeInfos(reshade::api::device* device, std::span<renodx::util
 // Hooks
 
 static void OnInitDevice(reshade::api::device* device) {
-  auto* data = renodx::utils::data::Create<DeviceData>(device);
+  auto* data = GetOrCreateDeviceData(device);
+  assert(data != nullptr && "utils::resource::upgrade::OnInitDevice failed to allocate DeviceData");
+  if (data == nullptr) {
+    reshade::log::message(reshade::log::level::error,
+                          "utils::resource::upgrade::OnInitDevice(DeviceData allocation failed)");
+    return;
+  }
   if (device->get_api() == reshade::api::device_api::vulkan
       && device->check_capability(reshade::api::device_caps::blit)) {
     data->supports_vulkan_blit = true;
@@ -950,7 +969,8 @@ static void OnDestroyDevice(reshade::api::device* device) {
   for (const auto bridge : bridges) {
     device->destroy_resource(bridge);
   }
-  renodx::utils::data::Delete(device, data);
+  device->set_private_data(reinterpret_cast<const uint8_t*>(&__uuidof(DeviceData)), 0);
+  renodx::utils::platform::DeleteSharedObject(data);
 
 #ifdef DEBUG_LEVEL_0
   std::stringstream s;
@@ -975,6 +995,11 @@ static void OnDestroyCommandList(reshade::api::command_list* cmd_list) {
 
 static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   auto* device = swapchain->get_device();
+  if (!renodx::utils::swapchain::IsEligibleSwapchain(
+          static_cast<HWND>(swapchain->get_hwnd()),
+          device->get_api())) {
+    return;
+  }
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
   const std::unique_lock lock(data->mutex);

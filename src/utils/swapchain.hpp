@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -18,7 +19,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <sstream>
+#include <string>
 #include <unordered_set>
 
 #include <include/reshade.hpp>
@@ -34,10 +37,14 @@
 namespace renodx::utils::swapchain {
 
 static float fps_limit = 0.f;
+static std::unordered_set<std::string> ignored_window_class_names = {};
+static std::unordered_set<reshade::api::device_api> ignored_device_apis = {};
+static bool bypass_dummy_windows = true;
 
-struct __declspec(uuid("4721e307-0cf3-4293-b4a5-40d0a4e62544")) DeviceData {
+struct __declspec(uuid("a3f82c1d-5b94-4e67-8a12-7c0e3d9b54f1")) DeviceData {
   std::shared_mutex mutex;
   std::unordered_set<reshade::api::effect_runtime*> effect_runtimes;
+  reshade::api::swapchain* primary_swapchain = nullptr;
   reshade::api::resource_desc back_buffer_desc;
   reshade::api::color_space current_color_space = reshade::api::color_space::unknown;
 };
@@ -577,9 +584,121 @@ static void ResizeBuffer(
 namespace internal {
 static bool attached = false;
 
-struct __declspec(uuid("852928f5-3c73-4c9d-9d1a-f572b35fbf80")) SharedData {};
+struct __declspec(uuid("6d4c9a12-7e31-4b88-a52f-91c0d4e8b73a")) SharedData {
+  std::shared_mutex mutex;
+  cross_addon::unordered_set<cross_addon::string> ignored_window_class_names;
+  cross_addon::unordered_set<reshade::api::device_api> ignored_device_apis;
+  bool bypass_dummy_windows = true;
+};
 
 static cross_addon::Shared<SharedData> shared;
+}  // namespace internal
+
+static bool IsEligibleSwapchain(HWND hwnd, reshade::api::device_api device_api) {
+  // ReShade can report creation without a recognized device/queue proxy,
+  // including Streamline work performed outside our thread-local scope.
+  if (device_api == static_cast<reshade::api::device_api>(0)) return false;
+
+  if (ignored_device_apis.contains(device_api)) {
+#ifdef DEBUG_LEVEL_0
+    std::stringstream s;
+    s << "utils::swapchain::IsEligibleSwapchain(Abort from ignored device api: ";
+    s << static_cast<uint32_t>(device_api);
+    s << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+    return false;
+  }
+
+  bool check_dummy_windows = bypass_dummy_windows;
+  if (internal::shared.data != nullptr) {
+    const std::shared_lock lock(internal::shared.data->mutex);
+    if (internal::shared.data->ignored_device_apis.contains(device_api)) {
+#ifdef DEBUG_LEVEL_0
+      std::stringstream s;
+      s << "utils::swapchain::IsEligibleSwapchain(Abort from ignored device api: ";
+      s << static_cast<uint32_t>(device_api);
+      s << ")";
+      reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+      return false;
+    }
+    check_dummy_windows = check_dummy_windows && internal::shared.data->bypass_dummy_windows;
+  }
+
+  if (renodx::utils::platform::IsToolWindow(hwnd)) {
+#ifdef DEBUG_LEVEL_0
+    std::stringstream s;
+    s << "utils::swapchain::IsEligibleSwapchain(Tool Window: ";
+    s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
+    s << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+    return false;
+  }
+
+  const auto class_name = renodx::utils::platform::GetWindowClassName(hwnd);
+#ifdef DEBUG_LEVEL_0
+  {
+    std::stringstream s;
+    s << "utils::swapchain::IsEligibleSwapchain(Checking class name: ";
+    s << class_name;
+    s << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
+  }
+#endif
+
+  if (check_dummy_windows) {
+    auto lower_case_view = class_name | std::views::transform([](char c) {
+      return std::tolower(static_cast<unsigned char>(c));
+    });
+    if (!std::ranges::search(lower_case_view, std::string_view("dummy")).empty()) {
+#ifdef DEBUG_LEVEL_0
+      std::stringstream s;
+      s << "utils::swapchain::IsEligibleSwapchain(Dummy window: ";
+      s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
+      s << ")";
+      reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+      return false;
+    }
+  }
+
+  if (!class_name.empty()) {
+    if (ignored_window_class_names.contains(class_name)) {
+#ifdef DEBUG_LEVEL_0
+      std::stringstream s;
+      s << "utils::swapchain::IsEligibleSwapchain(Ignored class name: ";
+      s << class_name;
+      s << ", hwnd: ";
+      s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
+      s << ")";
+      reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+      return false;
+    }
+    if (internal::shared.data != nullptr) {
+      const std::shared_lock lock(internal::shared.data->mutex);
+      if (!internal::shared.data->ignored_window_class_names.empty()
+          && internal::shared.data->ignored_window_class_names.contains(cross_addon::string(class_name))) {
+#ifdef DEBUG_LEVEL_0
+        std::stringstream s;
+        s << "utils::swapchain::IsEligibleSwapchain(Ignored class name: ";
+        s << class_name;
+        s << ", hwnd: ";
+        s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
+        s << ")";
+        reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+namespace internal {
 
 static void OnInitDevice(reshade::api::device* device) {
   renodx::utils::data::Create<DeviceData>(device);
@@ -619,10 +738,12 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   swapchain_data->downstream_back_buffer_count = back_buffer_count;
   swapchain->set_private_data(reinterpret_cast<const uint8_t*>(&__uuidof(SwapchainData)),
                               reinterpret_cast<uintptr_t>(swapchain_data));
+  if (!IsEligibleSwapchain(static_cast<HWND>(swapchain->get_hwnd()), device->get_api())) return;
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
   const std::unique_lock lock(data->mutex);
 
+  data->primary_swapchain = swapchain;
   data->back_buffer_desc = device->get_resource_desc(swapchain->get_current_back_buffer());
 }
 
@@ -633,7 +754,13 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   auto* device = swapchain->get_device();
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
-  data->back_buffer_desc = {};
+  const std::unique_lock lock(data->mutex);
+  if (data->primary_swapchain == swapchain) {
+    data->back_buffer_desc = {};
+    if (!resize) {
+      data->primary_swapchain = nullptr;
+    }
+  }
 }
 
 static void OnInitEffectRuntime(reshade::api::effect_runtime* runtime) {
@@ -857,13 +984,30 @@ static std::optional<uint32_t> GetDownstreamBackBufferCount(reshade::api::swapch
 static void Use(DWORD fdw_reason) {
   renodx::utils::resource::Use(fdw_reason);
   switch (fdw_reason) {
-    case DLL_PROCESS_ATTACH:
-      if (internal::attached) return;
+    case DLL_PROCESS_ATTACH: {
+      const auto sync_filters = [](internal::SharedData& data) {
+        const std::unique_lock lock(data.mutex);
+        for (const auto& class_name : ignored_window_class_names) {
+          data.ignored_window_class_names.emplace(class_name);
+        }
+        for (const auto device_api : ignored_device_apis) {
+          data.ignored_device_apis.insert(device_api);
+        }
+        if (!bypass_dummy_windows) {
+          data.bypass_dummy_windows = false;
+        }
+      };
+      if (internal::attached) {
+        if (internal::shared.data != nullptr) {
+          sync_filters(*internal::shared.data);
+        }
+        return;
+      }
       internal::attached = true;
 
       reshade::log::message(reshade::log::level::info, "utils::swapchain attached.");
 
-      internal::shared.RegisterModule();
+      internal::shared.RegisterModule(sync_filters);
       internal::shared.RegisterEvent<reshade::addon_event::init_device>(internal::OnInitDevice);
       internal::shared.RegisterEvent<reshade::addon_event::destroy_device>(internal::OnDestroyDevice);
       internal::shared.RegisterEvent<reshade::addon_event::init_swapchain>(internal::OnInitSwapchain);
@@ -877,6 +1021,7 @@ static void Use(DWORD fdw_reason) {
       internal::shared.RegisterEvent<reshade::addon_event::end_render_pass>(internal::OnEndRenderPass);
       reshade::register_event<reshade::addon_event::present>(internal::OnPresent);
       break;
+    }
     case DLL_PROCESS_DETACH:
       if (!internal::attached) return;
       internal::attached = false;

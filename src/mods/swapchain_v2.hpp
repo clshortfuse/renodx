@@ -268,11 +268,11 @@ static bool& use_device_proxy = utils::device_proxy::use_device_proxy;
 static bool& use_auto_cloning = utils::resource::upgrade::use_auto_cloning;
 static bool prevent_multiple_flip_swapchains_per_window = true;
 
-static bool bypass_dummy_windows = true;
+static bool& bypass_dummy_windows = utils::swapchain::bypass_dummy_windows;
 [[deprecated("Use use_auto_cloning instead")]]
 static bool& use_auto_upgrade = utils::resource::upgrade::use_auto_cloning;
-static std::unordered_set<std::string> ignored_window_class_names = {};
-static std::unordered_set<reshade::api::device_api> ignored_device_apis = {};
+static std::unordered_set<std::string>& ignored_window_class_names = utils::swapchain::ignored_window_class_names;
+static std::unordered_set<reshade::api::device_api>& ignored_device_apis = utils::swapchain::ignored_device_apis;
 static reshade::api::format swap_chain_proxy_format = reshade::api::format::r16g16b16a16_float;
 static std::span<const std::uint8_t> swap_chain_proxy_vertex_shader = {};
 static std::span<const std::uint8_t> swap_chain_proxy_pixel_shader = {};
@@ -583,7 +583,11 @@ static void OnInitDevice(reshade::api::device* device) {
   reshade::log::message(reshade::log::level::info, s.str().c_str());
   auto* data = renodx::utils::data::Create<DeviceData>(device);
 
-  renodx::utils::resource::upgrade::SetUpgradeInfos(device, resource_upgrade_infos);
+  const bool upgrade_infos_set = renodx::utils::resource::upgrade::SetUpgradeInfos(device, resource_upgrade_infos);
+  assert(upgrade_infos_set && "utils::resource::upgrade::SetUpgradeInfos failed");
+  if (!upgrade_infos_set) {
+    reshade::log::message(reshade::log::level::error, "mods::swapchain::OnInitDevice(SetUpgradeInfos failed)");
+  }
 
   const bool prevent_exclusive = utils::device_proxy::UseProxyRequested() || prevent_full_screen;
   data->prevent_full_screen = prevent_exclusive;
@@ -792,63 +796,7 @@ static void OnDestroyCommandList(reshade::api::command_list* cmd_list) {
 }
 
 static bool ShouldModifySwapchain(HWND hwnd, reshade::api::device_api device_api) {
-  if (!ignored_device_apis.empty()) {
-    if (ignored_device_apis.contains(device_api)) {
-      std::stringstream s;
-      s << "mods::swapchain::ShouldModifySwapchain(Abort from ignored device api: ";
-      s << static_cast<uint32_t>(device_api);
-      s << ")";
-      reshade::log::message(reshade::log::level::info, s.str().c_str());
-      return false;
-    }
-  }
-
-  if (renodx::utils::platform::IsToolWindow(hwnd)) {
-    std::stringstream s;
-    s << "mods::swapchain::ShouldModifySwapchain(Tool Window: ";
-    s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
-    s << ")";
-    reshade::log::message(reshade::log::level::info, s.str().c_str());
-    return false;
-  }
-
-  auto class_name = renodx::utils::platform::GetWindowClassName(hwnd);
-  {
-    std::stringstream s;
-    s << "mods::swapchain::ShouldModifySwapchain(Checking class name: ";
-    s << class_name;
-    s << ")";
-    reshade::log::message(reshade::log::level::info, s.str().c_str());
-  }
-
-  if (bypass_dummy_windows) {
-    auto lower_case_view = class_name | std::views::transform([](auto c) { return std::tolower(c); });
-    if (!std::ranges::search(lower_case_view, std::string("dummy")).empty()) {
-      std::stringstream s;
-      s << "mods::swapchain::ShouldModifySwapchain(Dummy window: ";
-      s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
-      s << ")";
-      reshade::log::message(reshade::log::level::info, s.str().c_str());
-      return false;
-    }
-  }
-
-  if (!ignored_window_class_names.empty()) {
-    if (!class_name.empty()) {
-      if (ignored_window_class_names.contains(class_name)) {
-        std::stringstream s;
-        s << "mods::swapchain::ShouldModifySwapchain(Ignored class name: ";
-        s << class_name;
-        s << ", hwnd: ";
-        s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
-        s << ")";
-        reshade::log::message(reshade::log::level::info, s.str().c_str());
-        return false;
-      }
-    }
-  }
-
-  return true;
+  return renodx::utils::swapchain::IsEligibleSwapchain(hwnd, device_api);
 }
 
 // Before CreatePipelineState

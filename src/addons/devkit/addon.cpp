@@ -4498,11 +4498,13 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
 
   PrepareDeviceProxySwapchainSource(swapchain);
   const bool is_flip = IsFlipSwapchainPresentMode(tracked_desc.present_mode);
+  const bool is_eligible = renodx::utils::swapchain::IsEligibleSwapchain(hwnd, device->get_api());
   {
     const std::unique_lock lock(device_data->mutex);
     device_data->swapchain_descs[swapchain] = tracked_desc;
     device_data->swapchain_windows[swapchain] = hwnd;
-    if (!resize || device_data->primary_swapchain == nullptr || device_data->primary_swapchain == swapchain) {
+    if (is_eligible
+        && (!resize || device_data->primary_swapchain == nullptr || device_data->primary_swapchain == swapchain)) {
       device_data->primary_swapchain = swapchain;
       device_data->primary_swapchain_desc = tracked_desc;
       device_data->primary_swapchain_hwnd = hwnd;
