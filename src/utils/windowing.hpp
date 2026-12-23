@@ -10,9 +10,10 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <shared_mutex>
+#include <mutex>
 
 #include "./data.hpp"
+#include "./platform.hpp"
 
 namespace renodx::utils::windowing {
 
@@ -28,9 +29,11 @@ struct WindowProcHookData {
   WNDPROC original_proc = nullptr;
   WindowMessageCallback callback = nullptr;
   void* callback_context = nullptr;
+  bool block_focus_loss = false;
 };
 
-static data::ParallelNodeHashMap<HWND, WindowProcHookData, std::shared_mutex> g_wndprocs;
+static data::ParallelNodeHashMap<HWND, WindowProcHookData, platform::SharedMutex> g_wndprocs;
+static platform::Mutex g_wndproc_hook_mutex;
 
 static bool TryGetClientRect(HWND hwnd, RECT* rect) {
   if (hwnd == nullptr || rect == nullptr) return false;
@@ -58,9 +61,23 @@ static bool DefaultSwapchainWindowMessageCallback(
 
 static LRESULT CALLBACK SwapchainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
   WindowProcHookData hook_data = {};
-  g_wndprocs.if_contains(hwnd, [&hook_data](const std::pair<const HWND, WindowProcHookData>& pair) {
-    hook_data = pair.second;
+  g_wndprocs.if_contains(hwnd, [&hook_data](const auto& entry_pair) {
+    const auto& [entry_hwnd, entry] = entry_pair;
+    hook_data = entry;
   });
+  if (msg == WM_NCDESTROY) {
+    g_wndprocs.erase(hwnd);
+  }
+
+  // Suppress notifications only; never take foreground focus or capture input.
+  if (hook_data.block_focus_loss) {
+    if (msg == WM_NCACTIVATE && wparam == FALSE) return TRUE;
+    if ((msg == WM_ACTIVATEAPP && wparam == FALSE)
+        || (msg == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE)
+        || msg == WM_KILLFOCUS) {
+      return 0;
+    }
+  }
 
   if (hook_data.callback != nullptr) {
     LRESULT callback_result = 0;
@@ -75,47 +92,101 @@ static LRESULT CALLBACK SwapchainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
   return DefWindowProc(hwnd, msg, wparam, lparam);
 }
 
+// Options belong to the first registration; repeated calls leave it unchanged.
+// block_focus_loss does not spoof GetFocus/GetForegroundWindow polling.
 static bool HookSwapchainWindowProc(
     HWND hwnd,
     WindowMessageCallback callback = DefaultSwapchainWindowMessageCallback,
-    void* callback_context = nullptr) {
+    void* callback_context = nullptr,
+    bool block_focus_loss = false) {
   if (hwnd == nullptr) return false;
+  if (callback == nullptr) {
+    callback = DefaultSwapchainWindowMessageCallback;
+  }
 
-  const bool already_hooked =
-      g_wndprocs.if_contains(hwnd, [](const std::pair<const HWND, WindowProcHookData>&) {});
+  const std::scoped_lock lock(g_wndproc_hook_mutex);
+  const bool already_hooked = g_wndprocs.modify_if(
+      hwnd,
+      [callback, callback_context, block_focus_loss](auto& entry_pair) {
+        auto& [entry_hwnd, entry] = entry_pair;
+        if (entry.callback == nullptr && !entry.block_focus_loss) {
+          entry.callback = callback;
+          entry.callback_context = callback_context;
+          entry.block_focus_loss = block_focus_loss;
+        }
+      });
   if (already_hooked) return true;
 
-  const auto original = reinterpret_cast<WNDPROC>(
-      SetWindowLongPtr(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SwapchainWndProc)));
-  if (original == nullptr) {
+  const auto current_proc = reinterpret_cast<WNDPROC>(GetWindowLongPtr(hwnd, GWLP_WNDPROC));
+  if (current_proc == nullptr || current_proc == SwapchainWndProc) {
     reshade::log::message(reshade::log::level::warning,
                           "utils::windowing::HookSwapchainWindowProc(failed)");
     return false;
   }
 
-  if (callback == nullptr) {
-    callback = DefaultSwapchainWindowMessageCallback;
-  }
-
   g_wndprocs.insert_or_assign(
       hwnd,
       WindowProcHookData{
-          .original_proc = original,
+          .original_proc = current_proc,
           .callback = callback,
           .callback_context = callback_context,
+          .block_focus_loss = block_focus_loss,
       });
+
+  const auto original = reinterpret_cast<WNDPROC>(
+      SetWindowLongPtr(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SwapchainWndProc)));
+  if (original == nullptr || original == SwapchainWndProc) {
+    g_wndprocs.erase(hwnd);
+    reshade::log::message(reshade::log::level::warning,
+                          "utils::windowing::HookSwapchainWindowProc(failed)");
+    return false;
+  }
+
+  if (original != current_proc) {
+    g_wndprocs.modify_if(hwnd, [original](auto& entry_pair) {
+      auto& [entry_hwnd, entry] = entry_pair;
+      entry.original_proc = original;
+    });
+  }
   return true;
 }
 
-static bool UnhookSwapchainWindowProc(HWND hwnd) {
+// An expected callback limits removal to that registration; a different owner is a no-op success.
+static bool UnhookSwapchainWindowProc(
+    HWND hwnd,
+    WindowMessageCallback expected_callback = nullptr,
+    void* expected_context = nullptr) {
   if (hwnd == nullptr) return false;
 
+  const std::scoped_lock lock(g_wndproc_hook_mutex);
   WindowProcHookData hook_data = {};
   const bool hooked =
-      g_wndprocs.if_contains(hwnd, [&hook_data](const std::pair<const HWND, WindowProcHookData>& pair) {
-        hook_data = pair.second;
+      g_wndprocs.if_contains(hwnd, [&hook_data](const auto& entry_pair) {
+        const auto& [entry_hwnd, entry] = entry_pair;
+        hook_data = entry;
       });
   if (!hooked || hook_data.original_proc == nullptr) return false;
+
+  if (expected_callback != nullptr
+      && (hook_data.callback != expected_callback || hook_data.callback_context != expected_context)) {
+    return true;
+  }
+
+  if (IsWindow(hwnd) == FALSE) {
+    g_wndprocs.erase(hwnd);
+    return true;
+  }
+
+  const auto current_proc = reinterpret_cast<WNDPROC>(GetWindowLongPtr(hwnd, GWLP_WNDPROC));
+  if (current_proc != SwapchainWndProc) {
+    g_wndprocs.modify_if(hwnd, [](auto& entry_pair) {
+      auto& [entry_hwnd, entry] = entry_pair;
+      entry.callback = nullptr;
+      entry.callback_context = nullptr;
+      entry.block_focus_loss = false;
+    });
+    return true;
+  }
 
   if (SetWindowLongPtr(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(hook_data.original_proc)) == 0) {
     return false;
