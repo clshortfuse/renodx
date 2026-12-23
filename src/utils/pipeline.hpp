@@ -296,6 +296,11 @@ static reshade::api::pipeline_subobject* ClonePipelineSubObjects(const reshade::
       reshade::log::message(reshade::log::level::debug, s.str().c_str());
     }
 #endif
+    if (subobject.count == 0u || subobject.data == nullptr) {
+      new_subobjects[i].count = 0u;
+      new_subobjects[i].data = nullptr;
+      continue;
+    }
     switch (subobject.type) {
       case reshade::api::pipeline_subobject_type::vertex_shader:
       case reshade::api::pipeline_subobject_type::hull_shader:
@@ -310,48 +315,58 @@ static reshade::api::pipeline_subobject* ClonePipelineSubObjects(const reshade::
       case reshade::api::pipeline_subobject_type::closest_hit_shader:
       case reshade::api::pipeline_subobject_type::miss_shader:
       case reshade::api::pipeline_subobject_type::intersection_shader:
-      case reshade::api::pipeline_subobject_type::callable_shader:      {
-        new_subobjects[i].data = cross_addon::Allocate(sizeof(reshade::api::shader_desc));
-        memcpy(new_subobjects[i].data, subobject.data, sizeof(reshade::api::shader_desc));
-        auto* old_desc = static_cast<reshade::api::shader_desc*>(subobject.data);
-        auto* new_desc = static_cast<reshade::api::shader_desc*>(new_subobjects[i].data);
+      case reshade::api::pipeline_subobject_type::callable_shader: {
+        new_subobjects[i].data = cross_addon::Allocate(sizeof(reshade::api::shader_desc) * subobject.count);
+        memcpy(new_subobjects[i].data, subobject.data, sizeof(reshade::api::shader_desc) * subobject.count);
+        const auto* old_descs = static_cast<const reshade::api::shader_desc*>(subobject.data);
+        auto* new_descs = static_cast<reshade::api::shader_desc*>(new_subobjects[i].data);
 
-        if (new_desc->entry_point != nullptr && new_desc->entry_point[0] == '\0') {
-          // Reshade guards against nullptr entry points but not empty strings, so we convert as a workaround
-          new_desc->entry_point = nullptr;
-        } else if (new_desc->entry_point != nullptr) {
-          new_desc->entry_point = renodx::utils::CloneCString(new_desc->entry_point);
-        }
+        for (uint32_t j = 0u; j < subobject.count; ++j) {
+          const auto& old_desc = old_descs[j];
+          auto& new_desc = new_descs[j];
+
+          if (new_desc.entry_point != nullptr && new_desc.entry_point[0] == '\0') {
+            // Reshade guards against nullptr entry points but not empty strings, so we convert as a workaround
+            new_desc.entry_point = nullptr;
+          } else if (new_desc.entry_point != nullptr) {
+            new_desc.entry_point = renodx::utils::CloneCString(new_desc.entry_point);
+          }
 
 #ifdef DEBUG_LEVEL_2
-        {
-          std::stringstream s;
-          s << "utils::pipeline::ClonePipelineSubObjects(entry point";
-          s << " from " << (old_desc->entry_point != nullptr ? old_desc->entry_point : "(null)");
-          s << " to " << (new_desc->entry_point != nullptr ? new_desc->entry_point : "(null)");
-          s << ")";
-          reshade::log::message(reshade::log::level::debug, s.str().c_str());
-        }
+          {
+            std::stringstream s;
+            s << "utils::pipeline::ClonePipelineSubObjects(entry point";
+            s << " from " << (old_desc.entry_point != nullptr ? old_desc.entry_point : "(null)");
+            s << " to " << (new_desc.entry_point != nullptr ? new_desc.entry_point : "(null)");
+            s << ")";
+            reshade::log::message(reshade::log::level::debug, s.str().c_str());
+          }
 #endif
 
-        if (old_desc->code_size != 0u) {
-          void* code_copy = malloc(old_desc->code_size);
-          memcpy(code_copy, old_desc->code, old_desc->code_size);
-          new_desc->code = code_copy;
-        }
+          if (old_desc.code != nullptr && old_desc.code_size != 0u) {
+            void* code_copy = malloc(old_desc.code_size);
+            memcpy(code_copy, old_desc.code, old_desc.code_size);
+            new_desc.code = code_copy;
+          } else {
+            new_desc.code = nullptr;
+            new_desc.code_size = 0u;
+          }
 
 #ifdef DEBUG_LEVEL_1
-        std::stringstream s;
-        s << "utils::pipeline::ClonePipelineSubObjects(cloning ";
-        s << subobject.type;
-        s << " with " << PRINT_CRC32(renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(old_desc->code), old_desc->code_size));
-        s << " => " << PRINT_CRC32(renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(new_desc->code), new_desc->code_size));
-        s << " (" << old_desc->code_size << " bytes)";
-        s << " from " << old_desc->code;
-        s << " to " << new_desc->code;
-        s << ")";
-        reshade::log::message(reshade::log::level::debug, s.str().c_str());
+          if (new_desc.code != nullptr && new_desc.code_size != 0u) {
+            std::stringstream s;
+            s << "utils::pipeline::ClonePipelineSubObjects(cloning ";
+            s << subobject.type;
+            s << " with " << PRINT_CRC32(renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(old_desc.code), old_desc.code_size));
+            s << " => " << PRINT_CRC32(renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(new_desc.code), new_desc.code_size));
+            s << " (" << old_desc.code_size << " bytes)";
+            s << " from " << old_desc.code;
+            s << " to " << new_desc.code;
+            s << ")";
+            reshade::log::message(reshade::log::level::debug, s.str().c_str());
+          }
 #endif
+        }
         break;
       }
       case reshade::api::pipeline_subobject_type::input_layout:
@@ -395,14 +410,19 @@ static reshade::api::pipeline_subobject* ClonePipelineSubObjects(const reshade::
       case reshade::api::pipeline_subobject_type::max_payload_size:
       case reshade::api::pipeline_subobject_type::max_attribute_size:
       case reshade::api::pipeline_subobject_type::max_recursion_depth:
-        new_subobjects[i].data = cross_addon::Allocate(sizeof(uint32_t) * subobject.count);
-        memcpy(new_subobjects[i].data, subobject.data, sizeof(uint32_t) * subobject.count);
+        // ReShade's Vulkan ray-tracing hook passes groupCount for max_recursion_depth even though data is a single uint32_t.
+        new_subobjects[i].count = 1u;
+        new_subobjects[i].data = cross_addon::Allocate(sizeof(uint32_t));
+        memcpy(new_subobjects[i].data, subobject.data, sizeof(uint32_t));
         break;
       case reshade::api::pipeline_subobject_type::dynamic_pipeline_states:
         new_subobjects[i].data = cross_addon::Allocate(sizeof(reshade::api::dynamic_state) * subobject.count);
         memcpy(new_subobjects[i].data, subobject.data, sizeof(reshade::api::dynamic_state) * subobject.count);
         break;
       case reshade::api::pipeline_subobject_type::libraries:
+        new_subobjects[i].data = cross_addon::Allocate(sizeof(reshade::api::pipeline) * subobject.count);
+        memcpy(new_subobjects[i].data, subobject.data, sizeof(reshade::api::pipeline) * subobject.count);
+        break;
       case reshade::api::pipeline_subobject_type::shader_groups:
         new_subobjects[i].data = cross_addon::Allocate(sizeof(reshade::api::shader_group) * subobject.count);
         memcpy(new_subobjects[i].data, subobject.data, sizeof(reshade::api::shader_group) * subobject.count);
@@ -412,6 +432,9 @@ static reshade::api::pipeline_subobject* ClonePipelineSubObjects(const reshade::
         memcpy(new_subobjects[i].data, subobject.data, sizeof(reshade::api::pipeline_flags) * subobject.count);
         break;
       case reshade::api::pipeline_subobject_type::unknown:
+      default:
+        new_subobjects[i].count = 0u;
+        new_subobjects[i].data = nullptr;
         break;
     }
   }
@@ -436,14 +459,16 @@ static void DestroyPipelineSubobjects(std::span<reshade::api::pipeline_subobject
       case reshade::api::pipeline_subobject_type::closest_hit_shader:
       case reshade::api::pipeline_subobject_type::miss_shader:
       case reshade::api::pipeline_subobject_type::intersection_shader:
-      case reshade::api::pipeline_subobject_type::callable_shader:      {
-        auto* desc = static_cast<reshade::api::shader_desc*>(subobject.data);
-        if (desc->entry_point != nullptr) {
-          std::free(const_cast<char*>(desc->entry_point));
-          desc->entry_point = nullptr;
+      case reshade::api::pipeline_subobject_type::callable_shader: {
+        auto* descs = static_cast<reshade::api::shader_desc*>(subobject.data);
+        for (uint32_t i = 0u; i < subobject.count; ++i) {
+          if (descs[i].entry_point != nullptr) {
+            std::free(const_cast<char*>(descs[i].entry_point));
+            descs[i].entry_point = nullptr;
+          }
+          free(const_cast<void*>(descs[i].code));
+          descs[i].code = nullptr;
         }
-        free(const_cast<void*>(desc->code));
-        desc->code = nullptr;
         break;
       }
       case reshade::api::pipeline_subobject_type::input_layout: {

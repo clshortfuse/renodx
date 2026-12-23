@@ -183,13 +183,12 @@ void main() {
   vec3 _266 = _235.xyz * _235.w;
   _235 = vec4(_266.x, _266.y, _266.z, _235.w);
 
-  // Special handling for intro, before final shader is spawned
+  // Special handling for intro videos rendered directly to the native HDR10 swapchain
   if (!CUSTOM_OUTPUT_SHADER_DRAWN) {
-    _235.rgb = renodx::color::srgb::DecodeSafe(_235.rgb);
-    _235 = saturate(_235);
-    _235.xyz = renodx::color::correct::GammaSafe(_235.xyz);
-    _235.xyz = renodx::color::bt2020::from::BT709(_235.xyz);
-    _235.xyz = renodx::color::pq::EncodeSafe(_235.xyz, RENODX_GRAPHICS_WHITE_NITS);
+    float ui_nits = (RENODX_GRAPHICS_WHITE_NITS > 0.f) ? RENODX_GRAPHICS_WHITE_NITS : 203.f;
+    _235.rgb = renodx::color::gamma::DecodeSafe(saturate(_235.rgb), 2.2f);
+    _235.rgb = renodx::color::bt2020::from::BT709(_235.rgb);
+    _235.rgb = renodx::color::pq::EncodeSafe(_235.rgb, ui_nits);
   }
 }
 

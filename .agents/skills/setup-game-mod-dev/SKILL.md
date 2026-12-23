@@ -26,6 +26,16 @@ Keep this skill focused on getting the mod development environment and baseline 
 
 ## Boundaries
 
+### User workflow preferences
+
+These preferences apply to RenoDX game-mod work unless the user explicitly changes them in chat.
+
+- The user builds and installs game addons. Prepare source changes and provide the exact build target, preset, and output path. Treat addon build steps below as a handoff to the user, including compilation-only CMake targets. Do not ask the user to close the game for an agent-run build or installation.
+- Always check the RenoDX DevKit MCP first (`renodx_list_connections`, `renodx_connect`, `devkit_status`, snapshots/draws/shaders/resources) when investigating live runtime behavior, clamping shaders, FMVs, or resource/output issues in a running game — do not guess from static files or logs alone when DevKit is available.
+- Use RenoDX DevKit MCP, repository inspection, and command-line tools for investigation and verification. Computer use, desktop screenshots, mouse input, and keyboard automation are disabled by user preference.
+- Continue authorized investigation and fixes without routine confirmation questions. Ask only when a required decision or permission is genuinely missing.
+- Keep changes scoped to the requested game and preserve existing work. Report which changes are active through DevKit and which require the user's build and installation.
+
 - Keep changes local to one `src/games/{game}` folder unless cross-mod work is explicitly requested.
 - Do not change global CMake presets, CI workflows, vendored dependencies, or external submodules.
 - New mods start from `src/games/generic`.

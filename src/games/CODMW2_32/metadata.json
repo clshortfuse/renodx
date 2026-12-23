@@ -1,0 +1,30 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "CODMW2_32",
+  "title": "Call of Duty: Modern Warfare 2 (32-bit single-player)",
+  "status": "experimental",
+  "compatibility": "in-progress",
+  "summary": "Separate IW4 x86 HDR port with raw mouse input and customizable native FPS cap plus precise visible-frame pacing.",
+  "notes": [
+    "Targets the supplied 32-bit iw4sp.exe only; the CODMW2 x64 mod is separate.",
+    "Native FPS frame-loop signature, live com_maxfps pointer, type and offsets verified against the running x86 build; addon input/pacing behavior still requires user build and testing.",
+    "Ten x64-captured D3D9 shader candidates are inherited; matching hashes and visual output must be confirmed on this x86 build.",
+    "No x64 archive/sound/engine filter hooks or command-console addresses are enabled."
+  ],
+  "deploy": {
+    "architecture": [
+      "x86"
+    ],
+    "game_exe": "iw4sp.exe",
+    "process_name": "iw4sp.exe",
+    "api": "d3d9",
+    "steam_appid": 10180,
+    "reshade_preferred_name": "d3d9.dll",
+    "detection": {
+      "default_install_paths": [
+        "C:\\Users\\ctied\\Desktop\\New folder",
+        "F:\\SteamLibrary\\steamapps\\common\\Call of Duty Modern Warfare 2"
+      ]
+    }
+  }
+}

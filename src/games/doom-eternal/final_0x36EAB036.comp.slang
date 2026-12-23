@@ -167,7 +167,7 @@ vec3 _16(vec3 _15) {
 }
 
 float _24(float _23) {
-  if (RENODX_TONE_MAP_TYPE) {
+  if (RENODX_DIFFUSE_WHITE_NITS > 0.f) {
     return renodx::color::gamma::DecodeSafe(_23);
   }
 
@@ -501,10 +501,22 @@ void main() {
       _1261 = vec4(_1339.x, _1339.y, _1339.z, _1261.w);
     }
   } else {
-    // It goes in here
+    // Native HDR10 output path: decode extended sRGB from forced SDR colorgrade_0x0EBF1051,
+    // apply display gamma EOTF, and convert BT.709 -> BT.2020 linear nits.
     _723 = max(vec3(0.0), _723);
+    if (RENODX_DIFFUSE_WHITE_NITS > 0.f) {
+      vec3 scene_linear = renodx::color::srgb::DecodeSafe(_723);
+      scene_linear = ApplyDisplayGammaCorrection(max(vec3(0.0), scene_linear));
+      if (_445._m13 != 1.0) {
+        float gamma_scale = max(1.0, max(scene_linear.x, max(scene_linear.y, scene_linear.z)));
+        scene_linear = pow(max(vec3(0.0), scene_linear / gamma_scale), vec3(_445._m13)) * gamma_scale;
+      }
+      _723 = max(vec3(0.0), renodx::color::bt2020::from::BT709(scene_linear)) * RENODX_DIFFUSE_WHITE_NITS;
+    }
     float _1345 = 300.0;  // UI paper white
-    _1345 = RENODX_GRAPHICS_WHITE_NITS;
+    if (RENODX_GRAPHICS_WHITE_NITS > 0.f) {
+      _1345 = RENODX_GRAPHICS_WHITE_NITS;
+    }
 
     if ((_750 & 8u) != 0u) {
       vec3 _1351 = _723;

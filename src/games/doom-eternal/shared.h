@@ -21,6 +21,8 @@ struct ShaderInjectData {
 
   float output_has_drawn;
   float color_grade_hue_shift;
+  float gamma_correction;
+  float padding0;
 };
 
 #define RENODX_PEAK_WHITE_NITS               shader_injection.peak_white_nits
@@ -35,14 +37,22 @@ struct ShaderInjectData {
 #define RENODX_TONE_MAP_HIGHLIGHT_SATURATION shader_injection.tone_map_highlight_saturation
 #define RENODX_TONE_MAP_BLOWOUT              shader_injection.tone_map_blowout
 #define RENODX_TONE_MAP_FLARE                shader_injection.tone_map_flare
+#define RENODX_GAMMA_CORRECTION              shader_injection.gamma_correction
 #define RENODX_RENO_DRT_TONE_MAP_METHOD      renodx::tonemap::renodrt::config::tone_map_method::REINHARD
 #define CUSTOM_OUTPUT_SHADER_DRAWN           shader_injection.output_has_drawn
 #define CUSTOM_COLOR_GRADE_HUE_SHIFT         shader_injection.color_grade_hue_shift
 
+// ToneMapType values (Vanilla is 0 / Preset Off, Vanilla+ is 1 / default)
+#define DOOM_TM_VANILLA      0.f
+#define DOOM_TM_VANILLA_PLUS 1.f
+#define DOOM_TM_PRISM        2.f
+#define DOOM_TM_PSYCHOV35    3.f
+
 #ifndef __cplusplus
 #ifdef __SLANG__
 layout(push_constant) uniform PushData {
-  ShaderInjectData shader_injection;
+  float4 _game_push_constants;  // DOOM Eternal's 4-dword compute push constants at offset 0
+  ShaderInjectData shader_injection;  // Injected by RenoDX at dword offset 4 (byte offset 16)
 }
 #else
 #if ((__SHADER_TARGET_MAJOR == 5 && __SHADER_TARGET_MINOR >= 1) || __SHADER_TARGET_MAJOR >= 6)

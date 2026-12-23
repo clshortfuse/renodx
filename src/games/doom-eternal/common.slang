@@ -2,6 +2,8 @@
 
 #include "./include/aces.hlsl"
 #include "./shared.h"
+#include "./prismTM.hlsl"
+#include "../../shaders/tonemap/psychov/test35.hlsl"
 
 float3 ChrominanceOKLab(float3 incorrect_color,
                         float3 reference_color,
@@ -449,4 +451,177 @@ float3 GammaCorrectHuePreserving(float3 incorrect_color) {
   float3 result = ChrominanceICtCp(lum, ch, 1.f);
 
   return result;
+}
+
+struct DoomHableParams {
+  float A;
+  float B;
+  float CB;
+  float DE;
+  float DF;
+  float EF;
+  float white_scale;
+};
+
+float EvalDoomHable(float x, DoomHableParams p) {
+  float num = (x * ((x * p.A) + p.CB)) + p.DE;
+  float den = (x * ((x * p.A) + p.B)) + p.DF;
+  return ((num / max(den, 1e-6f)) - p.EF) * p.white_scale;
+}
+
+float3 EvalDoomHable(float3 x, DoomHableParams p) {
+  float3 num = (x * ((x * p.A) + p.CB)) + p.DE;
+  float3 den = (x * ((x * p.A) + p.B)) + p.DF;
+  return ((num / max(den, 1e-6f)) - p.EF) * p.white_scale;
+}
+
+float EvalDoomHableDerivative(float x, DoomHableParams p) {
+  float num = (x * ((x * p.A) + p.CB)) + p.DE;
+  float den = (x * ((x * p.A) + p.B)) + p.DF;
+  float dnum = (2.f * p.A * x) + p.CB;
+  float dden = (2.f * p.A * x) + p.B;
+  return (((dnum * den) - (num * dden)) / max(den * den, 1e-12f)) * p.white_scale;
+}
+
+float SolveDoomHableInverse(float target_y, DoomHableParams p) {
+  float x = (target_y > 0.8f) ? 8.f : target_y;
+  [unroll]
+  for (int i = 0; i < 10; ++i) {
+    float f = EvalDoomHable(x, p) - target_y;
+    float df = max(EvalDoomHableDerivative(x, p), 1e-5f);
+    x = max(0.f, x - (f / df));
+  }
+  return x;
+}
+
+// Keeps DOOM Eternal's exact vanilla Hable shadow toe up to midgray (y = 0.18),
+// then continues naturally at y_pivot / x_pivot with no artificial highlight boost.
+float3 BuildMidgrayAnchoredHDRInput(float3 graded_bt709, float3 sdr_vanilla_smooth, float x_pivot, float y_pivot) {
+  float3 scene_scaled = graded_bt709 * (y_pivot / x_pivot);
+  float3 hdr_input = float3(
+      graded_bt709.r <= x_pivot ? sdr_vanilla_smooth.r : scene_scaled.r,
+      graded_bt709.g <= x_pivot ? sdr_vanilla_smooth.g : scene_scaled.g,
+      graded_bt709.b <= x_pivot ? sdr_vanilla_smooth.b : scene_scaled.b);
+  return max(0.f, hdr_input);
+}
+
+// Pure extended Hable for Vanilla+: keeps DOOM Eternal's exact vanilla Hable curve 1:1
+// up to y_split = 0.50, then continues C1-smoothly along the natural Hable tangent
+// (no artificial highlight boost) into ExponentialRollOff to peak.
+float3 ApplyVanillaPlusHable(float3 graded_bt709, float3 sdr_vanilla_smooth, float peak, DoomHableParams p) {
+  float3 vanilla_clipped = saturate(sdr_vanilla_smooth);
+  if (peak <= 1.001f) {
+    return vanilla_clipped;
+  }
+
+  const float y_split = 0.50f;
+  const float x_split = max(SolveDoomHableInverse(y_split, p), 1e-4f);
+  const float slope = max(EvalDoomHableDerivative(x_split, p), 1e-4f);
+
+  float3 y_ext = y_split + slope * max(0.f, graded_bt709 - x_split);
+  float3 extended = float3(
+      graded_bt709.r <= x_split ? sdr_vanilla_smooth.r : y_ext.r,
+      graded_bt709.g <= x_split ? sdr_vanilla_smooth.g : y_ext.g,
+      graded_bt709.b <= x_split ? sdr_vanilla_smooth.b : y_ext.b);
+
+  float shoulder_start = clamp(peak * 0.5f, y_split, peak * 0.95f);
+  float3 rolled = renodx::tonemap::ExponentialRollOff(max(0.f, extended), shoulder_start, peak);
+  return lerp(vanilla_clipped, rolled, saturate((peak - 1.f) / 0.25f));
+}
+
+// Applies display gamma EOTF correction (sRGB -> 2.2 or 2.4) homogeneously across HDR:
+// 100% exact per-channel sRGB->2.2 in [0, 1], and scales linearly by max-RGB above 1.0
+// so HDR highlights keep the EXACT same post-2.2 RGB hue & saturation as SDR (no c^0.9167 washout).
+float3 ApplyDisplayGammaCorrection(float3 color) {
+  if (RENODX_GAMMA_CORRECTION == 0.f) {
+    return color;
+  }
+  color = max(0.f, color);
+  const float gamma = (RENODX_GAMMA_CORRECTION == 2.f) ? 2.4f : 2.2f;
+  float scale = max(1.f, max(color.r, max(color.g, color.b)));
+  return renodx::color::correct::GammaSafe(color / scale, false, gamma) * scale;
+}
+
+float3 ToneMapDoomSDRToHDR(float3 untonemapped_bt709, DoomHableParams hable_params) {
+  float3 color = max(0.f, untonemapped_bt709);
+
+  // If injected peak/diffuse white are uninitialized (e.g. DevKit without game addon), pass through vanilla SDR.
+  if (RENODX_DIFFUSE_WHITE_NITS <= 0.f || RENODX_PEAK_WHITE_NITS <= 0.f) {
+    return saturate(EvalDoomHable(color, hable_params));
+  }
+
+  const float y_pivot = 0.18f;
+  const float x_pivot = max(SolveDoomHableInverse(y_pivot, hable_params), 1e-4f);
+  const float peak = max(RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS, 1.f);
+
+  renodx::color::grade::Config cg_config = renodx::color::grade::config::Create();
+  cg_config.exposure = RENODX_TONE_MAP_EXPOSURE;
+  cg_config.highlights = RENODX_TONE_MAP_HIGHLIGHTS;
+  cg_config.shadows = RENODX_TONE_MAP_SHADOWS;
+  cg_config.contrast = RENODX_TONE_MAP_CONTRAST;
+  cg_config.flare = 0.10f * pow(RENODX_TONE_MAP_FLARE, 10.f);
+  cg_config.saturation = RENODX_TONE_MAP_SATURATION;
+  cg_config.dechroma = RENODX_TONE_MAP_BLOWOUT;
+  cg_config.blowout = -1.f * (RENODX_TONE_MAP_HIGHLIGHT_SATURATION - 1.f);
+  cg_config.hue_correction_strength = 0.f;  // Handled cleanly in ICtCp below
+
+  const float untonemapped_lum = renodx::color::y::from::BT709(color);
+  float3 graded_bt709 = max(0.f, ApplyExposureContrastFlareHighlightsShadowsByLuminance(color, untonemapped_lum, cg_config, x_pivot));
+  const float graded_lum = renodx::color::y::from::BT709(graded_bt709);
+
+  // Smooth unclamped vanilla SDR Hable reference (no hard 1.0 clip discontinuity)
+  float3 sdr_vanilla_smooth = max(0.f, EvalDoomHable(graded_bt709, hable_params));
+
+  if (RENODX_TONE_MAP_TYPE == DOOM_TM_VANILLA) {
+    return saturate(ApplySaturationBlowoutHueCorrectionHighlightSaturation(saturate(sdr_vanilla_smooth), sdr_vanilla_smooth, graded_lum, cg_config));
+  }
+
+  float3 tonemapped = sdr_vanilla_smooth;
+  if (RENODX_TONE_MAP_TYPE == DOOM_TM_VANILLA_PLUS) {
+    tonemapped = ApplyVanillaPlusHable(graded_bt709, sdr_vanilla_smooth, peak, hable_params);
+  } else if (RENODX_TONE_MAP_TYPE == DOOM_TM_PRISM) {
+    float3 hdr_input = BuildMidgrayAnchoredHDRInput(graded_bt709, sdr_vanilla_smooth, x_pivot, y_pivot);
+    tonemapped = prism(hdr_input, peak);
+  } else if (RENODX_TONE_MAP_TYPE == DOOM_TM_PSYCHOV35) {
+    float3 hdr_input = BuildMidgrayAnchoredHDRInput(graded_bt709, sdr_vanilla_smooth, x_pivot, y_pivot);
+    tonemapped = renodx::tonemap::psychov::psychotm_test35(
+        hdr_input,
+        peak,
+        1.f,
+        1.f,
+        1.f,
+        1.f,
+        1.f,
+        1.f,
+        100.f,
+        1.f,
+        1.f,
+        0,
+        1.f,
+        y_pivot.xxx,
+        y_pivot.xxx,
+        1.f,
+        1,
+        1.f,
+        1.f);
+  } else {
+    tonemapped = ApplyVanillaPlusHable(graded_bt709, sdr_vanilla_smooth, peak, hable_params);
+  }
+
+  // Standard RenoDX UpgradeToneMap (used across RenoDX Hable/UC2 mods):
+  // Preserves DOOM Eternal's exact SDR Hable hues and smooth fire/explosion blowout
+  // while transferring the HDR luminance delta from Vanilla+ / PrismTM / PsychoV 35.
+  float3 sdr_vanilla_clipped = saturate(sdr_vanilla_smooth);
+  float3 sdr_neutral = renodx::tonemap::renodrt::NeutralSDR(tonemapped);
+  tonemapped = renodx::tonemap::UpgradeToneMap(
+      tonemapped,
+      sdr_neutral,
+      sdr_vanilla_clipped,
+      saturate(CUSTOM_COLOR_GRADE_HUE_SHIFT));
+  float tm_max = max(tonemapped.r, max(tonemapped.g, tonemapped.b));
+  if (tm_max > peak) {
+    tonemapped *= (peak / tm_max);
+  }
+  tonemapped = ApplySaturationBlowoutHueCorrectionHighlightSaturation(tonemapped, sdr_vanilla_clipped, graded_lum, cg_config);
+  return max(0.f, tonemapped);
 }

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "doom2016",
+  "title": "DOOM (2016)",
+  "status": "experimental",
+  "deploy": {
+    "steam_appid": 379720,
+    "game_exe": "DOOMx64vk.exe",
+    "api": "vulkan",
+    "architecture": ["x64"]
+  }
+}

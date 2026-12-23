@@ -1,0 +1,28 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "COD4",
+  "title": "Call of Duty 4: Modern Warfare (Single-player)",
+  "status": "experimental",
+  "compatibility": "in-progress",
+  "summary": "Single-player HDR with a float scene-copy bridge, RenoDRT, PsychoV35, Pragmap, and high-polling mouse fixes.",
+  "notes": [
+    "Single-player iw3sp.exe only. HDR10 is the default display-proxy output; SDR and scRGB are selectable.",
+    "Experimental: live-confirmed sight and borderless corrections, HDR DOF coverage, and night-vision glow adjustments; final bloom-radius confirmation pending. Rebuild/restart required for permanent changes.",
+    "Custom native com_maxfps control and adaptive visible-frame pacing target the verified Steam iw3sp.exe build; user build and runtime smoothness verification required. WaW native scheduler addresses remain disabled; inactive WaW shader templates are retained as .reference files."
+  ],
+  "deploy": {
+    "architecture": [
+      "x86"
+    ],
+    "game_exe": "iw3sp.exe",
+    "process_name": "iw3sp.exe",
+    "api": "d3d9",
+    "steam_appid": 7940,
+    "reshade_preferred_name": "d3d9.dll",
+    "detection": {
+      "default_install_paths": [
+        "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Call of Duty 4"
+      ]
+    }
+  }
+}

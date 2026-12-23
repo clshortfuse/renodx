@@ -457,6 +457,11 @@ void main() {
   }
   float _1214 = _617._m14;
   uint _1212 = _21(_1214);
+  if (RENODX_DIFFUSE_WHITE_NITS > 0.f) {
+    // Force the SDR shader path (render modes, saturation/tint, and Hable tonemapper)
+    // while outputting to DOOM Eternal's native HDR10 swapchain and buffers.
+    _1212 &= ~1u;
+  }
 
   // Neither are SDR
   if ((_1212 & 16u) != 0u) {
@@ -966,10 +971,31 @@ void main() {
     float _3690 = 0.20000000298023223876953125;
     float _3691 = _281._m19.z;
     float _3694 = 0.300000011920928955078125;
-    _3658 = (((_934 * ((_934 * _3683) + vec3(_281._m20.x))) + vec3(_281._m20.y)) / ((_934 * ((_934 * _3683) + vec3(_3686))) + vec3(_3690 * _3694))) - vec3(_281._m19.w);
-    // _3658.rgb = renodx::tonemap::uncharted2::BT709(_934.rgb);
-    vec3 _3730 = _3658 * _281._m20.z;
-    _3658 = _39(_3730);
+    // Vanilla SDR Hable/Uncharted 2 parameters from game uniforms:
+    // _3658 = (((_934 * ((_934 * _3683) + vec3(_281._m20.x))) + vec3(_281._m20.y)) / ((_934 * ((_934 * _3683) + vec3(_3686))) + vec3(_3690 * _3694))) - vec3(_281._m19.w);
+    // vec3 _3730 = _3658 * _281._m20.z;
+    // _3658 = _39(_3730);
+    DoomHableParams hable_params;
+    if (_281._m20.z > 0.f && _281._m19.x > 0.f) {
+      hable_params.A = _3683;
+      hable_params.B = _3686;
+      hable_params.CB = _281._m20.x;
+      hable_params.DE = _281._m20.y;
+      hable_params.DF = _3690 * _3694;
+      hable_params.EF = _281._m19.w;
+      hable_params.white_scale = _281._m20.z;
+    } else {
+      // Fallback to standard DOOM Eternal Hable/Uncharted 2 parameters (W = 11.2)
+      hable_params.A = 0.15f;
+      hable_params.B = 0.50f;
+      hable_params.CB = 0.05f;
+      hable_params.DE = 0.004f;
+      hable_params.DF = 0.06f;
+      hable_params.EF = 0.06666667f;
+      hable_params.white_scale = 1.3790642f;
+    }
+    vec3 _3730 = ToneMapDoomSDRToHDR(_934, hable_params);
+    _3658 = renodx::color::srgb::EncodeSafe(_3730);
   } else {
     vec3 _3734 = _934;
     float _3733 = _52(_3734);
@@ -977,7 +1003,7 @@ void main() {
     _934 = mix(vec3(_3733), _934 * _281._m18.xyz, vec3(_3737));
     vec3 _3750 = _934;
     float lerpValue = _281._m53;
-    if (RENODX_TONE_MAP_TYPE) {
+    if (RENODX_TONE_MAP_TYPE != DOOM_TM_VANILLA) {
       lerpValue = 1.f;
     }
     _934 = max(vec3(0.0), mix(vec3(_52(_3750)), _934, vec3(lerpValue)));
@@ -992,7 +1018,7 @@ void main() {
     _3658 = floor(_3658 * 16.0) / vec3(16.0);
   }
   float _3801;
-  if (_281._m54 == 0.0) {
+  if (_281._m54 == 0.0 && (RENODX_TONE_MAP_TYPE == DOOM_TM_VANILLA || RENODX_DIFFUSE_WHITE_NITS <= 0.f)) {
     // Here
     uvec2 _3809 = uvec2(_602);
     uint _3810 = uint(_281._m4.x);
