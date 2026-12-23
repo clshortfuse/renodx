@@ -12,8 +12,12 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <sstream>
+#include <unordered_map>
+#include <vector>
 
+#include <d3d11_4.h>
 #include <dxgi1_6.h>
 
 #pragma comment(lib, "dxgi.lib")
@@ -23,6 +27,8 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/resource.hpp"
+#include "../../utils/resource_upgrade.hpp"
 #include "../../utils/settings.hpp"
 #include "./shared.h"
 
@@ -54,6 +60,8 @@ std::atomic<bool> g_sdr_auto_done = false;
 std::atomic<bool> g_sdr_fallback = false;
 static bool g_startup_sdr = false;
 static bool g_tone_map_key_existed = false;
+static bool g_tone_map_first_run = false;
+static bool g_r11b10_format_first_run = false;
 
 // Reads the peak luminance of the monitor the game window is on.
 // Returns 0 when the information is unavailable (HDR off, remote session, ...).
@@ -138,6 +146,21 @@ static bool DetectDisplayHdrActive(void* hwnd) {
 // Runs before the swap chain is created (registered before mods::swapchain::Use, so it is
 // called before the swapchain mod's own handler). CreateDXGIFactory1 fails inside DllMain,
 // so this is the first point where the system HDR state can be detected reliably.
+// R11G11B10 scene-chain upgrade target: 0 = keep the original R11G11B10, 1 = R9G9B9E5
+// (32-bit, shared 5-bit exponent + 9-bit mantissa per channel), 2 = RGBA16F (64-bit,
+// 10-bit mantissa). R9G9B9E5 writes are an optional hardware capability exposed on D3D11
+// feature level 11.1 (the game's device), so it is checked at the first resource creation
+// and falls back to RGBA16F when unavailable.
+static float g_r11b10_format = 2.f;
+static bool g_r9g9b9e5_checked = false;
+static bool g_r11b10_format_key_existed = false;
+
+static const renodx::utils::resource::ResourceViewUpgradeMap VIEW_UPGRADES_R9G9B9E5 = {
+    {{reshade::api::resource_usage::shader_resource, reshade::api::format::r11g11b10_float}, reshade::api::format::r9g9b9e5},
+    {{reshade::api::resource_usage::unordered_access, reshade::api::format::r11g11b10_float}, reshade::api::format::r9g9b9e5},
+    {{reshade::api::resource_usage::render_target, reshade::api::format::r11g11b10_float}, reshade::api::format::r9g9b9e5},
+};
+
 static bool OnCreateSwapchainDetect(reshade::api::device_api, reshade::api::swapchain_desc&, void* hwnd) {
   const bool system_hdr_on = DetectDisplayHdrActive(hwnd);
   g_startup_sdr = !system_hdr_on;
@@ -153,13 +176,39 @@ static bool OnCreateSwapchainDetect(reshade::api::device_api, reshade::api::swap
     shader_injection.swap_chain_decoding = 0.f;              // linear (scene output is linear)
     shader_injection.sdr_output = 1.f;                       // swap-chain scaling/clamp = 1.0
   }
-  if (!g_tone_map_key_existed) {
-    g_tone_map_key_existed = true;
-    if (g_startup_sdr) {
+  if (g_tone_map_first_run) {
+    g_tone_map_first_run = false;
+    if (g_startup_sdr && !g_tone_map_key_existed) {
       renodx::utils::settings::UpdateSetting("ToneMapType", 3.f);
       reshade::log::message(reshade::log::level::info,
                             "[CS2] first launch on SDR: Tone Mapper set to RenoDRT (shadow detail); HDR defaults to Vanilla.");
     }
+    renodx::utils::settings::WriteGlobalString("SdrToneMapWired", "1");
+  }
+  if (g_r11b10_format_first_run) {
+    g_r11b10_format_first_run = false;
+    if (!g_r11b10_format_key_existed) {
+      // HDR displays get RGBA16F (10-bit mantissa), SDR fallback gets the 32-bit R9G9B9E5
+      // (9-bit mantissa) which removes the banding without increasing VRAM.
+      const float chosen = system_hdr_on ? 2.f : 1.f;
+      g_r11b10_format = chosen;
+      renodx::utils::settings::UpdateSetting("R11G11B10Format", chosen);
+      for (auto& target : renodx::mods::swapchain::swap_chain_upgrade_targets) {
+        if (target.old_format != reshade::api::format::r11g11b10_float) continue;
+        if (chosen == 1.f) {
+          target.new_format = reshade::api::format::r9g9b9e5;
+          target.view_upgrades = VIEW_UPGRADES_R9G9B9E5;
+        } else {
+          target.new_format = reshade::api::format::r16g16b16a16_float;
+          target.view_upgrades = renodx::utils::resource::VIEW_UPGRADES_RGBA16F;
+        }
+      }
+      reshade::log::message(reshade::log::level::info,
+                            chosen == 1.f
+                                ? "[CS2] first launch: R11G11B10 scene chain -> R9G9B9E5 (SDR display)."
+                                : "[CS2] first launch: R11G11B10 scene chain -> RGBA16F (HDR display).");
+    }
+    renodx::utils::settings::WriteGlobalString("R11G11B10FormatWired", "1");
   }
   reshade::log::message(reshade::log::level::info,
                         g_startup_sdr
@@ -611,6 +660,51 @@ const std::unordered_map<std::string, reshade::api::format> UPGRADE_TARGETS = {
     {"R16G16B16A16_TYPELESS", reshade::api::format::r16g16b16a16_typeless},
 };
 
+static bool OnCheckR9G9B9E5Support(reshade::api::device* device,
+                                   reshade::api::resource_desc&,
+                                   reshade::api::subresource_data*,
+                                   reshade::api::resource_usage) {
+  if (g_r9g9b9e5_checked || device == nullptr) return false;
+  g_r9g9b9e5_checked = true;
+  if (device->get_api() != reshade::api::device_api::d3d11) return false;
+  auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
+  if (native == nullptr) return false;
+  UINT support = 0;
+  const bool ok = SUCCEEDED(native->CheckFormatSupport(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, &support));
+  const UINT need = D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_BLENDABLE
+                    | D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
+  const bool supported = ok && (support & need) == need;
+  char buffer[256];
+  snprintf(buffer, sizeof(buffer),
+           "[CS2] R9G9B9E5 support=0x%X (RT=%d BLEND=%d UAV=%d MSAA=%d) supported=%d",
+           support,
+           (support & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0,
+           (support & D3D11_FORMAT_SUPPORT_BLENDABLE) != 0,
+           (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) != 0,
+           (support & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) != 0,
+           supported ? 1 : 0);
+  reshade::log::message(reshade::log::level::info, buffer);
+  if (g_r11b10_format == 1.f) {
+    // The per-device upgrade list is copied at device init (before the first swap chain),
+    // so the final format is applied here, at the first resource creation, and pushed to
+    // the device again.
+    for (auto& target : renodx::mods::swapchain::resource_upgrade_infos) {
+      if (target.old_format != reshade::api::format::r11g11b10_float) continue;
+      if (supported) {
+        target.new_format = reshade::api::format::r9g9b9e5;
+        target.view_upgrades = VIEW_UPGRADES_R9G9B9E5;
+      } else {
+        target.new_format = reshade::api::format::r16g16b16a16_float;
+        target.view_upgrades = renodx::utils::resource::VIEW_UPGRADES_RGBA16F;
+        reshade::log::message(reshade::log::level::warning,
+                              "[CS2] R9G9B9E5 is not a render target on this device - falling back to RGBA16F.");
+      }
+    }
+    renodx::utils::resource::upgrade::SetUpgradeInfos(device, renodx::mods::swapchain::resource_upgrade_infos);
+  }
+  return false;
+}
+
 void OnPresetOff() {
   //   renodx::utils::settings::UpdateSetting("toneMapType", 0.f);
   //   renodx::utils::settings::UpdateSetting("toneMapPeakNits", 203.f);
@@ -745,6 +839,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       custom_shaders[0x73F01A45u].on_drawn = [](reshade::api::command_list*) { g_scene_shader_drawn = true; };
       custom_shaders[0xDD2F76F2u].on_drawn = [](reshade::api::command_list*) { g_scene_shader_drawn = true; };
       reshade::register_event<reshade::addon_event::present>(OnHealthCheckPresent);
+      reshade::register_event<reshade::addon_event::create_resource>(OnCheckR9G9B9E5Support);
 
       if (!initialized) {
 
@@ -898,6 +993,25 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           settings.push_back(setting);
         }
 
+        {
+          auto* setting = new renodx::utils::settings::Setting{
+              .key = "R11G11B10Format",
+              .binding = &g_r11b10_format,
+              .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+              .default_value = 2.f,
+              .label = "R11G11B10 Upgrade",
+              .section = "Resource Upgrades",
+              .tooltip = "Scene-chain format in place of R11G11B10. Original keeps the 32-bit game format (banding). "
+                         "R9G9B9E5 is a 32-bit shared-exponent HDR format (9-bit mantissa, needs D3D11 feature level 11.1); "
+                         "RGBA16F is 64-bit. Applied on the next launch.",
+              .labels = {"Original (R11G11B10)", "R9G9B9E5", "RGBA16F"},
+              .is_global = true,
+              .is_visible = []() { return settings[0]->GetValue() >= 1; },
+          };
+          renodx::utils::settings::LoadSetting(renodx::utils::settings::global_name, setting);
+          settings.push_back(setting);
+        }
+
         for (const auto& [key, format] : UPGRADE_TARGETS) {
           auto* setting = new renodx::utils::settings::Setting{
               .key = "Upgrade_" + key,
@@ -927,6 +1041,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           settings.push_back(setting);
 
           auto value = setting->GetValue();
+          if (key == "R11G11B10_FLOAT") {
+            // The scene-chain format is chosen by the "R11G11B10Format" setting above.
+            value = (g_r11b10_format < 0.5f) ? 0.f : UPGRADE_TYPE_OUTPUT_SIZE;
+          }
           if (value > 0) {
             auto base_target = renodx::mods::swapchain::SwapChainUpgradeTarget{
                 .old_format = format,
@@ -945,10 +1063,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               // UAVs. The D3D11 view-cloning path cannot redirect UAV binds, so
               // cloning every R11G11B10 target turned the screen black. Use the
               // create-time upgrade instead: the resource itself is created as
-              // RGBA16F and every view (RTV / SRV / UAV) is remapped. This also
+              // R9G9B9E5 or RGBA16F and every view (RTV / SRV / UAV) is remapped. This also
               // removes the undithered 5-bit-mantissa blue quantization that shows
               // up as the sky banding (CameraColor is B10G11R11 in the game).
               base_target.use_resource_view_cloning = false;
+              if (g_r11b10_format == 1.f) {
+                base_target.new_format = reshade::api::format::r9g9b9e5;
+                base_target.view_upgrades = VIEW_UPGRADES_R9G9B9E5;
+              }
             }
             if (key == "R8G8B8A8_TYPELESS") {
               // Cities: Skylines II: only the scene LDR target (#0 RenderTexture-2D-3840x2160)
@@ -1001,6 +1123,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      reshade::unregister_event<reshade::addon_event::create_resource>(OnCheckR9G9B9E5Support);
       reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateSwapchainDetect);
       reshade::unregister_addon(h_module);
       break;
@@ -1009,9 +1132,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
 
   if (fdw_reason == DLL_PROCESS_ATTACH) {
-    float existing_tone_map = 0.f;
-    g_tone_map_key_existed = reshade::get_config_value(
-        nullptr, renodx::utils::settings::global_name.c_str(), "ToneMapType", existing_tone_map);
+    // First-run defaults are tracked with sentinel keys (like ToneMapperWired) rather than
+    // by probing the numeric setting keys: config reads at addon load were unreliable for
+    // those, which made the default re-apply on every launch.
+    g_tone_map_first_run = renodx::utils::settings::ReadGlobalString("SdrToneMapWired").empty();
+    g_tone_map_key_existed = !renodx::utils::settings::ReadGlobalString("ToneMapType").empty();
+    g_r11b10_format_first_run = renodx::utils::settings::ReadGlobalString("R11G11B10FormatWired").empty();
+    g_r11b10_format_key_existed = !renodx::utils::settings::ReadGlobalString("R11G11B10Format").empty();
     // One-time migration: "Tone Mapper" used to be a dead setting - no shader read
     // tone_map_type - and installs carry the old default RenoDRT (3) in ReShade.ini.
     // Now that the tone mapper is actually applied in the scene encode shaders,
