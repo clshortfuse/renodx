@@ -27,6 +27,11 @@
 #pragma pop_macro("__ALL_CUSTOM_SHADERS")
 
 #include "../utils/command_action.hpp"
+#include "../utils/cross_addon.hpp"
+#include "../utils/data.hpp"
+#include "../utils/dlss/streamline.hpp"
+#include "../utils/dlss/streamline_buffer_types.hpp"
+#include "../utils/dlss/streamline_v2.hpp"
 #include "../utils/pipeline.hpp"
 #include "../utils/render.hpp"
 #include "../utils/resource.hpp"
@@ -115,6 +120,22 @@ inline void ConfigureFeatures(const Features& features) {
 }
 
 // The producer owns the tagged resources until the matching SDK input retirement.
+enum class HudlessMode : std::uint8_t {
+  OFF,
+  PQ_REPLACEMENT,
+  BLOCK_TAG,
+};
+
+using GetHudlessModeCallback = HudlessMode (*)();
+using IsHudlessActiveCallback = bool (*)();
+using GetConstantsCallback = Constants (*)();
+
+struct HudlessPolicy {
+  GetHudlessModeCallback get_mode = nullptr;
+  IsHudlessActiveCallback is_active = nullptr;
+  GetConstantsCallback get_constants = nullptr;
+};
+
 struct FrameInput {
   reshade::api::device* device = nullptr;
   utils::dlss::temporal::FrameState temporal;
@@ -920,6 +941,549 @@ inline void UnregisterHudlessSourceCallback(HudlessSourceCallback callback) {
   internal::ResetHudlessTransfer();
 }
 
+// Native Streamline HUD-less PQ encoding and UIAlpha extraction policy.
+namespace internal {
+
+static constexpr size_t MAX_HUDLESS_COPY_ENTRIES = 8u;
+
+struct HudlessPqCopyEntry {
+  reshade::api::resource source = {};
+  reshade::api::resource resource = {};
+  reshade::api::resource_desc desc = {};
+  reshade::api::resource_usage state = reshade::api::resource_usage::undefined;
+  struct {
+    Constants color = {};
+    float opaque_alpha = 0.f;
+  } constants = {};
+  utils::render::RenderPass pass;
+};
+
+struct UiAlphaCopyEntry {
+  reshade::api::resource source = {};
+  reshade::api::resource resource = {};
+  reshade::api::resource_desc desc = {};
+  reshade::api::resource_usage state = reshade::api::resource_usage::undefined;
+  utils::render::RenderPass pass;
+};
+
+struct __declspec(uuid("c3d7f2a8-6b14-4e95-8a2c-91f0b3e7d451")) HudlessPolicyDeviceData {
+  std::shared_mutex mutex;
+  utils::cross_addon::vector<HudlessPqCopyEntry> hudless_pq_copies;
+  size_t hudless_pq_copy_cursor = 0u;
+  utils::cross_addon::vector<UiAlphaCopyEntry> ui_alpha_copies;
+  size_t ui_alpha_copy_cursor = 0u;
+};
+
+struct HudlessPolicyState {
+  std::shared_mutex mutex;
+  HudlessPolicy policy = {};
+  bool attached = false;
+  bool owns_streamline_attach = false;
+  bool has_requested_dlssg_options = false;
+  sl::ViewportHandle requested_dlssg_viewport = {};
+  sl::DLSSGOptions requested_dlssg_options = {};
+  std::atomic_uint32_t dlssg_reapply_step = 0u;
+};
+
+static HudlessPolicyState hudless_policy_state;
+
+static HudlessPolicyDeviceData* GetOrCreateHudlessDeviceData(reshade::api::device* device) {
+  if (device == nullptr) return nullptr;
+  auto* data = utils::data::Get<HudlessPolicyDeviceData>(device);
+  if (data != nullptr) return data;
+  data = utils::platform::CreateSharedObject<HudlessPolicyDeviceData>();
+  if (data == nullptr) return nullptr;
+  data->hudless_pq_copies.reserve(MAX_HUDLESS_COPY_ENTRIES);
+  data->ui_alpha_copies.reserve(MAX_HUDLESS_COPY_ENTRIES);
+  device->set_private_data(
+      reinterpret_cast<const uint8_t*>(&__uuidof(HudlessPolicyDeviceData)),
+      reinterpret_cast<uintptr_t>(data));
+  return data;
+}
+
+static void ResetHudlessPqEntry(reshade::api::device* device, HudlessPqCopyEntry* entry) {
+  if (device == nullptr || entry == nullptr) return;
+  entry->pass.DestroyAll(device);
+  if (entry->resource.handle != 0u) {
+    device->destroy_resource(entry->resource);
+  }
+  *entry = {};
+}
+
+static void ResetUiAlphaCopyEntry(reshade::api::device* device, UiAlphaCopyEntry* entry) {
+  if (device == nullptr || entry == nullptr) return;
+  entry->pass.DestroyAll(device);
+  if (entry->resource.handle != 0u) {
+    device->destroy_resource(entry->resource);
+  }
+  *entry = {};
+}
+
+static HudlessMode GetActiveHudlessMode() {
+  HudlessPolicy policy;
+  {
+    const std::shared_lock lock(hudless_policy_state.mutex);
+    policy = hudless_policy_state.policy;
+  }
+  if (policy.get_mode == nullptr) return HudlessMode::OFF;
+  if (policy.is_active != nullptr && !policy.is_active()) return HudlessMode::OFF;
+  return policy.get_mode();
+}
+
+static bool ShouldExtractUiAlphaTag() {
+  if (GetActiveHudlessMode() != HudlessMode::PQ_REPLACEMENT) return false;
+  const auto version = utils::dlss::streamline::GetStreamlineVersionInfo();
+  if (!version.known
+      || version.source != static_cast<uint32_t>(utils::dlss::streamline::StreamlineVersionSource::FeatureVersion)) {
+    return false;
+  }
+  return version.major > 2u || (version.major == 2u && version.minor >= 13u);
+}
+
+static utils::dlss::streamline::v2::ResourceTagAction OnHudlessTagOverride(
+    const sl::ViewportHandle&,
+    const utils::dlss::streamline::v2::ResourceTagInfo& tag,
+    reshade::api::command_list* cmd_list,
+    utils::dlss::streamline::v2::ResourceTagReplacement* replacement) {
+  using Action = utils::dlss::streamline::v2::ResourceTagAction;
+  if (replacement == nullptr) return Action::KEEP;
+
+  const auto matches_desc = [](const reshade::api::resource_desc& lhs, const reshade::api::resource_desc& rhs) {
+    return lhs.type == rhs.type
+           && lhs.texture.width == rhs.texture.width
+           && lhs.texture.height == rhs.texture.height
+           && lhs.texture.depth_or_layers == rhs.texture.depth_or_layers
+           && lhs.texture.levels == rhs.texture.levels
+           && lhs.texture.format == rhs.texture.format
+           && lhs.texture.samples == rhs.texture.samples
+           && lhs.heap == rhs.heap
+           && lhs.usage == rhs.usage
+           && lhs.flags == rhs.flags;
+  };
+
+  if (tag.type == sl::kBufferTypeUIColorAndAlpha) {
+    if (!ShouldExtractUiAlphaTag()) return Action::KEEP;
+    const auto source = tag.tagged_resource.resource;
+    // Null resource clears must rewrite the tag type without substituting a live resource.
+    if (source.handle == 0u) {
+      replacement->type = sl::kBufferTypeUIAlpha;
+      return Action::REPLACE;
+    }
+    if (cmd_list == nullptr) return Action::KEEP;
+    auto* device = cmd_list->get_device();
+    if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return Action::KEEP;
+    auto* native_command_list = reinterpret_cast<ID3D12CommandList*>(static_cast<uintptr_t>(cmd_list->get_native()));
+    if (native_command_list == nullptr) return Action::KEEP;
+    const auto list_type = native_command_list->GetType();
+    if (list_type != D3D12_COMMAND_LIST_TYPE_DIRECT && list_type != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+      return Action::KEEP;
+    }
+    const auto source_state = tag.tagged_resource.state;
+    const auto source_desc = utils::resource::GetResourceDesc(device, source);
+    if (source_desc.type != reshade::api::resource_type::texture_2d
+        || source_desc.texture.width == 0u
+        || source_desc.texture.height == 0u
+        || source_desc.texture.samples != 1u
+        || (static_cast<uint32_t>(source_desc.usage)
+            & static_cast<uint32_t>(reshade::api::resource_usage::shader_resource)) == 0u
+        || source_state == reshade::api::resource_usage::undefined) {
+      return Action::KEEP;
+    }
+    auto* data = GetOrCreateHudlessDeviceData(device);
+    if (data == nullptr) return Action::KEEP;
+
+    const std::unique_lock lock(data->mutex);
+    UiAlphaCopyEntry* entry = nullptr;
+    for (auto& candidate : data->ui_alpha_copies) {
+      if (candidate.source.handle == 0u && candidate.resource.handle == 0u) {
+        entry = &candidate;
+        break;
+      }
+    }
+    if (entry == nullptr) {
+      if (data->ui_alpha_copies.size() < MAX_HUDLESS_COPY_ENTRIES) {
+        entry = &data->ui_alpha_copies.emplace_back();
+      } else {
+        const size_t count = data->ui_alpha_copies.size();
+        const size_t slot = data->ui_alpha_copy_cursor % count;
+        entry = &data->ui_alpha_copies[slot];
+        data->ui_alpha_copy_cursor = (slot + 1u) % count;
+      }
+    }
+
+    auto target_desc = source_desc;
+    target_desc.texture.format = reshade::api::format::r8_unorm;
+    target_desc.heap = reshade::api::memory_heap::gpu_only;
+    target_desc.usage = reshade::api::resource_usage::unordered_access
+                        | reshade::api::resource_usage::shader_resource;
+    target_desc.flags = reshade::api::resource_flags::none;
+    if (entry->resource.handle == 0u
+        || entry->source.handle != source.handle
+        || !matches_desc(entry->desc, target_desc)) {
+      ResetUiAlphaCopyEntry(device, entry);
+      entry->source = source;
+      entry->desc = target_desc;
+      if (!device->create_resource(
+              entry->desc,
+              nullptr,
+              reshade::api::resource_usage::shader_resource,
+              &entry->resource)) {
+        utils::log::e("mods::streamline: UI alpha texture creation failed for source=", source.handle);
+        assert(false && "UI alpha texture creation failed");
+        *entry = {};
+        return Action::KEEP;
+      }
+      entry->state = reshade::api::resource_usage::shader_resource;
+    }
+
+    const auto source_format = reshade::api::format_to_default_typed(source_desc.texture.format, 0);
+    auto& pass = entry->pass;
+    const bool resources_changed = pass.shader_resource_slots.resources.size() != 1u
+                                   || pass.shader_resource_slots.resources[0].handle != source.handle
+                                   || pass.unordered_access_slots.resources.size() != 1u
+                                   || pass.unordered_access_slots.resources[0].handle != entry->resource.handle;
+    const bool formats_changed = pass.shader_resource_slots.view_descs.size() != 1u
+                                 || pass.shader_resource_slots.view_descs[0].format != source_format
+                                 || pass.unordered_access_slots.view_descs.size() != 1u
+                                 || pass.unordered_access_slots.view_descs[0].format != reshade::api::format::r8_unorm;
+    if (resources_changed || formats_changed) {
+      pass.DestroyAll(device);
+      pass = {};
+      pass.shader_resource_slots.resources = {source};
+      pass.shader_resource_slots.view_descs = {
+          reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d, source_format, 0u, 1u, 0u, 1u)};
+      pass.unordered_access_slots.resources = {entry->resource};
+      pass.unordered_access_slots.view_descs = {
+          reshade::api::resource_view_desc(
+              reshade::api::resource_view_type::texture_2d,
+              reshade::api::format::r8_unorm,
+              0u, 1u, 0u, 1u)};
+      pass.pipeline_subobjects.compute_shader = __streamline_ui_alpha_extract;
+      pass.dispatch_group_counts = {
+          (source_desc.texture.width + 7u) / 8u,
+          (source_desc.texture.height + 7u) / 8u,
+          1u,
+      };
+      pass.revert_state_after_render = true;
+    }
+
+    const bool source_needs_barrier =
+        (static_cast<uint32_t>(source_state)
+         & static_cast<uint32_t>(reshade::api::resource_usage::shader_resource_non_pixel)) == 0u;
+    const reshade::api::resource source_resources[1] = {source};
+    const reshade::api::resource_usage source_before_states[1] = {source_state};
+    const reshade::api::resource_usage source_during_states[1] = {reshade::api::resource_usage::shader_resource_non_pixel};
+    const reshade::api::resource replacement_resources[1] = {entry->resource};
+    const reshade::api::resource_usage replacement_before_states[1] = {entry->state};
+    const reshade::api::resource_usage replacement_during_states[1] = {reshade::api::resource_usage::unordered_access};
+    const reshade::api::resource_usage replacement_after_states[1] = {reshade::api::resource_usage::shader_resource};
+
+    if (source_needs_barrier) {
+      cmd_list->barrier(1u, source_resources, source_before_states, source_during_states);
+    }
+    cmd_list->barrier(1u, replacement_resources, replacement_before_states, replacement_during_states);
+    const bool rendered = pass.Render(cmd_list);
+    cmd_list->barrier(1u, replacement_resources, replacement_during_states, replacement_after_states);
+    entry->state = reshade::api::resource_usage::shader_resource;
+    if (source_needs_barrier) {
+      cmd_list->barrier(1u, source_resources, source_during_states, source_before_states);
+    }
+
+    if (!rendered) {
+      utils::log::e("mods::streamline: UI alpha extraction failed for source=", source.handle);
+      assert(rendered && "UI alpha extraction render failed");
+      return Action::KEEP;
+    }
+
+    replacement->resource = entry->resource;
+    replacement->desc = entry->desc;
+    replacement->state = reshade::api::resource_usage::shader_resource;
+    replacement->type = sl::kBufferTypeUIAlpha;
+    return Action::REPLACE;
+  }
+
+  if (tag.type != sl::kBufferTypeHUDLessColor) return Action::KEEP;
+
+  const auto mode = GetActiveHudlessMode();
+  if (mode == HudlessMode::BLOCK_TAG) return Action::DROP;
+  if (mode != HudlessMode::PQ_REPLACEMENT) return Action::KEEP;
+
+  const auto source = tag.tagged_resource.resource;
+  if (cmd_list == nullptr || source.handle == 0u) return Action::KEEP;
+  auto* device = cmd_list->get_device();
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return Action::KEEP;
+  auto* native_command_list = reinterpret_cast<ID3D12CommandList*>(static_cast<uintptr_t>(cmd_list->get_native()));
+  if (native_command_list == nullptr || native_command_list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    return Action::KEEP;
+  }
+  const auto source_state = tag.tagged_resource.state;
+  const auto source_desc = utils::resource::GetResourceDesc(device, source);
+  if (source_desc.type != reshade::api::resource_type::texture_2d
+      || source_desc.texture.width == 0u
+      || source_desc.texture.height == 0u
+      || source_desc.texture.samples != 1u
+      || (static_cast<uint32_t>(source_desc.usage)
+          & static_cast<uint32_t>(reshade::api::resource_usage::shader_resource)) == 0u
+      || source_state == reshade::api::resource_usage::undefined) {
+    return Action::KEEP;
+  }
+
+  GetConstantsCallback get_constants = nullptr;
+  {
+    const std::shared_lock lock(hudless_policy_state.mutex);
+    get_constants = hudless_policy_state.policy.get_constants;
+  }
+  if (get_constants == nullptr) return Action::KEEP;
+
+  auto* data = GetOrCreateHudlessDeviceData(device);
+  if (data == nullptr) return Action::KEEP;
+
+  const std::unique_lock lock(data->mutex);
+  HudlessPqCopyEntry* entry = nullptr;
+  for (auto& candidate : data->hudless_pq_copies) {
+    if (candidate.source.handle == 0u && candidate.resource.handle == 0u) {
+      entry = &candidate;
+      break;
+    }
+  }
+  if (entry == nullptr) {
+    if (data->hudless_pq_copies.size() < MAX_HUDLESS_COPY_ENTRIES) {
+      entry = &data->hudless_pq_copies.emplace_back();
+    } else {
+      const size_t count = data->hudless_pq_copies.size();
+      const size_t slot = data->hudless_pq_copy_cursor % count;
+      entry = &data->hudless_pq_copies[slot];
+      data->hudless_pq_copy_cursor = (slot + 1u) % count;
+    }
+  }
+
+  auto target_desc = source_desc;
+  target_desc.texture.format = reshade::api::format::r10g10b10a2_unorm;
+  target_desc.heap = reshade::api::memory_heap::gpu_only;
+  target_desc.usage = reshade::api::resource_usage::render_target
+                      | reshade::api::resource_usage::shader_resource;
+  target_desc.flags = reshade::api::resource_flags::none;
+  if (entry->resource.handle == 0u
+      || entry->source.handle != source.handle
+      || !matches_desc(entry->desc, target_desc)) {
+    ResetHudlessPqEntry(device, entry);
+    entry->source = source;
+    entry->desc = target_desc;
+    if (!device->create_resource(
+            entry->desc,
+            nullptr,
+            reshade::api::resource_usage::shader_resource,
+            &entry->resource)) {
+      utils::log::e("mods::streamline: HUD-less PQ texture creation failed for source=", source.handle);
+      assert(false && "HUD-less PQ texture creation failed");
+      *entry = {};
+      return Action::KEEP;
+    }
+    entry->state = reshade::api::resource_usage::shader_resource;
+  }
+
+  const auto source_format = reshade::api::format_to_default_typed(source_desc.texture.format, 0);
+  const auto target_format = reshade::api::format_to_default_typed(entry->desc.texture.format, 0);
+  auto& pass = entry->pass;
+  const bool resources_changed = pass.render_target_slots.resources.size() != 1u
+                                 || pass.render_target_slots.resources[0].handle != entry->resource.handle
+                                 || pass.shader_resource_slots.resources.size() != 1u
+                                 || pass.shader_resource_slots.resources[0].handle != source.handle;
+  const bool formats_changed = pass.render_target_slots.view_descs.size() != 1u
+                               || pass.render_target_slots.view_descs[0].format != target_format
+                               || pass.shader_resource_slots.view_descs.size() != 1u
+                               || pass.shader_resource_slots.view_descs[0].format != source_format;
+  if (resources_changed || formats_changed) {
+    pass.DestroyAll(device);
+    pass = {};
+    pass.render_target_slots.resources = {entry->resource};
+    pass.render_target_slots.view_descs = {
+        reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d, target_format, 0u, 1u, 0u, 1u)};
+    pass.shader_resource_slots.resources = {source};
+    pass.shader_resource_slots.view_descs = {
+        reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d, source_format, 0u, 1u, 0u, 1u)};
+  }
+
+  static_assert(sizeof(entry->constants) == 17 * sizeof(float));
+  entry->constants = {.color = get_constants(), .opaque_alpha = 0.f};
+  pass.pipeline_subobjects.vertex_shader = __streamline_fullscreen_triangle_vertex_shader;
+  pass.pipeline_subobjects.pixel_shader = __streamline_hudless_encode_pq_pixel_shader;
+  pass.pipeline_subobjects.compute_shader = {};
+  pass.push_constants[utils::render::ConstantBuffersSlots{13u, 50u}] = std::span<const float>(
+      reinterpret_cast<const float*>(&entry->constants),
+      sizeof(entry->constants) / sizeof(float));
+  pass.revert_state_after_render = true;
+  pass.use_render_pass = false;
+
+  const bool source_needs_barrier = source_state != reshade::api::resource_usage::shader_resource;
+  const reshade::api::resource source_resources[1] = {source};
+  const reshade::api::resource_usage source_before_states[1] = {source_state};
+  const reshade::api::resource_usage source_during_states[1] = {reshade::api::resource_usage::shader_resource};
+  const reshade::api::resource replacement_resources[1] = {entry->resource};
+  const reshade::api::resource_usage replacement_before_states[1] = {entry->state};
+  const reshade::api::resource_usage replacement_during_states[1] = {reshade::api::resource_usage::render_target};
+  const reshade::api::resource_usage replacement_after_states[1] = {reshade::api::resource_usage::shader_resource};
+
+  if (source_needs_barrier) {
+    cmd_list->barrier(1u, source_resources, source_before_states, source_during_states);
+  }
+  cmd_list->barrier(1u, replacement_resources, replacement_before_states, replacement_during_states);
+  const bool rendered = pass.Render(cmd_list);
+  cmd_list->barrier(1u, replacement_resources, replacement_during_states, replacement_after_states);
+  entry->state = reshade::api::resource_usage::shader_resource;
+  if (source_needs_barrier) {
+    cmd_list->barrier(1u, source_resources, source_during_states, source_before_states);
+  }
+
+  if (!rendered) {
+    utils::log::e("mods::streamline: HUD-less PQ conversion failed for source=", source.handle);
+    assert(rendered && "HUD-less PQ conversion render failed");
+    return Action::KEEP;
+  }
+
+  replacement->resource = entry->resource;
+  replacement->desc = entry->desc;
+  replacement->state = reshade::api::resource_usage::shader_resource;
+  return Action::REPLACE;
+}
+
+static void OnHudlessDLSSGOptions(const sl::ViewportHandle&, sl::DLSSGOptions& options) {
+  const auto mode = GetActiveHudlessMode();
+  if (mode == HudlessMode::PQ_REPLACEMENT) {
+    options.hudLessBufferFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (ShouldExtractUiAlphaTag()) {
+      options.uiBufferFormat = DXGI_FORMAT_UNKNOWN;
+    }
+  } else if (mode == HudlessMode::BLOCK_TAG) {
+    options.hudLessBufferFormat = DXGI_FORMAT_UNKNOWN;
+  }
+}
+
+static void OnHudlessDLSSGOptionsResult(
+    const sl::ViewportHandle& viewport,
+    const sl::DLSSGOptions& requested_options,
+    const sl::DLSSGOptions&,
+    sl::Result) {
+  const std::unique_lock lock(hudless_policy_state.mutex);
+  hudless_policy_state.has_requested_dlssg_options = true;
+  hudless_policy_state.requested_dlssg_viewport = viewport;
+  hudless_policy_state.requested_dlssg_options = requested_options;
+}
+
+static void OnHudlessPresent(
+    reshade::api::command_queue*,
+    reshade::api::swapchain*,
+    const reshade::api::rect*,
+    const reshade::api::rect*,
+    uint32_t,
+    const reshade::api::rect*) {
+  const auto reapply_step = hudless_policy_state.dlssg_reapply_step.load(std::memory_order_relaxed);
+  if (reapply_step == 0u) return;
+
+  sl::ViewportHandle viewport{};
+  sl::DLSSGOptions requested_options{};
+  {
+    const std::shared_lock lock(hudless_policy_state.mutex);
+    if (!hudless_policy_state.has_requested_dlssg_options) {
+      hudless_policy_state.dlssg_reapply_step.store(0u, std::memory_order_relaxed);
+      return;
+    }
+    viewport = hudless_policy_state.requested_dlssg_viewport;
+    requested_options = hudless_policy_state.requested_dlssg_options;
+  }
+  const bool force_off = (reapply_step == 1u);
+  auto applied_options = requested_options;
+  OnHudlessDLSSGOptions(viewport, applied_options);
+  if (force_off) {
+    applied_options.mode = sl::DLSSGMode::eOff;
+  }
+  const auto result = utils::dlss::streamline::v2::InvokeDLSSGSetOptions(viewport, applied_options);
+  const bool replayed = (result == sl::Result::eOk);
+  auto expected_step = reapply_step;
+  hudless_policy_state.dlssg_reapply_step.compare_exchange_strong(
+      expected_step,
+      (replayed && force_off ? 2u : 0u),
+      std::memory_order_relaxed);
+}
+
+static void OnInitHudlessDevice(reshade::api::device* device) {
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
+  GetOrCreateHudlessDeviceData(device);
+}
+
+static void OnDestroyHudlessDevice(reshade::api::device* device) {
+  if (device == nullptr) return;
+  auto* data = utils::data::Get<HudlessPolicyDeviceData>(device);
+  if (data == nullptr) return;
+  {
+    const std::unique_lock lock(data->mutex);
+    for (auto& entry : data->ui_alpha_copies) {
+      ResetUiAlphaCopyEntry(device, &entry);
+    }
+    for (auto& entry : data->hudless_pq_copies) {
+      ResetHudlessPqEntry(device, &entry);
+    }
+  }
+  device->set_private_data(reinterpret_cast<const uint8_t*>(&__uuidof(HudlessPolicyDeviceData)), 0);
+  utils::platform::DeleteSharedObject(data);
+}
+
+static void OnDestroyHudlessResource(reshade::api::device* device, reshade::api::resource resource) {
+  if (device == nullptr || resource.handle == 0u) return;
+  auto* data = utils::data::Get<HudlessPolicyDeviceData>(device);
+  if (data == nullptr) return;
+  const std::unique_lock lock(data->mutex);
+  for (auto& entry : data->ui_alpha_copies) {
+    if (entry.resource.handle == resource.handle) {
+      entry.pass.DestroyAll(device);
+      entry = {};
+      continue;
+    }
+    if (entry.source.handle == resource.handle
+        || (!entry.pass.shader_resource_slots.resources.empty()
+            && entry.pass.shader_resource_slots.resources[0].handle == resource.handle)) {
+      ResetUiAlphaCopyEntry(device, &entry);
+    }
+  }
+  for (auto& entry : data->hudless_pq_copies) {
+    if (entry.resource.handle == resource.handle) {
+      entry.pass.DestroyAll(device);
+      entry = {};
+      continue;
+    }
+    if (entry.source.handle == resource.handle
+        || (!entry.pass.shader_resource_slots.resources.empty()
+            && entry.pass.shader_resource_slots.resources[0].handle == resource.handle)) {
+      ResetHudlessPqEntry(device, &entry);
+    }
+  }
+}
+
+}  // namespace internal
+
+inline void RegisterHudlessPolicy(const HudlessPolicy& policy) {
+  const std::unique_lock lock(internal::hudless_policy_state.mutex);
+  assert(!internal::hudless_policy_state.attached && "Register HUD-less policy before Streamline attach");
+  assert(policy.get_mode != nullptr && "HUD-less policy requires get_mode");
+  assert(policy.get_constants != nullptr && "HUD-less policy requires get_constants");
+  internal::hudless_policy_state.policy = policy;
+}
+
+inline void UnregisterHudlessPolicy(const HudlessPolicy& policy) {
+  const std::unique_lock lock(internal::hudless_policy_state.mutex);
+  assert(!internal::hudless_policy_state.attached && "Unregister HUD-less policy after Streamline detach");
+  if (internal::hudless_policy_state.policy.get_mode == policy.get_mode
+      && internal::hudless_policy_state.policy.is_active == policy.is_active
+      && internal::hudless_policy_state.policy.get_constants == policy.get_constants) {
+    internal::hudless_policy_state.policy = {};
+  }
+}
+
+inline void QueueDLSSGOptionsRestart() {
+  if (!internal::hudless_policy_state.attached) return;
+  internal::hudless_policy_state.dlssg_reapply_step.store(1u, std::memory_order_relaxed);
+}
+
 inline void Use(DWORD reason, const Config& config = {}) {
   auto& active = internal::frame_generation_config;
   auto& handler = swapchain::v2::swapchain_handler;
@@ -953,6 +1517,70 @@ inline void Use(DWORD reason, const Config& config = {}) {
     frame.last_submitted_index.reset();
     frame.hudless = {};
     frame.submitted = false;
+  }
+
+  auto& policy_state = internal::hudless_policy_state;
+  if (reason == DLL_PROCESS_ATTACH) {
+    bool should_attach = false;
+    {
+      const std::unique_lock lock(policy_state.mutex);
+      should_attach = !policy_state.attached && policy_state.policy.get_mode != nullptr;
+      if (should_attach) policy_state.attached = true;
+    }
+    if (should_attach) {
+      utils::state::use_snapshot = true;
+      utils::state::Use(DLL_PROCESS_ATTACH);
+      bool owns_attach = false;
+      if (!utils::dlss::streamline::internal::attached) {
+        owns_attach = utils::dlss::streamline::Use(DLL_PROCESS_ATTACH, {
+            .load_missing_modules = false,
+            .wrap_outer_swapchains = swapchain::v2::use_streamline,
+            .use_resource_tag_hooks = true,
+            .use_dlssg_feature_hooks = true,
+            .retry_after_reshade_device_init = true,
+        });
+      }
+      {
+        const std::unique_lock lock(policy_state.mutex);
+        policy_state.owns_streamline_attach = owns_attach;
+      }
+      utils::dlss::streamline::v2::override_tag = internal::OnHudlessTagOverride;
+      utils::dlss::streamline::v2::override_dlssg_set_options = internal::OnHudlessDLSSGOptions;
+      utils::dlss::streamline::v2::observe_dlssg_set_options_result = internal::OnHudlessDLSSGOptionsResult;
+      utils::dlss::streamline::v2::NotifyCallbackDemandChanged();
+      reshade::register_event<reshade::addon_event::init_device>(internal::OnInitHudlessDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(internal::OnDestroyHudlessDevice);
+      reshade::register_event<reshade::addon_event::destroy_resource>(internal::OnDestroyHudlessResource);
+      reshade::register_event<reshade::addon_event::present>(internal::OnHudlessPresent);
+    }
+  } else if (reason == DLL_PROCESS_DETACH) {
+    bool should_detach = false;
+    bool owns_attach = false;
+    {
+      const std::unique_lock lock(policy_state.mutex);
+      should_detach = policy_state.attached;
+      owns_attach = policy_state.owns_streamline_attach;
+      policy_state.attached = false;
+      policy_state.owns_streamline_attach = false;
+      policy_state.has_requested_dlssg_options = false;
+      policy_state.requested_dlssg_viewport = {};
+      policy_state.requested_dlssg_options = {};
+    }
+    if (should_detach) {
+      policy_state.dlssg_reapply_step.store(0u, std::memory_order_relaxed);
+      reshade::unregister_event<reshade::addon_event::present>(internal::OnHudlessPresent);
+      reshade::unregister_event<reshade::addon_event::destroy_resource>(internal::OnDestroyHudlessResource);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(internal::OnDestroyHudlessDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(internal::OnInitHudlessDevice);
+      utils::dlss::streamline::v2::override_tag = nullptr;
+      utils::dlss::streamline::v2::override_dlssg_set_options = nullptr;
+      utils::dlss::streamline::v2::observe_dlssg_set_options_result = nullptr;
+      utils::dlss::streamline::v2::NotifyCallbackDemandChanged();
+      if (owns_attach) {
+        utils::dlss::streamline::Use(DLL_PROCESS_DETACH);
+      }
+      utils::state::Use(DLL_PROCESS_DETACH);
+    }
   }
 }
 
