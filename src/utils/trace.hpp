@@ -18,6 +18,7 @@
 #include "./hash.hpp"
 #include "./cross_addon.hpp"
 #include "./pipeline_layout.hpp"
+#include "./platform.hpp"
 #include "./resource.hpp"
 #include "./shader.hpp"
 
@@ -100,11 +101,11 @@ std::optional<std::string> GetDebugName(reshade::api::device_api device_api, T o
 }
 
 namespace internal {
-struct __declspec(uuid("3b70b2b2-52dc-4637-bd45-c1171c4c322e")) DeviceData {
+struct __declspec(uuid("3dd04201-f1ac-4673-b6b0-fa50615c1013")) DeviceData {
   // <resource.handle, resource_view.handle>
 
   std::unordered_map<uint64_t, std::string> resource_names;
-  std::shared_mutex mutex;
+  platform::SharedMutex mutex;
   reshade::api::device_api device_api;
 };
 
@@ -1907,7 +1908,6 @@ static void OnPresent(
 }  // namespace internal
 
 static void Use(DWORD fdw_reason) {
-  renodx::utils::descriptor::trace_descriptor_tables = true;
   renodx::utils::descriptor::Use(fdw_reason);
   renodx::utils::shader::Use(fdw_reason);
   renodx::utils::resource::Use(fdw_reason);

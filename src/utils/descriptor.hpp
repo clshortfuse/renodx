@@ -9,9 +9,12 @@
 #include <d3d12.h>
 #include <dxgi.h>
 #include <dxgi1_6.h>
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cstring>
 #include <cstdio>
+#include <type_traits>
 
 #include <shared_mutex>
 #include <span>
@@ -23,7 +26,9 @@
 
 #include "./cross_addon.hpp"
 #include "./data.hpp"
+#include "./flagged_bits.hpp"
 #include "./hash.hpp"
+#include "./platform.hpp"
 #if defined(DEBUG_LEVEL_1) || defined(DEBUG_LEVEL_2)
 #include "./format.hpp"
 #endif
@@ -31,15 +36,18 @@
 namespace renodx::utils::descriptor {
 
 static std::atomic_bool trace_descriptor_tables = false;
+// Set before Use(DLL_PROCESS_ATTACH); enabled consumers share event ownership.
+static bool trace_heap_views = false;
 
 struct AllocatedLayoutDescriptorTables {
   reshade::api::device* device = nullptr;
   cross_addon::vector<reshade::api::descriptor_table> tables;
 };
 
-struct __declspec(uuid("9c947e94-c631-4baf-b0e8-044d2cdf7426")) SharedData {
+struct __declspec(uuid("d87c0053-516e-478a-8bb5-d1369a4c6c9f")) SharedData {
   bool trace_descriptor_tables = false;
-  cross_addon::parallel_node_hash_map<uint64_t, AllocatedLayoutDescriptorTables, std::shared_mutex>
+  bool trace_heap_views = false;
+  cross_addon::parallel_node_hash_map<uint64_t, AllocatedLayoutDescriptorTables, platform::SharedMutex>
       allocated_descriptor_tables_by_layout;
 };
 
@@ -74,12 +82,18 @@ struct DescriptorHeapSlot {
   }
 };
 
-struct __declspec(uuid("018fa2c9-7a8b-76dc-bc84-87c53574223f")) DeviceData {
+struct __declspec(uuid("2e3d6192-cbbb-464f-b70f-644767a2514c")) DeviceData {
   // <descriptor_table.handle[index], <resourceView.handle>>
   std::unordered_map<std::pair<uint64_t, uint32_t>, reshade::api::descriptor_table_update, hash::HashPair> table_descriptor_resource_views;
-  std::unordered_map<uint64_t, std::vector<DescriptorHeapSlot>> heaps;
+  // Key: descriptor_heap.handle. Vector index: absolute descriptor slot in that heap.
+  cross_addon::unordered_map<uint64_t, cross_addon::vector<DescriptorHeapSlot>> heaps;
+  // Key: descriptor_heap.handle. Slot i uses block i / 64, bit i % 64.
+  // Set bits identify view descriptors, including null views. The mutex keeps
+  // membership coherent with heaps, which owns the only descriptor payload.
+  cross_addon::unordered_map<uint64_t, cross_addon::vector<FlaggedBits<64u>>> heap_view_slots;
+  cross_addon::unordered_map<uint64_t, uint64_t> heap_view_versions;
 
-  std::shared_mutex mutex;
+  platform::SharedMutex mutex;
 };
 
 static bool TryGetDescriptorHeapOffset(
@@ -172,15 +186,20 @@ static bool OnUpdateDescriptorTables(
     uint32_t count,
     const reshade::api::descriptor_table_update* updates) {
   if (count == 0u) return false;
-  if (!shared.data->trace_descriptor_tables) return false;
+  if (!shared.data->trace_descriptor_tables && !shared.data->trace_heap_views) return false;
   assert(device != nullptr);
 
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return false;
   const std::unique_lock lock(data->mutex);
+  const bool track_views = shared.data->trace_heap_views;
+  uint64_t cached_heap_handle = 0u;
+  cross_addon::vector<DescriptorHeapSlot>* cached_heap_data = nullptr;
+  cross_addon::vector<FlaggedBits<64u>>* cached_view_slots = nullptr;
 
   for (uint32_t i = 0; i < count; ++i) {
     const auto& update = updates[i];
+    if (update.count == 0u) continue;
 
 #ifdef DEBUG_LEVEL_2
     {
@@ -210,7 +229,17 @@ static bool OnUpdateDescriptorTables(
     }
 #endif
 
-    auto& heap_data = data->heaps[heap.handle];
+    if (heap.handle != cached_heap_handle || cached_heap_data == nullptr) {
+      cached_heap_handle = heap.handle;
+      cached_heap_data = &data->heaps[heap.handle];
+      if (track_views) {
+        ++data->heap_view_versions[heap.handle];
+        cached_view_slots = &data->heap_view_slots[heap.handle];
+      } else {
+        cached_view_slots = nullptr;
+      }
+    }
+    auto& heap_data = *cached_heap_data;
 
     auto total_size = offset + update.count;
     if (total_size > heap_data.size()) {
@@ -225,55 +254,120 @@ static bool OnUpdateDescriptorTables(
       heap_data.resize(total_size);
     }
 
-    for (uint32_t k = 0; k < update.count; ++k) {
-      auto& descriptor = heap_data[offset + k];
-      descriptor.type = update.type;
-      descriptor.resource_view = {0};
-
-#ifdef DEBUG_LEVEL_2
-
-      std::stringstream s;
-      s << "utils::descriptor::OnUpdateDescriptorTables(Log heap: ";
-      s << PRINT_PTR(heap.handle);
-      s << "[" << offset + k << "]: ";
-#endif
-
-      switch (update.type) {
-        case reshade::api::descriptor_type::sampler:
-#ifdef DEBUG_LEVEL_2
-          s << PRINT_PTR(static_cast<const reshade::api::sampler*>(update.descriptors)[k].handle);
-#endif
-          break;
-        case reshade::api::descriptor_type::sampler_with_resource_view:
-          descriptor.resource_view = static_cast<const reshade::api::sampler_with_resource_view*>(update.descriptors)[k].view;
-#ifdef DEBUG_LEVEL_2
-          s << PRINT_PTR(static_cast<const reshade::api::sampler_with_resource_view*>(update.descriptors)[k].view.handle);
-#endif
-          break;
-        case reshade::api::descriptor_type::texture_shader_resource_view:
-        case reshade::api::descriptor_type::texture_unordered_access_view:
-        case reshade::api::descriptor_type::buffer_shader_resource_view:
-        case reshade::api::descriptor_type::buffer_unordered_access_view:
-        case reshade::api::descriptor_type::acceleration_structure:
-          descriptor.resource_view = static_cast<const reshade::api::resource_view*>(update.descriptors)[k];
-#ifdef DEBUG_LEVEL_2
-          s << PRINT_PTR(static_cast<const reshade::api::resource_view*>(update.descriptors)[k].handle);
-#endif
-          break;
-        case reshade::api::descriptor_type::constant_buffer:
-        case reshade::api::descriptor_type::shader_storage_buffer:
-          descriptor.buffer_range = static_cast<const reshade::api::buffer_range*>(update.descriptors)[k];
-#ifdef DEBUG_LEVEL_2
-          s << PRINT_PTR(static_cast<const reshade::api::buffer_range*>(update.descriptors)[k].buffer.handle);
-#endif
-          break;
-        default:
-          break;
+    if (track_views) {
+      auto& view_slots = *cached_view_slots;
+      const std::size_t required_blocks = (heap_data.size() / 64u) + (heap_data.size() % 64u != 0u ? 1u : 0u);
+      if (view_slots.size() < required_blocks) {
+        view_slots.resize(required_blocks);
       }
+      const bool has_view = DescriptorHeapSlot::HasResourceViewType(update.type);
+      if (update.count == 1u) {
+        if (has_view) {
+          view_slots[offset / 64u].set(offset % 64u);
+        } else {
+          view_slots[offset / 64u].reset(offset % 64u);
+        }
+      } else {
+        std::size_t first = offset;
+        std::size_t remaining = update.count;
+        while (remaining != 0u) {
+          const auto take = std::min(remaining, 64u - (first % 64u));
+          view_slots[first / 64u].bits(first % 64u, take).fill(has_view);
+          first += take;
+          remaining -= take;
+        }
+      }
+    }
+    auto* dst_slots = heap_data.data() + offset;
+    switch (update.type) {
+      case reshade::api::descriptor_type::sampler: {
 #ifdef DEBUG_LEVEL_2
-      s << " (" << update.type << ")";
-      reshade::log::message(reshade::log::level::debug, s.str().c_str());
+        const auto* descriptors = static_cast<const reshade::api::sampler*>(update.descriptors);
 #endif
+        for (uint32_t k = 0; k < update.count; ++k) {
+          dst_slots[k].type = update.type;
+          dst_slots[k].resource_view = {0};
+#ifdef DEBUG_LEVEL_2
+          std::stringstream s;
+          s << "utils::descriptor::OnUpdateDescriptorTables(Log heap: "
+            << PRINT_PTR(heap.handle)
+            << "[" << offset + k << "]: "
+            << PRINT_PTR(descriptors[k].handle)
+            << " (" << update.type << ")";
+          reshade::log::message(reshade::log::level::debug, s.str().c_str());
+#endif
+        }
+        break;
+      }
+      case reshade::api::descriptor_type::sampler_with_resource_view: {
+        const auto* descriptors = static_cast<const reshade::api::sampler_with_resource_view*>(update.descriptors);
+        for (uint32_t k = 0; k < update.count; ++k) {
+          dst_slots[k].type = update.type;
+          dst_slots[k].resource_view = descriptors[k].view;
+#ifdef DEBUG_LEVEL_2
+          std::stringstream s;
+          s << "utils::descriptor::OnUpdateDescriptorTables(Log heap: "
+            << PRINT_PTR(heap.handle)
+            << "[" << offset + k << "]: "
+            << PRINT_PTR(descriptors[k].view.handle)
+            << " (" << update.type << ")";
+          reshade::log::message(reshade::log::level::debug, s.str().c_str());
+#endif
+        }
+        break;
+      }
+      case reshade::api::descriptor_type::texture_shader_resource_view:
+      case reshade::api::descriptor_type::texture_unordered_access_view:
+      case reshade::api::descriptor_type::buffer_shader_resource_view:
+      case reshade::api::descriptor_type::buffer_unordered_access_view:
+      case reshade::api::descriptor_type::acceleration_structure: {
+        const auto* descriptors = static_cast<const reshade::api::resource_view*>(update.descriptors);
+        for (uint32_t k = 0; k < update.count; ++k) {
+          dst_slots[k].type = update.type;
+          dst_slots[k].resource_view = descriptors[k];
+#ifdef DEBUG_LEVEL_2
+          std::stringstream s;
+          s << "utils::descriptor::OnUpdateDescriptorTables(Log heap: "
+            << PRINT_PTR(heap.handle)
+            << "[" << offset + k << "]: "
+            << PRINT_PTR(descriptors[k].handle)
+            << " (" << update.type << ")";
+          reshade::log::message(reshade::log::level::debug, s.str().c_str());
+#endif
+        }
+        break;
+      }
+      case reshade::api::descriptor_type::constant_buffer:
+      case reshade::api::descriptor_type::shader_storage_buffer: {
+        const auto* descriptors = static_cast<const reshade::api::buffer_range*>(update.descriptors);
+        for (uint32_t k = 0; k < update.count; ++k) {
+          dst_slots[k].type = update.type;
+          dst_slots[k].buffer_range = descriptors[k];
+#ifdef DEBUG_LEVEL_2
+          std::stringstream s;
+          s << "utils::descriptor::OnUpdateDescriptorTables(Log heap: "
+            << PRINT_PTR(heap.handle)
+            << "[" << offset + k << "]: "
+            << PRINT_PTR(descriptors[k].buffer.handle)
+            << " (" << update.type << ")";
+          reshade::log::message(reshade::log::level::debug, s.str().c_str());
+#endif
+        }
+        break;
+      }
+      default:
+        for (uint32_t k = 0; k < update.count; ++k) {
+          dst_slots[k].type = update.type;
+          dst_slots[k].resource_view = {0};
+#ifdef DEBUG_LEVEL_2
+          std::stringstream s;
+          s << "utils::descriptor::OnUpdateDescriptorTables(Log heap: "
+            << PRINT_PTR(heap.handle)
+            << "[" << offset + k << "]:  (" << update.type << ")";
+          reshade::log::message(reshade::log::level::debug, s.str().c_str());
+#endif
+        }
+        break;
     }
   }
   return false;
@@ -284,14 +378,23 @@ static bool OnCopyDescriptorTables(
     uint32_t count,
     const reshade::api::descriptor_table_copy* copies) {
   if (count == 0u) return false;
-  if (!shared.data->trace_descriptor_tables) return false;
+  if (!shared.data->trace_descriptor_tables && !shared.data->trace_heap_views) return false;
   assert(device != nullptr);
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return false;
   const std::unique_lock lock(data->mutex);
+  const bool track_views = shared.data->trace_heap_views;
+  uint64_t cached_src_handle = 0u;
+  cross_addon::vector<DescriptorHeapSlot>* cached_src_pool = nullptr;
+  cross_addon::vector<FlaggedBits<64u>>* cached_src_view_slots = nullptr;
+  bool cached_src_view_slots_looked_up = false;
+  uint64_t cached_dst_handle = 0u;
+  cross_addon::vector<DescriptorHeapSlot>* cached_dst_pool = nullptr;
+  cross_addon::vector<FlaggedBits<64u>>* cached_dst_view_slots = nullptr;
 
   for (uint32_t i = 0; i < count; ++i) {
     const reshade::api::descriptor_table_copy& copy = copies[i];
+    if (copy.count == 0u) continue;
 
 #ifdef DEBUG_LEVEL_2
     {
@@ -337,8 +440,29 @@ static bool OnCopyDescriptorTables(
     reshade::log::message(reshade::log::level::debug, s.str().c_str());
 #endif
 
-    auto& src_pool_data = data->heaps[src_heap.handle];
-    auto& dst_pool_data = data->heaps[dst_heap.handle];
+    if (src_heap.handle != cached_src_handle || cached_src_pool == nullptr) {
+      cached_src_handle = src_heap.handle;
+      cached_src_view_slots = nullptr;
+      cached_src_view_slots_looked_up = false;
+      if (src_heap.handle == cached_dst_handle && cached_dst_pool != nullptr) {
+        cached_src_pool = cached_dst_pool;
+      } else {
+        const auto src_it = data->heaps.find(src_heap.handle);
+        if (src_it == data->heaps.end()) {
+          cached_src_pool = nullptr;
+#ifdef DEBUG_LEVEL_1
+          std::stringstream s;
+          s << "utils::descriptor::OnCopyDescriptorTables(Source Heap ";
+          s << static_cast<uintptr_t>(src_heap.handle);
+          s << " not tracked)";
+          reshade::log::message(reshade::log::level::warning, s.str().c_str());
+#endif
+          continue;
+        }
+        cached_src_pool = &src_it->second;
+      }
+    }
+    auto& src_pool_data = *cached_src_pool;
 
     auto min_source_size = src_offset + copy.count;
     if (min_source_size > src_pool_data.size()) {
@@ -353,6 +477,25 @@ static bool OnCopyDescriptorTables(
       continue;
     }
 
+    if (dst_heap.handle != cached_dst_handle || cached_dst_pool == nullptr) {
+      cached_dst_handle = dst_heap.handle;
+      cached_dst_pool = (dst_heap.handle == cached_src_handle)
+                            ? cached_src_pool
+                            : &data->heaps[dst_heap.handle];
+      if (track_views) {
+        ++data->heap_view_versions[dst_heap.handle];
+        const auto [dst_view_it, dst_view_inserted] = data->heap_view_slots.try_emplace(dst_heap.handle);
+        cached_dst_view_slots = &dst_view_it->second;
+        if (cached_src_handle == dst_heap.handle) {
+          cached_src_view_slots = dst_view_inserted ? nullptr : cached_dst_view_slots;
+          cached_src_view_slots_looked_up = true;
+        }
+      } else {
+        cached_dst_view_slots = nullptr;
+      }
+    }
+    auto& dst_pool_data = *cached_dst_pool;
+
     auto total_size = dst_offset + copy.count;
     if (total_size > dst_pool_data.size()) {
 #ifdef DEBUG_LEVEL_2
@@ -366,8 +509,71 @@ static bool OnCopyDescriptorTables(
       dst_pool_data.resize(total_size);
     }
 
-    for (uint32_t k = 0; k < copy.count; ++k) {
-      dst_pool_data[dst_offset + k] = src_pool_data[src_offset + k];
+    if (track_views) {
+      const std::size_t required_blocks = (dst_pool_data.size() / 64u) + (dst_pool_data.size() % 64u != 0u ? 1u : 0u);
+      if (cached_dst_view_slots->size() < required_blocks) {
+        cached_dst_view_slots->resize(required_blocks);
+      }
+    }
+
+    static_assert(std::is_trivially_copyable_v<DescriptorHeapSlot>);
+    if (copy.count == 1u) {
+      dst_pool_data[dst_offset] = src_pool_data[src_offset];
+      if (track_views) {
+        if (DescriptorHeapSlot::HasResourceViewType(dst_pool_data[dst_offset].type)) {
+          (*cached_dst_view_slots)[dst_offset / 64u].set(dst_offset % 64u);
+        } else {
+          (*cached_dst_view_slots)[dst_offset / 64u].reset(dst_offset % 64u);
+        }
+      }
+      continue;
+    }
+
+    std::memmove(dst_pool_data.data() + dst_offset, src_pool_data.data() + src_offset,
+                 sizeof(DescriptorHeapSlot) * copy.count);
+    if (track_views) {
+      auto& view_slots = *cached_dst_view_slots;
+      if (!cached_src_view_slots_looked_up) {
+        const auto source_it = data->heap_view_slots.find(src_heap.handle);
+        cached_src_view_slots = source_it != data->heap_view_slots.end() ? &source_it->second : nullptr;
+        cached_src_view_slots_looked_up = true;
+      }
+      const std::size_t required_source_blocks =
+          (min_source_size / 64u) + (min_source_size % 64u != 0u ? 1u : 0u);
+      if (cached_src_view_slots == nullptr
+          || cached_src_view_slots->size() < required_source_blocks) {
+        for (uint32_t k = 0; k < copy.count; ++k) {
+          const std::size_t slot_index = dst_offset + k;
+          if (DescriptorHeapSlot::HasResourceViewType(dst_pool_data[slot_index].type)) {
+            view_slots[slot_index / 64u].set(slot_index % 64u);
+          } else {
+            view_slots[slot_index / 64u].reset(slot_index % 64u);
+          }
+        }
+      } else {
+        const auto& source_slots = *cached_src_view_slots;
+        const bool backwards = src_heap.handle == dst_heap.handle && dst_offset > src_offset;
+        std::size_t remaining = copy.count;
+        while (remaining != 0u) {
+          const std::size_t position = (backwards ? remaining : copy.count - remaining);
+          const std::size_t source_position = src_offset + position;
+          const std::size_t destination_position = dst_offset + position;
+          const auto source_available = (backwards ? ((source_position - 1u) % 64u) + 1u : 64u - (source_position % 64u));
+          const auto destination_available = (backwards ? ((destination_position - 1u) % 64u) + 1u : 64u - (destination_position % 64u));
+          const auto take = std::min(remaining, std::min(source_available, destination_available));
+          const auto source_first = (backwards ? source_position - take : source_position);
+          const auto destination_first = (backwards ? destination_position - take : destination_position);
+          // A local word snapshot also handles copies within the same bit block.
+          const auto source_block = source_slots[source_first / 64u];
+          if (take == 64u) {
+            view_slots[destination_first / 64u] = source_block;
+          } else {
+            view_slots[destination_first / 64u].bits(destination_first % 64u, take)
+                .copy_from(source_block.bits(source_first % 64u, take));
+          }
+          remaining -= take;
+        }
+      }
     }
   }
   return false;
@@ -547,14 +753,15 @@ static void Use(DWORD fdw_reason) {
     case DLL_PROCESS_ATTACH:
       if (shared.RegisterModule([](SharedData& data) {
             data.trace_descriptor_tables = data.trace_descriptor_tables || trace_descriptor_tables;
+            data.trace_heap_views = data.trace_heap_views || trace_heap_views;
           })) {
         reshade::log::message(reshade::log::level::info, "DescriptorTableUtil attached.");
       }
       shared.RegisterEvent<reshade::addon_event::init_device>(OnInitDevice);
       shared.RegisterEvent<reshade::addon_event::destroy_device>(OnDestroyDevice);
       shared.RegisterEvent<reshade::addon_event::destroy_pipeline_layout>(OnDestroyPipelineLayout);
-      shared.RegisterEvent<reshade::addon_event::update_descriptor_tables>(OnUpdateDescriptorTables, trace_descriptor_tables);
-      shared.RegisterEvent<reshade::addon_event::copy_descriptor_tables>(OnCopyDescriptorTables, trace_descriptor_tables);
+      shared.RegisterEvent<reshade::addon_event::update_descriptor_tables>(OnUpdateDescriptorTables, trace_descriptor_tables || trace_heap_views);
+      shared.RegisterEvent<reshade::addon_event::copy_descriptor_tables>(OnCopyDescriptorTables, trace_descriptor_tables || trace_heap_views);
 
       break;
     case DLL_PROCESS_DETACH:
