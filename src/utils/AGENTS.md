@@ -12,7 +12,10 @@ Scope: shared C++ utilities in `src/utils/`, including ReShade wrappers, resourc
 ## C++ readability
 
 - Follow the root C++ readability rules instead of restating them here.
-- Before finalizing shared utility API changes, check whether the helper, callback, or wrapper is a real API boundary used by more than one caller.
+- Apply `docs/CXX_STYLE.md`'s public-API preservation rule before its private
+  helper reuse rules. Public utility APIs and their compatibility overloads are
+  not folding candidates based on repository caller counts; external consumers
+  may not be visible in this workspace.
 
 ## ReShade and shared state
 

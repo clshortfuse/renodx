@@ -6,6 +6,19 @@
 
 #if 0
 
+// Required modern shared.h setup (before #include "../../shaders/renodx.hlsl").
+// Without RENODX_RENO_DRT_TONE_MAP_METHOD, draw.hlsl/reno_drt.hlsl default to legacy DANIELE (0.f).
+#define RENODX_TONE_MAP_TYPE                 shader_injection.tone_map_type
+#define RENODX_PEAK_WHITE_NITS               shader_injection.peak_white_nits
+#define RENODX_DIFFUSE_WHITE_NITS            shader_injection.diffuse_white_nits
+#define RENODX_GRAPHICS_WHITE_NITS           shader_injection.graphics_white_nits
+#define RENODX_RENO_DRT_TONE_MAP_METHOD      renodx::tonemap::renodrt::config::tone_map_method::NEUTWO
+#define RENODX_TONE_MAP_CLAMP_PEAK           -1.f
+#define RENODX_TONE_MAP_HUE_CORRECTION       0.f
+#define RENODX_SWAP_CHAIN_OUTPUT_PRESET      shader_injection.swap_chain_output_preset
+#define RENODX_GAMMA_CORRECTION              ((shader_injection.swap_chain_output_preset == 0.f) ? 0.f : shader_injection.gamma_correction)
+#define RENODX_SWAP_CHAIN_GAMMA_CORRECTION   RENODX_GAMMA_CORRECTION
+
 // Pattern 1: graded path with an engineered neutral/reference baseline.
 // Do not set neutral_sdr to saturate(untonemapped). Raw hard clip of the HDR
 // source destroys hue/saturation and is not a valid recommendation. Use a

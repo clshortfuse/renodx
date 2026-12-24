@@ -16,12 +16,14 @@ Default RenoDX mod behavior should be neutral: preserve the vanilla/original SDR
 
 | Skill | Use when | Handoff boundary |
 |---|---|---|
-| `setup-game-mod-dev` | Starting or resuming a game mod, setting up DevKit, configuring build targets, linking into a game folder, or creating baseline verification. | Hand off to `swapchain-resource-analysis` for resource/output proof and to `handle-sdr-tonemap-lut` for proven shader math. |
+| `review-code` | Reviewing code or completing C++ changes; auditing DRY, readability, helper callers, failure paths, lifecycle, and style compliance. | Owns review evidence; use the PR/domain skill for domain checks and `graphics-runtime-testing` for behavioral proof. |
+| `setup-game-mod-dev` | Starting or resuming a game mod, selecting minimal scaffold capabilities instead of copying generic wholesale, installing ReShade, setting up DevKit, or creating baseline verification. | Owns the scaffold capability inventory used by PR review; hand off to `swapchain-resource-analysis` for resource/output proof and to `handle-sdr-tonemap-lut` for proven shader math. |
 | `swapchain-resource-analysis` | Tracing final output, swapchain formats, render resources, `SwapChainPass`, proxy resources, SDR/HDR toggles, or proving whether scene HDR data still exists. | Hand off to `setup-game-mod-dev` for addon wiring/builds and to `handle-sdr-tonemap-lut` after the shader-side target signal is proven. |
 | `handle-sdr-tonemap-lut` | Editing shader-side tonemap, hard clip, LUT/color grade, RenoDRT, vanilla/0 `ToneMapPass`, Preset Off vanilla reset, PsychoV, gamut compression, hue/saturation clip emulation, or HDR bridge logic after upstream signals are known. | Hand off to `swapchain-resource-analysis` if the target pass/resource or source signal is not proven. |
 | `analysis-graphing` | Creating dark-theme plots, curve comparisons, hue sweeps, gamut comparisons, LUT statistics, or image diagnostic panels. | Hand off to `hdr-test-pattern-generation` for source pattern generation and to `bt2020-png-generation` for final HDR PNG output. |
 | `hdr-test-pattern-generation` | Generating deterministic SDR/HDR ramps, charts, sweeps, color bars, checkerboards, gamut stress images, or validation sources. | Hand off to `analysis-graphing` for plotting results and to `bt2020-png-generation` for PQ PNG encoding/signaling. |
 | `bt2020-png-generation` | Producing or validating BT.2020/BT.2100 PQ PNGs, cICP chunks, ICC/cicpTag behavior, or HDR PNG artifacts from analysis data. | Hand off to `hdr-test-pattern-generation` for synthetic sources and to `analysis-graphing` for plots. |
+| `graphics-runtime-testing` | Creating or reviewing proper E2E graphics regression tests with real D3D9, D3D10, D3D11, D3D12, OpenGL, or Vulkan applications, ReShade callbacks, GPU readback, and backend stress coverage. | Hand off to game-specific manual validation only after deterministic native API coverage passes. |
 
 ## Maintenance notes
 
