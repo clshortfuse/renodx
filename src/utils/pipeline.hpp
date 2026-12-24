@@ -289,6 +289,8 @@ static reshade::api::pipeline_subobject* ClonePipelineSubObjects(const reshade::
   std::memcpy(new_subobjects, subobjects, sizeof(reshade::api::pipeline_subobject) * subobject_count);
   for (uint32_t i = 0; i < subobject_count; ++i) {
     const auto& subobject = subobjects[i];
+    // Vulkan can report a shader stage subobject with no shader_desc. The memcpy above already copied the nullptr.
+    if (subobject.data == nullptr) continue;
 #ifdef DEBUG_LEVEL_2
     {
       std::stringstream s;
