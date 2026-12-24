@@ -197,17 +197,16 @@ RemedyAgXCurveParameters GetRemedyAgXCurveParameters(RemedyAgXParameters params)
   return curve;
 }
 
+// extended_linear is the SDR curve's linear-light tangent past the pivot, without a shoulder.
 #define APPLY_REMEDY_AGX_CURVE_GENERATOR(T)                                                                        \
-  void ApplyRemedyAgXCurve(                                                                                        \
-      T color, RemedyAgXCurveParameters params, out T sdr_gamma, out T sdr_linear, out T extended_linear) {        \
-    const float output_power = params.tone_scale.parameters.output_power;                                          \
-                                                                                                                   \
+  void ApplyRemedyAgXCurve(T color, RemedyAgXCurveParameters params, out T sdr_linear, out T extended_linear) {    \
     const T safe_color = max(color, params.tone_scale.minimum_linear);                                             \
     const T ev = log2(safe_color / params.tone_scale.parameters.input_mid_gray);                                   \
     const T log_color = max((ev - params.tone_scale.parameters.min_ev) * params.tone_scale.inverse_ev_range, 0.f); \
                                                                                                                    \
-    sdr_gamma = ApplyRemedyAgXToneScaleSigmoid(log_color, params.tone_scale);                                      \
-    sdr_linear = pow(max(sdr_gamma, 0.f), output_power);                                                           \
+    sdr_linear = pow(                                                                                              \
+        max(ApplyRemedyAgXToneScaleSigmoid(log_color, params.tone_scale), 0.f),                                    \
+        params.tone_scale.parameters.output_power);                                                                \
                                                                                                                    \
     extended_linear = select(                                                                                      \
         color > params.input_pivot_linear,                                                                         \
@@ -220,52 +219,52 @@ APPLY_REMEDY_AGX_CURVE_GENERATOR(float3)
 
 #undef APPLY_REMEDY_AGX_CURVE_GENERATOR
 
-// Harmonic mean (power mean p = -1) between the finite AgX response and its
-// linear-light tangent extension. Inputs and output remain linear-light.
+// Harmonic blend of the SDR curve toward its tangent. The SDR curve's departure from the tangent is weighted by how
+// far its shoulder has engaged, (tangent - sdr) / (tangent - pivot), and scaled by shoulder_removal, which is solved
+// so the white clip lands on peak. With no tuned constants, the result:
+// - equals the SDR curve at and below the pivot and matches its curvature there, so it is as continuous as the
+//   original and smooth above the pivot;
+// - is concave in linear light while shoulder_removal <= 1, the brightest concave blend; brighter peaks bend up;
+// - compresses below the SDR curve for peaks under its value at the white clip (shoulder_removal < 0);
+// - clips to peak past the white clip.
 struct RemedyAgXBlendParameters {
-  float sdr_weight;
-  float extended_weight;
+  float shoulder_removal;
+  float output_pivot_linear;
+  float inverse_peak;
   uint valid;
 };
 
-RemedyAgXBlendParameters CreateRemedyAgXBlendParameters(
-    RemedyAgXCurveParameters params,
-    float hdr_ratio,
-    float white_clip = REMEDY_AGX_WHITE_CLIP) {
+RemedyAgXBlendParameters CreateRemedyAgXBlendParameters(RemedyAgXCurveParameters params, float hdr_ratio) {
   RemedyAgXBlendParameters blend;
-  blend.sdr_weight = 1.f;
-  blend.extended_weight = 0.f;
+  blend.shoulder_removal = 0.f;
+  blend.output_pivot_linear = params.output_pivot_linear;
+  blend.inverse_peak = 1.f / hdr_ratio;
   blend.valid = 0u;
 
-  float clip_sdr_gamma;
-  float clip_sdr_linear;
-  float clip_extended_linear;
-  ApplyRemedyAgXCurve(white_clip, params, clip_sdr_gamma, clip_sdr_linear, clip_extended_linear);
+  float clip_sdr;
+  float clip_tangent;
+  ApplyRemedyAgXCurve(REMEDY_AGX_WHITE_CLIP, params, clip_sdr, clip_tangent);
 
-  if (!(clip_sdr_linear > 0.f) || !(clip_extended_linear > 0.f) || !(hdr_ratio > 0.f)
-      || clip_sdr_linear == clip_extended_linear) {
-    return blend;
-  }
+  if (!(clip_sdr > 0.f) || !(clip_tangent > clip_sdr) || !(hdr_ratio > 0.f)) return blend;
 
-  // Solve signed harmonic-mean weights so white_clip maps exactly to hdr_ratio.
-  const float weight_denominator = hdr_ratio * (clip_extended_linear - clip_sdr_linear);
-  blend.sdr_weight = clip_sdr_linear * (clip_extended_linear - hdr_ratio) / weight_denominator;
-  blend.extended_weight = clip_extended_linear * (hdr_ratio - clip_sdr_linear) / weight_denominator;
+  // Solves 1 / peak = 1 / sdr - shoulder_removal * departure at the white clip.
+  const float clip_shortfall = clip_tangent - clip_sdr;
+  blend.shoulder_removal = (1.f - clip_sdr * blend.inverse_peak) * clip_tangent
+                           * (clip_tangent - params.output_pivot_linear) / (clip_shortfall * clip_shortfall);
   blend.valid = 1u;
   return blend;
 }
 
-float3 ApplyRemedyAgXBlend(float3 sdr, float3 extended, RemedyAgXBlendParameters blend) {
+float3 ApplyRemedyAgXBlend(float3 sdr, float3 tangent, RemedyAgXBlendParameters blend) {
   if (blend.valid == 0u) return sdr;
 
-  const bool3 sdr_is_lower = sdr <= extended;
-  const float3 lower = min(sdr, extended);
-  const float3 upper = max(sdr, extended);
-  const float3 lower_weight = select(sdr_is_lower, blend.sdr_weight.xxx, blend.extended_weight.xxx);
-  const float3 upper_weight = select(sdr_is_lower, blend.extended_weight.xxx, blend.sdr_weight.xxx);
-  const float3 denominator = lower_weight + upper_weight * (lower / upper);
-
-  return lower / denominator;
+  // 1 / blended = numerator / denominator. max() clips at peak, including past the pole that removals above 1 put
+  // beyond the white clip.
+  const float3 rise = tangent - blend.output_pivot_linear;
+  const float3 shortfall = tangent - sdr;
+  const float3 denominator = sdr * tangent * rise;
+  const float3 numerator = tangent * rise - blend.shoulder_removal * shortfall * shortfall;
+  return select(rise > 0.f, denominator / max(numerator, denominator * blend.inverse_peak), sdr);
 }
 
 float3 ApplyRenoDXVanillaPlusToneMap(float3 untonemapped, RemedyAgXParameters params) {
@@ -286,10 +285,9 @@ float3 ApplyRenoDXVanillaPlusToneMap(float3 untonemapped, RemedyAgXParameters pa
       RENODX_TONE_MAP_HIGHLIGHTS,
       RENODX_TONE_MAP_SHADOWS);
 
-  float3 sdr_gamma;
   float3 sdr_linear;
   float3 extended_linear;
-  ApplyRemedyAgXCurve(color, curve_params, sdr_gamma, sdr_linear, extended_linear);
+  ApplyRemedyAgXCurve(color, curve_params, sdr_linear, extended_linear);
 
   color = ApplyRemedyAgXBlend(sdr_linear, extended_linear, CreateRemedyAgXBlendParameters(curve_params, params.hdr_ratio));
 
@@ -336,10 +334,9 @@ float3 ApplyRenoDXCustomizedToneMap(float3 untonemapped, RemedyAgXParameters par
   const RemedyAgXCurveParameters curve_params = GetRemedyAgXCurveParameters(params);
   const RemedyAgXBlendParameters blend_params = CreateRemedyAgXBlendParameters(curve_params, params.hdr_ratio);
 
-  float3 sdr_gamma;
   float3 sdr_linear;
   float3 extended_linear;
-  ApplyRemedyAgXCurve(color, curve_params, sdr_gamma, sdr_linear, extended_linear);
+  ApplyRemedyAgXCurve(color, curve_params, sdr_linear, extended_linear);
 
   color = ApplyRemedyAgXBlend(sdr_linear, extended_linear, blend_params);
 
@@ -395,10 +392,9 @@ float3 ApplyRenoDXPsychoVToneMap(float3 untonemapped, RemedyAgXCurveParameters p
 
   const float3 normalized_graded_lms = graded_input_lms / d65_lms;
 
-  float3 sdr_gamma;
   float3 sdr_linear;
   float3 extended_linear;
-  ApplyRemedyAgXCurve(abs(normalized_graded_lms), params, sdr_gamma, sdr_linear, extended_linear);
+  ApplyRemedyAgXCurve(abs(normalized_graded_lms), params, sdr_linear, extended_linear);
 
   // Tangent is the pre-shoulder response; the shared white-clip blend is the shoulder response.
   const float3 graded_lms = extended_linear * d65_lms;
