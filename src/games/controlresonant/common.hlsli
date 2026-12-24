@@ -24,8 +24,8 @@ float3 ClampBT2020ToLMS(float3 color) {
 
 // Custom working gamut enclosing BT.2020, as each primary's hue angle in degrees and reach,
 // both measured from D65 in CIE xy.
-static const float3 CUSTOM_PRIMARIES_ANGLE = float3(-12.f, 102.99f, -121.1672f);
-static const float3 CUSTOM_PRIMARIES_REACH = float3(0.453698f, 0.606510f, 0.353036f);
+static const float3 CUSTOM_PRIMARIES_ANGLE = float3(-5.f, 102.99f, -121.1672f);
+static const float3 CUSTOM_PRIMARIES_REACH = float3(0.401289f, 0.606510f, 0.353036f);
 
 #ifdef __SLANG__
 [__readNone]
