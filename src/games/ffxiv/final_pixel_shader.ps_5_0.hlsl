@@ -14,16 +14,6 @@ void main(
         color = saturate(color);
     }
 
-    // linearize
-    color.rgb = sign(color.rgb) * pow(abs(color.rgb), 2.2f);
-    color.a = saturate(color.a);
-
-    if (injectedData.swapChainOutputPreset == renodx::draw::SWAP_CHAIN_OUTPUT_PRESET_HDR10) {
-        color.rgb = renodx::draw::SwapChainPass(color.rgb, texcoord.xy);
-    } else {
-        // Preserve the original linear scRGB presentation path.
-        color.rgb *= injectedData.toneMapUINits / 80.f;
-    }
-
+    color.rgb = renodx::draw::SwapChainPass(color.rgb, texcoord.xy);
     output.rgba = color;
 }

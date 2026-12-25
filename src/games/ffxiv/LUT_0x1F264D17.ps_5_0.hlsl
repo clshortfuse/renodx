@@ -103,7 +103,7 @@ void main(
   filterForDarkColor.g = dot(cFilterForDark._m10_m11_m12_m13, preFilterForDarkColor.rgba);
   filterForDarkColor.b = dot(cFilterForDark._m20_m21_m22_m23, preFilterForDarkColor.rgba);
   outputColor.rgb = lerp(someColor.rgb, filterForDarkColor.rgb, filterForDarkIntensity);
-  //outputColor.rgba = lerp(inputColor.rgba, outputColor.rgba , cLutParam.zzzz); //added with 7.2
+  outputColor.rgba = lerp(inputColor.rgba, outputColor.rgba , cLutParam.zzzz); //added with 7.2
 
   outputColor.rgb = injectedData.toneMapType == 0 ? saturate(outputColor.rgb) : max(outputColor.rgb, 0);
   outputColor.a = saturate(outputColor.a);

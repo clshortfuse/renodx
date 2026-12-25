@@ -35,12 +35,9 @@ bool copy_on_replace(reshade::api::command_list* cmd_list) {
 
 namespace {
 
-renodx::utils::settings::Setting* output_mode_setting = nullptr;
-float active_output_mode = 0.f;
-
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x27EBC404),
-    CustomShaderEntry(0x1F264D17), //new LUT permutation, added with 7.2
+    CustomShaderEntry(0x1F264D17),  // new LUT permutation, added with 7.2
     CustomShaderEntryCallback(0xF8F57F0A, &saturate_on_replace),
     CustomShaderEntry(0x85E777EF),
     CustomShaderEntry(0xFE5B6B3E),  // BloomPass1 vs
@@ -52,25 +49,54 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntryCallback(0xB0CE42B9, &copy_on_replace),  // Copy
     CustomShaderEntry(0xF6E81A1B)};                           // FullscreenGammaCorrection
 
+float output_mode = 1.f;
+
+renodx::utils::settings::Setting* output_mode_setting = nullptr;
+renodx::utils::settings::Setting* tone_map_peak_nits_setting = nullptr;
+renodx::utils::settings::Setting* tone_map_game_nits_setting = nullptr;
+renodx::utils::settings::Setting* tone_map_ui_nits_setting = nullptr;
+
+reshade::api::swapchain* tracked_swapchain = nullptr;
+std::optional<reshade::api::color_space> next_color_space = std::nullopt;
+
+void HandleOutputModeChange() {
+  float output_mode = output_mode_setting->GetValue();
+  bool is_10bit = renodx::mods::swapchain::target_format == reshade::api::format::r10g10b10a2_unorm;
+  if (output_mode == 0.f) {
+    if (is_10bit) {
+      next_color_space = reshade::api::color_space::srgb_nonlinear;
+      shader_injection.swapChainOutputPreset = 0.f;
+      shader_injection.toneMapPeakNits = 1.f;
+      shader_injection.toneMapGameNits = 1.f;
+      shader_injection.toneMapUINits = 1.f;
+    } else {
+      shader_injection.swapChainOutputPreset = 2.f;
+      shader_injection.toneMapPeakNits = 80.f;
+      shader_injection.toneMapGameNits = 80.f;
+      shader_injection.toneMapUINits = 80.f;
+    }
+  } else {
+    if (is_10bit) {
+      next_color_space = reshade::api::color_space::hdr10_st2084;
+    }
+    shader_injection.swapChainOutputPreset = 1.f;
+    shader_injection.toneMapPeakNits = tone_map_peak_nits_setting->GetValue();
+    shader_injection.toneMapGameNits = tone_map_game_nits_setting->GetValue();
+    shader_injection.toneMapUINits = tone_map_ui_nits_setting->GetValue();
+  }
+}
+
+bool IsHDREnabled() { return shader_injection.swapChainOutputPreset == 1.f; }
+
 renodx::utils::settings::Settings settings = {
     output_mode_setting = new renodx::utils::settings::Setting{
         .key = "outputMode",
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
         .can_reset = false,
-        .label = "Presentation Output",
-        .section = "Tone Mapping",
-        .tooltip = "Selects the presentation format used after restarting the game.",
-        .labels = {"scRGB (FP16)", "HDR10 (10-bit PQ)"},
-        .parse = [](float value) { return value >= 0.5f ? 1.f : 0.f; },
-    },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "Restart the game to apply the presentation output change.",
-        .section = "Tone Mapping",
-        .tint = 0xFF5F5F,
-        .is_visible = []() { return output_mode_setting->GetValue() != active_output_mode; },
-        .is_sticky = true,
+        .label = "Output Mode",
+        .labels = {"SDR", "HDR"},
+        .on_change_value = [](float previous, float current) { HandleOutputModeChange(); },
     },
     new renodx::utils::settings::Setting{
         .key = "toneMapType",
@@ -84,7 +110,7 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Vanilla", "None", "DICE"},
         .parse = [](float value) { return std::fmin(std::fmax(value, 0.f), 2.f); },
     },
-    new renodx::utils::settings::Setting{
+    tone_map_peak_nits_setting = new renodx::utils::settings::Setting{
         .key = "toneMapPeakNits",
         .binding = &shader_injection.toneMapPeakNits,
         .default_value = 1000.f,
@@ -94,9 +120,14 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the value of peak white in nits",
         .min = 48.f,
         .max = 4000.f,
-        .is_enabled = []() { return shader_injection.toneMapType > 0; },
+        .is_enabled = &IsHDREnabled,
+        .parse = [](float value) {
+          return (output_mode_setting->GetValue() == 0.f)
+                     ? 203.f
+                     : value;
+        },
     },
-    new renodx::utils::settings::Setting{
+    tone_map_game_nits_setting = new renodx::utils::settings::Setting{
         .key = "toneMapGameNits",
         .binding = &shader_injection.toneMapGameNits,
         .default_value = 203.f,
@@ -105,8 +136,14 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the value of 100% white in nits",
         .min = 48.f,
         .max = 500.f,
+        .is_enabled = &IsHDREnabled,
+        .parse = [](float value) {
+          return (output_mode_setting->GetValue() == 0.f)
+                     ? 203.f
+                     : value;
+        },
     },
-    new renodx::utils::settings::Setting{
+    tone_map_ui_nits_setting = new renodx::utils::settings::Setting{
         .key = "toneMapUINits",
         .binding = &shader_injection.toneMapUINits,
         .default_value = 203.f,
@@ -115,6 +152,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the brightness of UI and HUD elements in nits",
         .min = 48.f,
         .max = 500.f,
+        .is_enabled = &IsHDREnabled,
     },
     new renodx::utils::settings::Setting{
         .key = "diceShoulderStart",
@@ -247,6 +285,11 @@ renodx::utils::settings::Settings settings = {
         .section = "About",
     },
     new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .label = "For XIVLauncher users: For the Dalamud UI to render correctly, set ReShade handling mode in the Experimental tab in Dalamud settings to Do not Handle.",
+        .section = "About",
+    },
+    new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
         .label = "HDR Den Discord",
         .section = "About",
@@ -311,193 +354,33 @@ void OnPresetOff() {
 extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Final Fantasy XIV Online";
 
-struct __declspec(uuid("1228220F-364A-46A2-BB29-1CCE591A018A")) DeviceData {
-  reshade::api::effect_runtime* main_runtime = nullptr;
-  std::atomic_bool rendered_effects = false;
-  std::vector<reshade::api::resource_view> swapchain_rtvs;
-  reshade::api::pipeline final_pipeline = {};
-  reshade::api::resource final_texture = {};
-  reshade::api::resource_view final_texture_view = {};
-  reshade::api::sampler final_texture_sampler = {};
-  reshade::api::pipeline_layout final_layout = {};
-};
+void UpdateDisplaySettings(reshade::api::swapchain* swapchain = tracked_swapchain) {
+  if (swapchain == nullptr) return;
+  auto display_info = renodx::utils::swapchain::GetDisplayInfo(swapchain);
 
-constexpr reshade::api::pipeline_layout PIPELINE_LAYOUT{0};
+  bool use_sdr = !display_info.hdr_supported || !display_info.hdr_enabled;
 
-void OnInitDevice(reshade::api::device* device) {
-  auto* data = device->create_private_data<DeviceData>();
-
-  // create pipeline
-  {
-    std::vector<reshade::api::pipeline_subobject> subobjects;
-
-    reshade::api::shader_desc vs_desc = {};
-    vs_desc.code = __final_vertex_shader.data();
-    vs_desc.code_size = __final_vertex_shader.size();
-    subobjects.push_back({reshade::api::pipeline_subobject_type::vertex_shader, 1, &vs_desc});
-
-    reshade::api::shader_desc ps_desc = {};
-    ps_desc.code = __final_pixel_shader.data();
-    ps_desc.code_size = __final_pixel_shader.size();
-    subobjects.push_back({reshade::api::pipeline_subobject_type::pixel_shader, 1, &ps_desc});
-
-    reshade::api::format format = reshade::api::format::r16g16b16a16_float;
-    subobjects.push_back({reshade::api::pipeline_subobject_type::render_target_formats, 1, &format});
-
-    uint32_t num_vertices = 3;
-    subobjects.push_back({reshade::api::pipeline_subobject_type::max_vertex_count, 1, &num_vertices});
-
-    auto topology = reshade::api::primitive_topology::triangle_list;
-    subobjects.push_back({reshade::api::pipeline_subobject_type::primitive_topology, 1, &topology});
-
-    reshade::api::blend_desc blend_state = {};
-    subobjects.push_back({reshade::api::pipeline_subobject_type::blend_state, 1, &blend_state});
-
-    reshade::api::rasterizer_desc rasterizer_state = {};
-    rasterizer_state.cull_mode = reshade::api::cull_mode::none;
-    subobjects.push_back({reshade::api::pipeline_subobject_type::rasterizer_state, 1, &rasterizer_state});
-
-    reshade::api::depth_stencil_desc depth_stencil_state = {};
-    depth_stencil_state.depth_enable = false;
-    depth_stencil_state.depth_write_mask = false;
-    depth_stencil_state.depth_func = reshade::api::compare_op::always;
-    depth_stencil_state.stencil_enable = false;
-    depth_stencil_state.front_stencil_read_mask = 0xFF;
-    depth_stencil_state.front_stencil_write_mask = 0xFF;
-    depth_stencil_state.front_stencil_func = depth_stencil_state.back_stencil_func;
-    depth_stencil_state.front_stencil_fail_op = depth_stencil_state.back_stencil_fail_op;
-    depth_stencil_state.front_stencil_depth_fail_op = depth_stencil_state.back_stencil_depth_fail_op;
-    depth_stencil_state.front_stencil_pass_op = depth_stencil_state.back_stencil_pass_op;
-    depth_stencil_state.back_stencil_read_mask = 0xFF;
-    depth_stencil_state.back_stencil_write_mask = 0xFF;
-    depth_stencil_state.back_stencil_func = reshade::api::compare_op::always;
-    depth_stencil_state.back_stencil_fail_op = reshade::api::stencil_op::keep;
-    depth_stencil_state.back_stencil_depth_fail_op = reshade::api::stencil_op::keep;
-    depth_stencil_state.back_stencil_pass_op = reshade::api::stencil_op::keep;
-
-    subobjects.push_back({reshade::api::pipeline_subobject_type::depth_stencil_state, 1, &depth_stencil_state});
-
-    device->create_pipeline(PIPELINE_LAYOUT, static_cast<uint32_t>(subobjects.size()), subobjects.data(), &data->final_pipeline);
-  }
-
-  // create layout
-  {
-    reshade::api::pipeline_layout_param new_params;
-    new_params.type = reshade::api::pipeline_layout_param_type::push_constants;
-    new_params.push_constants.count = 1;
-    new_params.push_constants.dx_register_index = 13;
-    new_params.push_constants.visibility = reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel | reshade::api::shader_stage::compute;
-    device->create_pipeline_layout(1, &new_params, &data->final_layout);
-  }
+  output_mode_setting->Set(use_sdr ? 0.f : 1.f);
+  tone_map_peak_nits_setting->default_value = display_info.peak_nits;
+  tone_map_ui_nits_setting->default_value = display_info.sdr_white_nits;
 }
 
-void OnDestroyDevice(reshade::api::device* device) {
-  auto* data = device->get_private_data<DeviceData>();
-
-  device->destroy_pipeline(data->final_pipeline);
-  device->destroy_pipeline_layout(data->final_layout);
-
-  device->destroy_private_data<DeviceData>();
-}
-
-void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
-  auto device = swapchain->get_device();
-  auto* data = device->get_private_data<DeviceData>();
-
-  for (int i = 0; i < swapchain->get_back_buffer_count(); ++i) {
-    auto back_buffer_resource = swapchain->get_back_buffer(i);
-    auto back_buffer_desc = device->get_resource_desc(back_buffer_resource);
-    auto desc = reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d, reshade::api::format_to_default_typed(back_buffer_desc.texture.format), 0, 1, 0, 1);
-    device->create_resource_view(back_buffer_resource, reshade::api::resource_usage::render_target, desc, &data->swapchain_rtvs.emplace_back());
-  }
-
-  // create copy target
-  {
-    auto back_buffer_resource = swapchain->get_back_buffer(0);
-    auto back_buffer_desc = device->get_resource_desc(back_buffer_resource);
-    reshade::api::resource_desc desc = {};
-    desc.type = reshade::api::resource_type::texture_2d;
-    desc.texture = {
-        back_buffer_desc.texture.width,
-        back_buffer_desc.texture.height,
-        1,
-        1,
-        reshade::api::format_to_typeless(back_buffer_desc.texture.format),
-        1,
-    };
-    desc.heap = reshade::api::memory_heap::gpu_only;
-    desc.usage = reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::shader_resource;
-    desc.flags = reshade::api::resource_flags::none;
-    device->create_resource(desc, nullptr, reshade::api::resource_usage::shader_resource, &data->final_texture);
-    device->create_resource_view(data->final_texture, reshade::api::resource_usage::shader_resource, reshade::api::resource_view_desc(reshade::api::format_to_default_typed(desc.texture.format)), &data->final_texture_view);
-    device->create_sampler({}, &data->final_texture_sampler);
-  }
-}
-
-void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
-  auto device = swapchain->get_device();
-  auto* data = device->get_private_data<DeviceData>();
-
-  for (const auto& rtv : data->swapchain_rtvs) {
-    device->destroy_resource_view(rtv);
-  }
-
-  data->swapchain_rtvs.clear();
-
-  device->destroy_sampler(data->final_texture_sampler);
-  device->destroy_resource_view(data->final_texture_view);
-  device->destroy_resource(data->final_texture);
-}
-
-// more or less the same as what reshade does to render its techniques
 void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, const reshade::api::rect* source_rect, const reshade::api::rect* dest_rect, uint32_t dirty_rect_count, const reshade::api::rect* dirty_rects) {
-  auto device = queue->get_device();
-  auto cmd_list = queue->get_immediate_command_list();
+  auto* device = queue->get_device();
 
-  auto* data = device->get_private_data<DeviceData>();
-
-  auto back_buffer_resource = swapchain->get_current_back_buffer();
-  auto back_buffer_desc = device->get_resource_desc(back_buffer_resource);
-
-  // copy backbuffer
-  {
-    const reshade::api::resource resources[2] = {back_buffer_resource, data->final_texture};
-    const reshade::api::resource_usage state_old[2] = {reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource};
-    const reshade::api::resource_usage state_new[2] = {reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest};
-
-    cmd_list->barrier(2, resources, state_old, state_new);
-    cmd_list->copy_texture_region(back_buffer_resource, 0, nullptr, data->final_texture, 0, nullptr);
-    cmd_list->barrier(2, resources, state_new, state_old);
+  auto* data = renodx::utils::data::Get<renodx::mods::swapchain::DeviceData>(device);
+  if (data == nullptr) return;
+  if (!data->upgraded_swapchains.contains(swapchain)) return;
+  if (tracked_swapchain != swapchain) {
+    tracked_swapchain = swapchain;
+    UpdateDisplaySettings(swapchain);
+    HandleOutputModeChange();
+  } else if (next_color_space.has_value()) {
+    renodx::utils::swapchain::ChangeColorSpace(tracked_swapchain, next_color_space.value());
+    next_color_space = std::nullopt;
   }
 
-  cmd_list->bind_pipeline(reshade::api::pipeline_stage::all_graphics, data->final_pipeline);
-
-  cmd_list->barrier(back_buffer_resource, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
-
-  reshade::api::render_pass_render_target_desc render_target = {};
-  render_target.view = data->swapchain_rtvs.at(swapchain->get_current_back_buffer_index());
-  cmd_list->begin_render_pass(1, &render_target, nullptr);
-
-  cmd_list->push_descriptors(reshade::api::shader_stage::all_graphics, PIPELINE_LAYOUT, 0, reshade::api::descriptor_table_update{{}, 0, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &data->final_texture_view});
-  cmd_list->push_descriptors(reshade::api::shader_stage::all_graphics, PIPELINE_LAYOUT, 0, reshade::api::descriptor_table_update{{}, 0, 0, 1, reshade::api::descriptor_type::sampler, &data->final_texture_sampler});
-
-  // push the renodx settings
-  cmd_list->push_constants(reshade::api::shader_stage::all_graphics, data->final_layout, 0, 0, sizeof(shader_injection) / 4, &shader_injection);
-
-  const reshade::api::viewport viewport = {
-      0.0f, 0.0f,
-      static_cast<float>(back_buffer_desc.texture.width),
-      static_cast<float>(back_buffer_desc.texture.height),
-      0.0f, 1.0f};
-  cmd_list->bind_viewports(0, 1, &viewport);
-
-  cmd_list->draw(3, 1, 0, 0);
-  cmd_list->end_render_pass();
-
-  cmd_list->barrier(back_buffer_resource, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
-}
-
-void OnPresentStateReset(reshade::api::command_queue*, reshade::api::swapchain*, const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
+  // reset the copy tracker, entirely unrelated to the final shader above
   track_next_copy = false;
   shader_injection.copyTracker = 0;
 }
@@ -509,55 +392,37 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         return FALSE;
       }
 
-      renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+      renodx::mods::swapchain::SetUseHDR10(true);
 
-      active_output_mode = output_mode_setting->GetValue();
-      const bool use_hdr10 = active_output_mode >= 0.5f;
-      shader_injection.swapChainOutputPreset = use_hdr10 ? 1.f : 2.f;
+      renodx::mods::swapchain::use_resource_cloning = true;
+      renodx::mods::swapchain::expected_constant_buffer_index = 13;
+      renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __final_vertex_shader;
+      renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __final_pixel_shader;
 
-      renodx::mods::swapchain::SetUseHDR10(use_hdr10);
-      if (use_hdr10) {
-        renodx::mods::swapchain::use_resource_cloning = true;
-        renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
-        renodx::mods::swapchain::expected_constant_buffer_index = 13;
-        renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __final_vertex_shader;
-        renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __final_pixel_shader;
-      }
-      renodx::mods::swapchain::Use(fdw_reason, use_hdr10 ? &shader_injection : nullptr);
-      renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
-
-      renodx::mods::swapchain::swap_chain_upgrade_targets.push_back({
+      renodx::mods::swapchain::resource_upgrade_infos.push_back({
           .old_format = reshade::api::format::r8g8b8a8_unorm,
           .new_format = reshade::api::format::r16g16b16a16_float,
       });
 
-      //Only needed if Gamma Correction is active?????? (GammaCorrection != 50)
-      renodx::mods::swapchain::swap_chain_upgrade_targets.push_back({
+      // Only needed if Gamma Correction is active?????? (GammaCorrection != 50)
+      renodx::mods::swapchain::resource_upgrade_infos.push_back({
           .old_format = reshade::api::format::b8g8r8a8_unorm,
           .new_format = reshade::api::format::r16g16b16a16_float,
       });
 
-      if (!use_hdr10) {
-        reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
-        reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
-        reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-        reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
-        reshade::register_event<reshade::addon_event::present>(OnPresent);
-      }
-      reshade::register_event<reshade::addon_event::present>(OnPresentStateReset);
+      renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+      renodx::utils::swapchain::Use(DLL_PROCESS_ATTACH);
+      renodx::mods::swapchain::Use(DLL_PROCESS_ATTACH, &shader_injection);
+      renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
+      reshade::register_event<reshade::addon_event::present>(OnPresent);
       break;
     }
     case DLL_PROCESS_DETACH:
-      if (active_output_mode < 0.5f) {
-        reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
-        reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
-        reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-        reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
-        reshade::unregister_event<reshade::addon_event::present>(OnPresent);
-      }
-      reshade::unregister_event<reshade::addon_event::present>(OnPresentStateReset);
+      renodx::mods::swapchain::Use(DLL_PROCESS_ATTACH, &shader_injection);
+      renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
+      reshade::unregister_event<reshade::addon_event::present>(OnPresent);
       reshade::unregister_addon(h_module);
       break;
     default:
