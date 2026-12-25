@@ -1,0 +1,56 @@
+To help me find which shaders need to be fixed as the game gets updated.
+
+Output shaders Gr.1- Used in standard garage and battle on maps:
+Abbey
+Airfield
+Berlin
+Cliff
+Empire's Border
+Ensk
+Ensk Region
+Erlenberg
+Fisherman's Bay
+Fjords
+Ghost Town
+Glacier
+Highway
+Himmelsdorf
+Karelia
+Live Oaks
+Malinovka
+Murovanka
+Mines
+Mountain Pass
+Outpost
+Overlord
+Paris
+Pearl River
+Province
+Redshire
+Ruinberg
+Safe Haven
+Sand River
+Serene Coast
+Siegfried Line
+Steppes
+Studzianki
+Tundra
+Westfield
+Widepark
+Oyster Bay
+
+Output shader Gr.2 - Used in Onslaught garage and battle on maps:
+Mannerheim Line
+Pilsen
+
+Output Shaders Gr.3 - Used in battle on maps:
+Lakeville
+Prokhorovka
+
+Output Shaders Gr.4 - Used in battle on maps:
+El Halluf
+
+Output Shader Gr.5 - Used in battle on maps:
+Nordskar
+
+Output Shader Gr.6 - Used in tech tree garage
