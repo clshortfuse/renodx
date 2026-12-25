@@ -30,6 +30,14 @@ int main(int argc, char** argv) {
   }
 
   std::string format = argv[1];
+  const bool bgrx_view = format.starts_with("bgrx-view-");
+  if (bgrx_view) format.erase(0u, 10u);
+  const bool bgrx_srgb_view = format.starts_with("bgrx-srgb-view-");
+  if (bgrx_srgb_view) format.erase(0u, 15u);
+  const bool buffer_view = format.starts_with("buffer-view-");
+  if (buffer_view) format.erase(0u, 12u);
+  const bool alpha_view = format.starts_with("alpha-view-");
+  if (alpha_view) format.erase(0u, 11u);
   const bool enable_addon = !format.starts_with("baseline-");
   if (!enable_addon) format.erase(0u, 9u);
   const bool inspect_upgraded = format.starts_with("inspect-");
@@ -88,6 +96,10 @@ int main(int argc, char** argv) {
   const fs::path result_path = runtime / "result.txt";
   SetEnvironmentVariableW(L"RENODX_TRANSFER_RESULT", result_path.c_str());
   SetEnvironmentVariableA("RENODX_TRANSFER_FORMAT", format.c_str());
+  SetEnvironmentVariableW(L"RENODX_TRANSFER_BUFFER_VIEW", buffer_view ? L"1" : nullptr);
+  SetEnvironmentVariableW(L"RENODX_TRANSFER_ALPHA_VIEW", alpha_view ? L"1" : nullptr);
+  SetEnvironmentVariableW(L"RENODX_TRANSFER_BGRX_VIEW", bgrx_view ? L"1" : nullptr);
+  SetEnvironmentVariableW(L"RENODX_TRANSFER_BGRX_SRGB_VIEW", bgrx_srgb_view ? L"1" : nullptr);
   SetEnvironmentVariableW(L"VK_LAYER_PATH", runtime.c_str());
   SetEnvironmentVariableW(L"VK_INSTANCE_LAYERS", L"VK_LAYER_renodx_test_reshade");
   SetEnvironmentVariableW(L"DISABLE_VK_LAYER_reshade_1", L"1");
@@ -135,6 +147,10 @@ int main(int argc, char** argv) {
   const bool bridge_expected = enable_addon
                                && (direct_upgrade || (limited_usage && preserve_copy_usage));
   const bool passed = wait_result == WAIT_OBJECT_0
+              && (!(bgrx_view || bgrx_srgb_view)
+                || log.find("OnCreateResourceView(upgrading") == std::string::npos)
+                      && log.find("Unknown format for resource view") == std::string::npos
+                      && log.find("invalid typed view/resource format mismatch") == std::string::npos
                       && exit_code == 0u
                       && result.starts_with("PASS\n")
                       && reshade_loaded
