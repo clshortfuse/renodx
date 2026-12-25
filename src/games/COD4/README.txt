@@ -235,29 +235,9 @@ Night-vision glow follow-up
   LivePath is restored to src/games/COD4, not the scratch diagnostic directory.
   Permanent registrations and borderless correction need a COD4 rebuild.
 
-AC-130 thermal camera
-  The user requested SDR brightness and a softer sensor image for this level.
-  Captures found optional spatial blur 0x058CB879 / 0xDFBDA465, composite
-  0x57B82A98, and persistent previous-frame feedback 0x6EFB71DE. The spatial
-  chain is absent in some camera states, so it cannot alone identify the level.
-  These four replacements retain the captured original tap coordinates,
-  weights, vertex tint, desaturation and alpha. History is not tone mapped twice.
-  The feedback draw marks the camera active for the next frame using spare
-  c57.w; its absence clears the flag on presentation. Verify this marker in
-  other levels after rebuilding, including level transitions and menus.
-  While active, the plain color pass uses a normalized nine-tap tent with a
-  960x540 sensor footprint before the native thermal grade. This is deliberate
-  added softening at the user's request, not a claim of exact vanilla blur.
-  The native optional blur chain remains intact. HUD draws occur afterward.
-  The camera bypasses RenoDRT/PsychoV35/Pragmap and user HDR expansion, restores
-  SDR sample/output bounds, and caps proxy white at min(UI white, 203 nits).
-  The selected display transport remains active; no HDR/SDR mode switch occurs.
-  All ten ps_3_0 replacements and the ps_5_0 proxy compile with FXC. The user
-  confirmed the live softer SDR test looks right. Automatic camera detection
-  and the proxy white cap require the user's addon rebuild/install/restart.
-  Follow-up: the temporary forced-SDR live test also softened other levels.
-  DevKit LivePath has been restored to src/games/COD4 and all ten normal source
-  replacements reloaded. The scratch/cod4-fixes/level-live binaries have also
-  been recompiled WITHOUT RENODX_COD4_SDR_CAMERA=1 to prevent accidental reuse
-  of the global override. The affected non-camera level had no 0x6EFB71DE draw
-  in its 2147-draw snapshot. No dumped binaries were added to the source folder.
+Aftermath and AC-130
+  Both scenes use feedback shader 0x6EFB71DE. Keep the selected tone mapper
+  and output peak active through feedback. Preserve native blur, desaturation
+  and alpha without extra sensor filtering. Injection slot c57.w is reserved.
+  Verify both missions with HDR highlights and check that Vanilla still caps
+  the final composite at 203 nits.

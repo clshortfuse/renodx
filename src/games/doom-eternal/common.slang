@@ -583,9 +583,12 @@ float3 ToneMapDoomSDRToHDR(float3 untonemapped_bt709, DoomHableParams hable_para
     float3 hdr_input = BuildMidgrayAnchoredHDRInput(graded_bt709, sdr_vanilla_smooth, x_pivot, y_pivot);
     tonemapped = prism(hdr_input, peak);
   } else if (RENODX_TONE_MAP_TYPE == DOOM_TM_PSYCHOV35) {
-    float3 hdr_input = BuildMidgrayAnchoredHDRInput(graded_bt709, sdr_vanilla_smooth, x_pivot, y_pivot);
+    // Starfield-style vanilla Hable anchor & slope matching: V(x_pivot) = y_pivot (0.18),
+    // baseline cone = x_pivot * V'(x_pivot) / y_pivot.
+    float hable_slope = max(EvalDoomHableDerivative(x_pivot, hable_params), 1e-4f);
+    float cone_base = clamp(x_pivot * hable_slope / y_pivot, 0.25f, 4.f);
     tonemapped = renodx::tonemap::psychov::psychotm_test35(
-        hdr_input,
+        graded_bt709,
         peak,
         1.f,
         1.f,
@@ -597,13 +600,18 @@ float3 ToneMapDoomSDRToHDR(float3 untonemapped_bt709, DoomHableParams hable_para
         1.f,
         1.f,
         0,
-        1.f,
-        y_pivot.xxx,
+        cone_base,
+        x_pivot.xxx,
         y_pivot.xxx,
         1.f,
         1,
         1.f,
-        1.f);
+        0.f,
+        renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
+        false,
+        false,
+        3,
+        2.f);
   } else {
     tonemapped = ApplyVanillaPlusHable(graded_bt709, sdr_vanilla_smooth, peak, hable_params);
   }

@@ -129,7 +129,7 @@ void main(
     r0.xyz = renodx::color::gamma::DecodeSafe(r0.xyz);
 
     if (IsPsychoV35Mode()) {
-      r0.xyz = ApplyPsychoV35HDRTonemap(r0.xyz, cb12[42].x);
+      r0.xyz = ApplyPsychoV35HDRTonemap(r0.xyz, cb12[42].x, cb2[2]);
     } else if (IsPrismMode()) {
       r0.xyz = ApplyPrismHDRTonemap(r0.xyz, cb12[42].x);
     } else {

@@ -5,11 +5,20 @@
 #include "./pragmap.hlsl"
 #include "./shared.h"
 
+// Strong negative film bias can accompany enough gain to wash out the
+// helicopter windows. Roll off only the added gain above the source peak.
+float3 PreserveFilmHighlights(float3 source, float3 graded, float3 bias) {
+  float strength = smoothstep(0.08f, 0.25f, -dot(bias, float3(0.299f, 0.587f, 0.114f)));
+  float peak = max(graded.r, max(graded.g, graded.b));
+  float knee = max(0.65f, max(source.r, max(source.g, source.b)));
+  float excess = max(peak - knee, 0.f);
+  float reduction = excess * excess / (0.25f + excess);
+  return graded * (1.f - strength * reduction / max(peak, 0.65f));
+}
+
 // Shared by the plain color remap and the DOF + color-remap variant.
 float3 ApplyDisplayMapping(float3 sampledColor, float3 originalColor) {
   if (RENODX_PEAK_WHITE_NITS <= 0.f || RENODX_DIFFUSE_WHITE_NITS <= 0.f) return originalColor;
-  // The thermal camera is authored in SDR, including its feedback history.
-  if (RENODX_COD4_SDR_CAMERA > 0.5f) return saturate(originalColor);
   bool vanilla = RENODX_TONE_MAP_TYPE == RENODX_TONE_MAP_TYPE_VANILLA;
   renodx::draw::Config config = renodx::draw::BuildConfig();
   float3 color = vanilla ? saturate(originalColor)

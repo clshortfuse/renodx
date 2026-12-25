@@ -316,13 +316,14 @@ renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "PsychoV30ConeResponse",
         .binding = &shader_injection.psychov30_cone_response,
-        .default_value = 1.f,
+        .default_value = 50.f,
         .label = "Cone Response",
         .section = "PsychoV35",
-        .tooltip = "Sets the cone response exponent around mid gray.",
-        .min = 0.1f,
-        .max = 2.f,
+        .tooltip = "Scales the vanilla-derived PsychoV35 cone response baseline (50 = 1.00 neutral).",
+        .min = 0.f,
+        .max = 100.f,
         .format = "%.2f",
+        .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1 && shader_injection.tone_map_type == GEARS4_TONE_MAP_PSYCHOV35; },
     },
     new renodx::utils::settings::Setting{

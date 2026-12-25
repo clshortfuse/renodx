@@ -537,7 +537,7 @@ renodx::utils::settings::Settings settings = {
         .label = "Cone Response",
         .section = "PsychoV35",
 
-        .tooltip = "Feeds the selected Psycho mapper's cone_response_exponent parameter.",
+        .tooltip = "Scales the vanilla-derived PsychoV35 cone response baseline (50 = 1.00 neutral).",
 
         .min = 0.0f,
         .max = 100.f,

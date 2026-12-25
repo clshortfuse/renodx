@@ -57,6 +57,13 @@ float3 GearsTacticsExtendFilmic(float3 input, float3 vanilla, float slope, float
   return max(lerp(luminance.xxx, extended, 0.93f), 0.f);
 }
 
+// Input to GearsTacticsToneMapPass is already post-UE4-filmic
+// (extended_filmic), so the residual vanilla curve at midgray is identity:
+// V(0.18) = 0.18, cone = 1.0.
+static const float GEARSTACTICS_VANILLA_ANCHOR_IN = 0.18f;
+static const float GEARSTACTICS_VANILLA_ANCHOR_OUT = 0.18f;
+static const float GEARSTACTICS_VANILLA_BASELINE_CONE = 1.0f;
+
 // Input and output are linear BT.709, relative to diffuse white. Call only at
 // a verified scene-linear tone-map input; preserve the game's output encoding
 // and UI composition separately in the eventual Gears Tactics shader replacement.
@@ -90,8 +97,10 @@ float3 GearsTacticsToneMapPass(float3 untonemapped) {
   if (RENODX_TONE_MAP_TYPE == GEARSTACTICS_TONE_MAP_TYPE_PSYCHOV35) {
     mapped = renodx::tonemap::psychov::psychotm_test35(
         graded, peak, 1.f, 1.f, 1.f, 1.f, RENODX_PSYCHOV35_PURITY_SCALE,
-        1.f, 100.f, 1.f, 1.f, 0, max(RENODX_PSYCHOV35_CONE_RESPONSE, 1.e-4f),
-        0.18f.xxx, 0.18f.xxx, RENODX_PSYCHOV35_GAMUT_COMPRESSION,
+        1.f, 100.f, 1.f, 1.f, 0,
+        GEARSTACTICS_VANILLA_BASELINE_CONE * max(RENODX_PSYCHOV35_CONE_RESPONSE, 0.01f),
+        GEARSTACTICS_VANILLA_ANCHOR_IN.xxx, GEARSTACTICS_VANILLA_ANCHOR_OUT.xxx,
+        RENODX_PSYCHOV35_GAMUT_COMPRESSION,
         (int)RENODX_PSYCHOV35_GAMUT_TARGET, 1.f, RENODX_PSYCHOV35_COMPRESSION,
         renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
         false, false, 3, 2.f);

@@ -73,6 +73,13 @@ void SetGradedBT709(inout float3 color) {
   RENODX_UE_CONFIG.graded_bt709 *= sign(RENODX_UE_CONFIG.tonemapped_bt709);
 }
 
+// ComputeUntonemappedGraded already transfers the vanilla UE4 filmic/legacy
+// curve onto the input before Gears4ToneMapPass, so the residual midgray
+// anchor and log-slope are identity: V(0.18) = 0.18, cone = 1.0.
+static const float GEARS4_VANILLA_ANCHOR_IN = 0.18f;
+static const float GEARS4_VANILLA_ANCHOR_OUT = 0.18f;
+static const float GEARS4_VANILLA_BASELINE_CONE = 1.0f;
+
 // PsychoV35 and Prism are not ToneMapPass types, and ToneMapPass would apply only
 // the user grade for them. They map the linear graded signal to the true display
 // peak. Gamma correction stays after the tone map, in RenderIntermediatePass.
@@ -109,7 +116,8 @@ float3 Gears4ToneMapPass(float3 color, renodx::draw::Config config) {
     color = renodx::tonemap::psychov::psychotm_test35(
         mapper_input, peak, 1.f, 1.f, 1.f, 1.f,
         RENODX_PSYCHOV35_PURITY_SCALE, 1.f, 100.f, 1.f, 1.f, 0,
-        max(RENODX_PSYCHOV35_CONE_RESPONSE, 1.e-4f), 0.18f.xxx, 0.18f.xxx,
+        GEARS4_VANILLA_BASELINE_CONE * max(RENODX_PSYCHOV35_CONE_RESPONSE, 0.01f),
+        GEARS4_VANILLA_ANCHOR_IN.xxx, GEARS4_VANILLA_ANCHOR_OUT.xxx,
         RENODX_PSYCHOV35_GAMUT_COMPRESSION,
         RENODX_PSYCHOV35_GAMUT_TARGET >= 0.5f ? 1 : 0, 1.f,
         RENODX_PSYCHOV35_COMPRESSION,

@@ -1,9 +1,8 @@
 #version 450
 
 #extension GL_GOOGLE_include_directive : require
-#include "./include/common.glsl"
-#include "./include/psychov_17.glsl"
 #include "./shared.h"
+#include "./include/tonemap.glsl"
 
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
@@ -1390,30 +1389,38 @@ void main() {
       vec3 _4862 = max(vec3(0.0), _4655 + _4690);
       _1032 = mix(_4655, _4862, vec3(_4667));
     }
-    if ((_1064 & 1u) != 0u) {
-      // Alternate grade path with a small contrast-like adjustment around grey.
-      float _4877 = _4881._m0[_330._m55 % 3u];
-      _4877 /= _330._m86;
-      float _4892 = (((_970._m22 & 2u) != 0u) == true) ? _4877 : 0.5;
-      _1032 = max(vec3(0.0), mix(vec3(_4892), _1032, vec3(mix(0.9700000286102294921875, 1.0299999713897705078125, _970._m16)))); // applies contrast slider
-      if (((_330._m110 & 4u) != 0u) == true) {
-        _1032 *= _330._m81;
+    bool use_renodx_hdr = ((_1064 & 1u) != 0u) && IsRenoDXActive();
+    if (use_renodx_hdr) {
+      // Bypass in-game HDR contrast (_970._m16), pre-tonemap Game Brightness (_330._m81),
+      // and in-game saturation (_330._m1.w / _330._m85); apply scene tint and live RenoDX tonemap.
+      _1032 *= _330._m1.xyz;
+      _976 = ToneMapDoomTDA(_1032);
+    } else {
+      if ((_1064 & 1u) != 0u) {
+        // Alternate grade path with a small contrast-like adjustment around grey.
+        float _4877 = _4881._m0[_330._m55 % 3u];
+        _4877 /= _330._m86;
+        float _4892 = (((_970._m22 & 2u) != 0u) == true) ? _4877 : 0.5;
+        _1032 = max(vec3(0.0), mix(vec3(_4892), _1032, vec3(mix(0.9700000286102294921875, 1.0299999713897705078125, _970._m16)))); // applies contrast slider
+        if (((_330._m110 & 4u) != 0u) == true) {
+          _1032 *= _330._m81;
+        }
       }
+      // Color gain/tint and saturation immediately before the main tonemap LUT.
+      _1032 *= _330._m1.xyz;
+      float _4929 = _330._m1.w;  // menu saturation slider
+      if ((_1064 & 1u) != 0u) {
+        _4929 *= _330._m85;
+      }
+      vec3 _4943 = _1032;
+      float _4942 = _85(_4943);
+      _1032 = mix(vec3(_4942), _1032, vec3(_4929));
+      vec3 _4957 = _1032;
+      float _4959 = float(_330._m100);
+      vec3 _4952 = _159(_4957, _4959);
+      // Main tonemap LUT sample (_4961). This path does not use the ACEScc encode/decode LUT above.
+      _976 = textureLod(sampler3D(_4961, _1042), vec4(_4952, 0.0).xyz, vec4(_4952, 0.0).w).xyz;  // tonemap lut
     }
-    // Color gain/tint and saturation immediately before the main tonemap LUT.
-    _1032 *= _330._m1.xyz;
-    float _4929 = _330._m1.w;  // menu saturation slider
-    if ((_1064 & 1u) != 0u) {
-      _4929 *= _330._m85;
-    }
-    vec3 _4943 = _1032;
-    float _4942 = _85(_4943);
-    _1032 = mix(vec3(_4942), _1032, vec3(_4929));
-    vec3 _4957 = _1032;
-    float _4959 = float(_330._m100);
-    vec3 _4952 = _159(_4957, _4959);
-    // Main tonemap LUT sample (_4961). This path does not use the ACEScc encode/decode LUT above.
-    _976 = textureLod(sampler3D(_4961, _1042), vec4(_4952, 0.0).xyz, vec4(_4952, 0.0).w).xyz;  // tonemap lut
     if ((_1064 & 1u) == 0u) {
       // SDR/output encoding branches after the main TM LUT.
       if (_330._m87 == 0u) {

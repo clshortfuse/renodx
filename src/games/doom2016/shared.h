@@ -13,6 +13,11 @@ struct ShaderInjectData {
   float shadows;
   float contrast;
   float saturation;
+  float psycho_compression;
+  float psycho_cone_response;
+  float psycho_purity;
+  float psycho_gamut_compression;
+  float psycho_gamut_mode;
 };
 
 #ifndef __cplusplus

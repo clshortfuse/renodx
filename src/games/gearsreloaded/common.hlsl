@@ -19,6 +19,13 @@ static const float GEARSRELOADED_REFERENCE_SCENE_WHITE_SCALE = 1.827183365821838
 static const float GEARSRELOADED_REFERENCE_HABLE_INVERSE_WHITE = 0.5151363611221313f;
 static const float GEARSRELOADED_REFERENCE_HABLE_ASYMPTOTE = 1.1304830312728882f;
 
+// Native HDR neutral curve (Hable -> PQ -> inverse Hable -> brightness 1.3 ->
+// PQ Hermite shoulder at 140-nit white / 1000-nit peak) solved at V(x) = 0.18:
+// x = 0.19192090, V'(x) = 0.93477979, log-slope x * V'(x) / V(x) = 0.99668765.
+static const float GEARSRELOADED_VANILLA_ANCHOR_IN = 0.19192090f;
+static const float GEARSRELOADED_VANILLA_ANCHOR_OUT = 0.18f;
+static const float GEARSRELOADED_VANILLA_BASELINE_CONE = 0.99668765f;
+
 // Preserve the engine's centered packed LUT and interpolation between slices.
 float4 GearsReloadedSampleStripLUT(Texture2D<float4> lut, SamplerState lut_sampler, float3 encoded, float size) {
   float3 coordinate = saturate(encoded);
@@ -97,7 +104,8 @@ float3 GearsReloadedToneMapPass(float3 untonemapped, float4 overlay,
     float3 psycho_input = max(mapped, 0.f);
     mapped = renodx::tonemap::psychov::psychotm_test35(psycho_input, peak,
         1.f, 1.f, 1.f, 1.f, RENODX_PSYCHOV35_PURITY_SCALE, 1.f, 100.f, 1.f, 1.f, 0,
-        max(RENODX_PSYCHOV35_CONE_RESPONSE, 1.e-4f), 0.18f.xxx, 0.18f.xxx,
+        GEARSRELOADED_VANILLA_BASELINE_CONE * max(RENODX_PSYCHOV35_CONE_RESPONSE, 0.01f),
+        GEARSRELOADED_VANILLA_ANCHOR_IN.xxx, GEARSRELOADED_VANILLA_ANCHOR_OUT.xxx,
         RENODX_PSYCHOV35_GAMUT_COMPRESSION, (int)RENODX_PSYCHOV35_GAMUT_TARGET,
         1.f, RENODX_PSYCHOV35_COMPRESSION,
         renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,

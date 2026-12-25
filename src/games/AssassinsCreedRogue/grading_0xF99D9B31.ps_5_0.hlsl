@@ -75,13 +75,22 @@ float GetRogueWorkingPeak(float peak) {
   return peak;
 }
 
+// Vanilla AC Rogue has no analytic tonemapper; it clamps linear scene+bloom
+// with saturate(x) before the 1D LUT/grade pass (already applied upstream here).
+// For V(x)=x on [0,1]: anchor_in=0.18, anchor_out=0.18, x*V'(x)/V(x)=1.0.
+static const float ROGUE_ANCHOR_IN = 0.18f;
+static const float ROGUE_ANCHOR_OUT = 0.18f;
+static const float ROGUE_ANCHOR_CONE = 1.f;
+
 float3 MapRogueDisplay(float3 scene, float mode) {
   renodx::draw::Config config = renodx::draw::BuildConfig();
   float peak = GetRogueWorkingPeak(max(config.peak_white_nits / max(config.diffuse_white_nits, 1.f), 1.f));
   if (mode == RENODX_TONE_MAP_TYPE_PSYCHOV30) {
     return RogueFinite(renodx::tonemap::psychov::psychotm_test35(
         scene, peak, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 100.f, 1.f,
-        1.f, 0, max(shader_injection.psychov30_cone_response, 0.01f), 0.18f.xxx, 0.18f.xxx,
+        1.f, 0,
+        ROGUE_ANCHOR_CONE * max(shader_injection.psychov30_cone_response, 0.01f),
+        ROGUE_ANCHOR_IN.xxx, ROGUE_ANCHOR_OUT.xxx,
         shader_injection.psychov30_gamut_compression, shader_injection.psychov30_gamut_mode > 0.5f ? 1 : 0,
         1.f, shader_injection.psychov30_compression));
   }

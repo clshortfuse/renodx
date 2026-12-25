@@ -21,6 +21,12 @@ uint4 GearsPsychoFXCSafeAbs(uint4 v) { return v; }
 #undef abs
 #include "./prismTM.hlsl"
 
+// UE3 hard-clip pipeline (no analytic tonemapper): V(x) = x at midgray,
+// so anchor_in = 0.18, anchor_out = 0.18, baseline_cone = 1.0.
+static const float GEARS_VANILLA_ANCHOR_IN = 0.18f;
+static const float GEARS_VANILLA_ANCHOR_OUT = 0.18f;
+static const float GEARS_VANILLA_BASELINE_CONE = 1.0f;
+
 // The game applies its grade and gamma before this call. Both SDR clamps are
 // bypassed for HDR, so decoding here retains the real scene's highlight range.
 float3 GearsToneMap(float3 linear_color) {
@@ -40,7 +46,8 @@ float3 GearsToneMap(float3 linear_color) {
     mapped = renodx::tonemap::psychov::psychotm_test35(
         psycho_input, peak, 1.f, 1.f, 1.f, 1.f, purity,
         1.f, 100.f, 1.f, 1.f, 0,
-        max(shader_injection.psychov_cone_response, 1.e-4f), 0.18f.xxx, 0.18f.xxx,
+        GEARS_VANILLA_BASELINE_CONE * max(shader_injection.psychov_cone_response, 0.01f),
+        GEARS_VANILLA_ANCHOR_IN.xxx, GEARS_VANILLA_ANCHOR_OUT.xxx,
         shader_injection.psychov_gamut_compression, 1, 1.f,
         shader_injection.psychov_compression,
         renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,

@@ -8,12 +8,21 @@ float4 c7 : register(c7);
 float4 c8 : register(c8);
 static const float4 c0 = float4(0.298999995, 0.587000012, 0.114, 2);
 static const float4 c1 = float4(0.25, 0, 0, 0);
+// Prefilter only the quarter-resolution glow input. Each native tap covers
+// two source pixels per axis. Bound each sample before the nonlinear grade.
+float4 SampleBloomInput(float2 uv) {
+  float2 dx = ddx(uv) * 0.125f;
+  float2 dy = ddy(uv) * 0.125f;
+  return (saturate(tex2D(s0, uv - dx - dy))
+        + saturate(tex2D(s0, uv + dx - dy))
+        + saturate(tex2D(s0, uv - dx + dy))
+        + saturate(tex2D(s0, uv + dx + dy))) * 0.25f;
+}
+
 float4 main(float4 v0 : TEXCOORD0, float4 v1 : TEXCOORD1, float4 v2 : TEXCOORD2, float4 v3 : TEXCOORD3) : COLOR0 {
   float4 r0 = 0.f, r1 = 0.f, r2 = 0.f, r3 = 0.f, oC0 = 0.f;
   // 0  0x00000188:     texld_pp r0, v1, s0
-  r0 = (tex2D(s0, (v1.xyzw).xy)).xyzw;
-  // Bloom detection expects the original bounded scene copy, not HDR radiance.
-  r0 = saturate(r0);
+  r0 = SampleBloomInput(v1.xy);
   // 0  0x00000198:     dp3_pp r0.w, r0, c0
   r0.w = (dot((r0.xyzw).xyz, (c0.xyzw).xyz).xxxx).w;
   // 1  0x000001A8:     mad r0.xyz, r0, c8.w, r0.w
@@ -31,9 +40,7 @@ float4 main(float4 v0 : TEXCOORD0, float4 v1 : TEXCOORD1, float4 v2 : TEXCOORD2,
   // 7  0x00000210:     mul_pp r0.xyz, r0, c5.y
   r0.xyz = (r0.xyzw * c5.yyyy).xyz;
   // 8  0x00000220:     texld_pp r2, v0, s0
-  r2 = (tex2D(s0, (v0.xyzw).xy)).xyzw;
-  // Bloom detection expects the original bounded scene copy, not HDR radiance.
-  r2 = saturate(r2);
+  r2 = SampleBloomInput(v0.xy);
   // 8  0x00000230:     dp3_pp r0.w, r2, c0
   r0.w = (dot((r2.xyzw).xyz, (c0.xyzw).xyz).xxxx).w;
   // 9  0x00000240:     mad r2.xyz, r2, c8.w, r0.w
@@ -49,9 +56,7 @@ float4 main(float4 v0 : TEXCOORD0, float4 v1 : TEXCOORD1, float4 v2 : TEXCOORD2,
   // 14  0x0000029C:     mad r0.xyz, r2, c5.y, r0
   r0.xyz = (r2.xyzw * c5.yyyy + r0.xyzw).xyz;
   // 15  0x000002B0:     texld_pp r2, v2, s0
-  r2 = (tex2D(s0, (v2.xyzw).xy)).xyzw;
-  // Bloom detection expects the original bounded scene copy, not HDR radiance.
-  r2 = saturate(r2);
+  r2 = SampleBloomInput(v2.xy);
   // 15  0x000002C0:     dp3_pp r0.w, r2, c0
   r0.w = (dot((r2.xyzw).xyz, (c0.xyzw).xyz).xxxx).w;
   // 16  0x000002D0:     mad r2.xyz, r2, c8.w, r0.w
@@ -67,9 +72,7 @@ float4 main(float4 v0 : TEXCOORD0, float4 v1 : TEXCOORD1, float4 v2 : TEXCOORD2,
   // 21  0x0000032C:     mad r0.xyz, r2, c5.y, r0
   r0.xyz = (r2.xyzw * c5.yyyy + r0.xyzw).xyz;
   // 22  0x00000340:     texld_pp r2, v3, s0
-  r2 = (tex2D(s0, (v3.xyzw).xy)).xyzw;
-  // Bloom detection expects the original bounded scene copy, not HDR radiance.
-  r2 = saturate(r2);
+  r2 = SampleBloomInput(v3.xy);
   // 22  0x00000350:     dp3_pp r1.w, r2, c0
   r1.w = (dot((r2.xyzw).xyz, (c0.xyzw).xyz).xxxx).w;
   // 23  0x00000360:     mad r2.xyz, r2, c8.w, r1.w

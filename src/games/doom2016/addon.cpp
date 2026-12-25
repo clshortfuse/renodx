@@ -27,25 +27,106 @@ ShaderInjectData shader_injection = {
     .peak_nits = 1000.f,
     .paper_white = 203.f,
     .ui_white = 203.f,
+    .psycho_compression = 0.f,
+    .psycho_cone_response = 1.f,
+    .psycho_purity = 1.f,
+    .psycho_gamut_compression = 1.f,
+    .psycho_gamut_mode = 0.f,
 };
+
+bool IsPsychoEnabled() {
+  return shader_injection.tone_mapper == 2.f;
+}
 // Register draw-time constants only. The native hooks own both replacement modules.
 renodx::mods::shader::CustomShaders custom_shaders = {
     {doom::POST, {.crc32 = doom::POST}},
     {doom::OUTPUT, {.crc32 = doom::OUTPUT}},
 };
 
-renodx::utils::settings::Settings settings = renodx::templates::settings::CreateDefaultSettings({
-    {"ToneMapType", {.binding = &shader_injection.tone_mapper, .tooltip = "Vanilla+ extends the game's filmic curve into HDR.", .labels = {"Vanilla", "Vanilla+"}, .parse = [](float value) { return value; }}},
-    {"ToneMapPeakNits", {.binding = &shader_injection.peak_nits, .can_reset = true}},
-    {"ToneMapGameNits", {.binding = &shader_injection.paper_white}},
-    {"ToneMapUINits", {.binding = &shader_injection.ui_white}},
-    {"SceneGradeHueShift", {.binding = &shader_injection.hue_preservation, .default_value = 100.f, .label = "SDR Hue Preservation", .tooltip = "Blend from scene color to the original SDR highlight hue.", .is_visible = []() { return true; }}},
-    {"ColorGradeExposure", {.binding = &shader_injection.exposure}},
-    {"ColorGradeHighlights", {.binding = &shader_injection.highlights}},
-    {"ColorGradeShadows", {.binding = &shader_injection.shadows}},
-    {"ColorGradeContrast", {.binding = &shader_injection.contrast}},
-    {"ColorGradeSaturation", {.binding = &shader_injection.saturation}},
-});
+renodx::utils::settings::Settings settings = []() {
+  auto created = renodx::templates::settings::CreateDefaultSettings({
+      {"ToneMapType", {.binding = &shader_injection.tone_mapper, .tooltip = "Vanilla+ extends the game's filmic curve into HDR; PsychoV35 and PrismTM replace the filmic shoulder.", .labels = {"Vanilla", "Vanilla+", "PsychoV35", "PrismTM"}, .parse = [](float value) { return value; }}},
+      {"ToneMapPeakNits", {.binding = &shader_injection.peak_nits, .can_reset = true}},
+      {"ToneMapGameNits", {.binding = &shader_injection.paper_white}},
+      {"ToneMapUINits", {.binding = &shader_injection.ui_white}},
+      {"SceneGradeHueShift", {.binding = &shader_injection.hue_preservation, .default_value = 100.f, .label = "SDR Hue Preservation", .tooltip = "Blend from scene color to the original SDR highlight hue.", .is_enabled = []() { return shader_injection.tone_mapper == 1.f; }, .is_visible = []() { return shader_injection.tone_mapper == 1.f; }}},
+      {"ColorGradeExposure", {.binding = &shader_injection.exposure}},
+      {"ColorGradeHighlights", {.binding = &shader_injection.highlights}},
+      {"ColorGradeShadows", {.binding = &shader_injection.shadows}},
+      {"ColorGradeContrast", {.binding = &shader_injection.contrast}},
+      {"ColorGradeSaturation", {.binding = &shader_injection.saturation}},
+  });
+  created.insert(created.end(), {
+      new renodx::utils::settings::Setting{
+          .key = "PsychoCompression",
+          .binding = &shader_injection.psycho_compression,
+          .default_value = 0.f,
+          .label = "PsychoV35 Compression",
+          .section = "Tone Mapping",
+          .tooltip = "PsychoV35 response compression. 0 = automatic; positive values select a manual response power.",
+          .min = 0.f,
+          .max = 400.f,
+          .format = "%.2f",
+          .is_enabled = []() { return IsPsychoEnabled(); },
+          .parse = [](float value) { return value * 0.02f; },
+          .is_visible = []() { return IsPsychoEnabled() && renodx::templates::settings::current_settings_mode >= 1; },
+      },
+      new renodx::utils::settings::Setting{
+          .key = "PsychoConeResponse",
+          .binding = &shader_injection.psycho_cone_response,
+          .default_value = 50.f,
+          .label = "PsychoV35 Cone Response",
+          .section = "Tone Mapping",
+          .tooltip = "Scales Psycho cone response relative to vanilla midgray slope. 50 = 1.00 neutral.",
+          .min = 0.f,
+          .max = 100.f,
+          .format = "%.2f",
+          .is_enabled = []() { return IsPsychoEnabled(); },
+          .parse = [](float value) { return value * 0.02f; },
+          .is_visible = []() { return IsPsychoEnabled() && renodx::templates::settings::current_settings_mode >= 1; },
+      },
+      new renodx::utils::settings::Setting{
+          .key = "PsychoPurity",
+          .binding = &shader_injection.psycho_purity,
+          .default_value = 100.f,
+          .label = "PsychoV35 Purity",
+          .section = "Tone Mapping",
+          .tooltip = "Controls Psycho adaptation-relative LMS purity. 100% = neutral.",
+          .min = 0.f,
+          .max = 200.f,
+          .format = "%.0f%%",
+          .is_enabled = []() { return IsPsychoEnabled(); },
+          .parse = [](float value) { return value * 0.01f; },
+          .is_visible = []() { return IsPsychoEnabled() && renodx::templates::settings::current_settings_mode >= 1; },
+      },
+      new renodx::utils::settings::Setting{
+          .key = "PsychoGamutCompression",
+          .binding = &shader_injection.psycho_gamut_compression,
+          .default_value = 100.f,
+          .label = "PsychoV35 Gamut Compression",
+          .section = "Tone Mapping",
+          .tooltip = "Controls Psycho target-gamut projection strength.",
+          .min = 0.f,
+          .max = 100.f,
+          .format = "%.0f%%",
+          .is_enabled = []() { return IsPsychoEnabled(); },
+          .parse = [](float value) { return value * 0.01f; },
+          .is_visible = []() { return IsPsychoEnabled() && renodx::templates::settings::current_settings_mode >= 2; },
+      },
+      new renodx::utils::settings::Setting{
+          .key = "PsychoGamutMode",
+          .binding = &shader_injection.psycho_gamut_mode,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = 0.f,
+          .label = "PsychoV35 Gamut Mode",
+          .section = "Tone Mapping",
+          .labels = {"BT709", "BT2020"},
+          .is_enabled = []() { return IsPsychoEnabled(); },
+          .is_visible = []() { return IsPsychoEnabled() && renodx::templates::settings::current_settings_mode >= 2; },
+      },
+  });
+  return created;
+}();
 
 void OnPresetOff() {
   renodx::utils::settings::UpdateSettings({
@@ -59,6 +140,11 @@ void OnPresetOff() {
       {"ColorGradeShadows", 50.f},
       {"ColorGradeContrast", 50.f},
       {"ColorGradeSaturation", 50.f},
+      {"PsychoCompression", 0.f},
+      {"PsychoConeResponse", 50.f},
+      {"PsychoPurity", 100.f},
+      {"PsychoGamutCompression", 100.f},
+      {"PsychoGamutMode", 0.f},
   });
 }
 

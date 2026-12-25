@@ -54,7 +54,7 @@ struct ShaderInjectData {
   float swap_chain_encoding;
   float swap_chain_encoding_color_space;
   float scene_encoding;
-  float sdr_camera_active;
+  float reserved_c57_w;
 
   // Existing extra value used by the swapchain proxy path.
   // This stays at c58.x / float index 32.
@@ -129,9 +129,6 @@ float4 shader_injection[11] : register(c50);
 #define RENODX_SWAP_CHAIN_ENCODING             shader_injection[7][0]
 #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE shader_injection[7][1]
 #define RENODX_COD4_SCENE_ENCODING             shader_injection[7][2]
-#ifndef RENODX_COD4_SDR_CAMERA
-#define RENODX_COD4_SDR_CAMERA                 shader_injection[7][3]
-#endif
 
 #define RENODX_CUSTOM_FLIP_UV_Y         shader_injection[8][0]
 #define RENODX_PSYCHO_COMPRESSION       shader_injection[8][1]
@@ -197,9 +194,6 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_SWAP_CHAIN_ENCODING             shader_injection.swap_chain_encoding
 #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE shader_injection.swap_chain_encoding_color_space
 #define RENODX_COD4_SCENE_ENCODING             shader_injection.scene_encoding
-#ifndef RENODX_COD4_SDR_CAMERA
-#define RENODX_COD4_SDR_CAMERA                 shader_injection.sdr_camera_active
-#endif
 
 #define RENODX_CUSTOM_FLIP_UV_Y         shader_injection.custom_flip_uv_y
 #define RENODX_PSYCHO_COMPRESSION       shader_injection.psycho_compression

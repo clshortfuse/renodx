@@ -21,10 +21,6 @@ float4 main(float4 vpos : SV_POSITION, float2 uv : TEXCOORD0)
     config.swap_chain_scaling_nits = min(max(RENODX_GRAPHICS_WHITE_NITS, 1.f), 203.f);
     config.swap_chain_clamp_nits = 203.f;
   }
-  if (RENODX_COD4_SDR_CAMERA > 0.5f) {
-    config.swap_chain_scaling_nits = min(RENODX_GRAPHICS_WHITE_NITS, 203.f);
-    config.swap_chain_clamp_nits = config.swap_chain_scaling_nits;
-  }
   config.swap_chain_output_preset = (RENODX_SWAP_CHAIN_ENCODING == renodx::draw::ENCODING_PQ)
                                         ? renodx::draw::SWAP_CHAIN_OUTPUT_PRESET_HDR10
                                         : ((RENODX_SWAP_CHAIN_ENCODING == renodx::draw::ENCODING_SCRGB)

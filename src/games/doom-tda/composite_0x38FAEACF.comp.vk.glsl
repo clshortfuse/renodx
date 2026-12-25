@@ -324,18 +324,13 @@ float _19(float _18)
 {
     // sRGB/BT.709 EOTF decode: gamma encoded -> linear.
     float _121;
-
-    if (RENODX_SDR_EOTF_EMULATION_UI == 0.f) {
-        if (_18 <= 0.040449999272823333740234375)
-        {
-            _121 = _18 / 12.9200000762939453125;
-        }
-        else
-        {
-            _121 = pow((_18 / 1.05499994754791259765625) + 0.0521326996386051177978515625, 2.400000095367431640625);
-        }
-    } else {
-        _121 = pow(_18, 2.2f);
+    if (_18 <= 0.040449999272823333740234375)
+    {
+        _121 = _18 / 12.9200000762939453125;
+    }
+    else
+    {
+        _121 = pow((_18 / 1.05499994754791259765625) + 0.0521326996386051177978515625, 2.400000095367431640625);
     }
     return _121;
 }
@@ -678,8 +673,12 @@ void main()
         _1014.x = _1525.x;
         _1014.y = _1525.y;
         _1014.z = _1525.z;
+        bool use_renodx_hdr = (RENODX_DIFFUSE_WHITE_NITS > 0.0)
+                              && (RENODX_PEAK_WHITE_NITS > 0.0)
+                              && (RENODX_TONE_MAP_TYPE > DOOM_TDA_TM_VANILLA);
+        float ui_nits = (use_renodx_hdr && RENODX_GRAPHICS_WHITE_NITS > 0.0) ? RENODX_GRAPHICS_WHITE_NITS : _962._m59;
         vec4 _1535 = _1014;
-        vec3 _1537 = _1535.xyz * _962._m59;
+        vec3 _1537 = _1535.xyz * ui_nits;
         _1014.x = _1537.x;
         _1014.y = _1537.y;
         _1014.z = _1537.z;
@@ -689,9 +688,9 @@ void main()
             vec3 _1556 = _663;
             imageStore(_1552, _624.xy, vec4(_84(_1556), 1.0));
         }
-        if (((_962._m70 & 8u) != 0u) == false)
+        if (!use_renodx_hdr && (((_962._m70 & 8u) != 0u) == false))
         {
-            // HDR scene brightness scale before compositing UI.
+            // HDR scene brightness scale before compositing UI (bypassed when RenoDX is active).
             _663 *= _962._m55;
         }
         // Linear BT.2020 UI-over-scene composite using UI alpha, then PQ encode for HDR output.

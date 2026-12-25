@@ -27,7 +27,55 @@ bool IsCustomHDRMode() {
       || IsPrismMode();
 }
 
-float3 ApplyPsychoV35HDRTonemap(float3 color, float native_gamma) {
+// Solve Skyrim SE's vanilla curve V_lin(X) = T(X^(1/2.2))^2.2 at V_lin(X) = 0.18.
+// Returns float3(anchor_in, anchor_out, baseline_cone) where baseline_cone = X * V_lin'(X) / V_lin(X)
+// = x * T'(x) / T(x) (the gamma 2.2 power cancels in log-slope).
+float3 ComputeSkyrimVanillaPsychoVAnchor(float4 parameters) {
+  static const float TARGET_OUT = 0.18f;
+  static const float TARGET_T = 0.45865645f;  // pow(0.18, 1 / 2.2)
+
+  if (parameters.z > 0.5f) {
+    // Filmic (Hejl-Burgess-Dawson): T(x) = a * ((fx*(6.2*fx+0.5))/(fx*(6.2*fx+1.7)+0.06))^2.2
+    float a = max(parameters.y, 0.f);
+    if (a <= 1e-4f) return float3(TARGET_OUT, TARGET_OUT, 1.f);
+
+    float fx;
+    float anchor_out = TARGET_OUT;
+    if (a > TARGET_T + 1e-3f) {
+      float r = pow(TARGET_T / a, 1.f / 2.20000005f);
+      float qa = 6.19999981f * (r - 1.f);
+      float qb = 1.70000005f * r - 0.5f;
+      float qc = 0.0599999987f * r;
+      float disc = max(qb * qb - 4.f * qa * qc, 0.f);
+      fx = (-qb - sqrt(disc)) / (2.f * qa);
+    } else {
+      fx = max(TARGET_T - 0.00400000019f, 1e-4f);
+      float f_num = fx * (fx * 6.19999981f + 0.5f);
+      float f_den = fx * (fx * 6.19999981f + 1.70000005f) + 0.0599999987f;
+      float t_val = a * pow(f_num / f_den, 2.20000005f);
+      anchor_out = max(pow(max(t_val, 0.f), 2.2f), 1e-4f);
+    }
+
+    float x = fx + 0.00400000019f;
+    float n_val = fx * (fx * 6.19999981f + 0.5f);
+    float d_val = fx * (fx * 6.19999981f + 1.70000005f) + 0.0599999987f;
+    float n_slope = 12.3999996f * fx + 0.5f;
+    float d_slope = 12.3999996f * fx + 1.70000005f;
+    float cone = 2.20000005f * x * (n_slope / max(n_val, 1e-6f) - d_slope / max(d_val, 1e-6f));
+    float anchor_in = clamp(pow(max(x, 1e-4f), 2.2f), 1e-4f, 65504.f);
+    return float3(anchor_in, anchor_out, max(cone, 0.01f));
+  }
+
+  // Extended Reinhard: T(x) = x * (a * x + 1) / (x + 1)
+  float a = max(parameters.y, 0.f);
+  float b = 1.f - TARGET_T;
+  float x = (2.f * TARGET_T) / (b + sqrt(b * b + 4.f * a * TARGET_T));
+  float cone = rcp(x + 1.f) + (a * x) / (a * x + 1.f);
+  float anchor_in = clamp(pow(max(x, 1e-4f), 2.2f), 1e-4f, 65504.f);
+  return float3(anchor_in, TARGET_OUT, max(cone, 0.01f));
+}
+
+float3 ApplyPsychoV35HDRTonemap(float3 color, float native_gamma, float4 parameters) {
   native_gamma = max(native_gamma, 1e-4f);
   float peak = max(RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.f), 1.f);
   // Reserve headroom for the EOTF emulation in RenderIntermediatePass,
@@ -36,13 +84,15 @@ float3 ApplyPsychoV35HDRTonemap(float3 color, float native_gamma) {
   if (RENODX_GAMMA_CORRECTION == 2.f) peak = renodx::color::correct::GammaSafe(peak, true, 2.4f);
   peak = pow(peak, rcp(native_gamma));
 
+  float3 anchor = ComputeSkyrimVanillaPsychoVAnchor(parameters);
+
   color = renodx::tonemap::psychov::psychotm_test35(
       SafePositive(color), peak,
       RENODX_TONE_MAP_EXPOSURE, RENODX_TONE_MAP_HIGHLIGHTS, RENODX_TONE_MAP_SHADOWS,
       max(RENODX_TONE_MAP_CONTRAST, 1e-4f), RENODX_TONE_MAP_SATURATION,
       1.f, 100.f, 1.f, 1.f, 0,
-      max(RENODX_PSYCHOV35_CONE_RESPONSE, 1e-4f),
-      0.18f.xxx, 0.18f.xxx,
+      anchor.z * max(RENODX_PSYCHOV35_CONE_RESPONSE, 0.01f),
+      anchor.x.xxx, anchor.y.xxx,
       RENODX_PSYCHOV35_GAMUT_COMPRESSION,
       RENODX_PSYCHOV35_GAMUT_MODE > 0.5f ? 1 : 0,
       1.f, RENODX_PSYCHOV35_COMPRESSION,

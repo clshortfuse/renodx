@@ -2200,9 +2200,6 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 
 ShaderInjectData shader_injection;
 
-// Thermal feedback remains active even when the optional spatial blur is absent.
-std::atomic_bool sdr_camera_seen = false;
-
 float current_settings_mode = 0;
 #if 0  // Automatic DX9 output unclamper disabled
 float dx9_auto_output_unclamp_mode = 2.f;
@@ -6402,7 +6399,6 @@ void OnPresent(reshade::api::command_queue* queue,
   if (device == nullptr) return;
 
   if (device->get_api() == reshade::api::device_api::d3d9) {
-    shader_injection.sdr_camera_active = (sdr_camera_seen.exchange(false, std::memory_order_relaxed) ? 1.f : 0.f);
     static float output_encoding = -1.f;
     if (output_encoding != shader_injection.swap_chain_encoding) {
       output_encoding = shader_injection.swap_chain_encoding;
@@ -6521,11 +6517,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                     .pixel_shader = __swap_chain_proxy_pixel_shader_dx12,
                 },
             },
-        };
-
-        custom_shaders.at(0x6EFB71DE).on_draw = [](reshade::api::command_list*) {
-          sdr_camera_seen.store(true, std::memory_order_relaxed);
-          return true;
         };
 
         // Always register Present so Windowed Borderless works even when the

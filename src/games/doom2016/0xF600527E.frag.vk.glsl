@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "shared.h"
+#include "tonemappers.glsl"
 
 float _105;
 
@@ -722,7 +723,7 @@ void main()
         float peak = settings.peak_nits / settings.paper_white;
         float sceneMax = max(c.r, max(c.g, c.b));
         float sdrMax = max(param_65.r, max(param_65.g, param_65.b));
-        if (settings.tone_mapper > 0.0 && peak > 1.0 && sdrMax > 0.5 && gamma > 0.0)
+        if (settings.tone_mapper == 1.0 && peak > 1.0 && sdrMax > 0.5 && gamma > 0.0)
         {
             // Solve the game's Hable curve for 0.5 linear, including grade gamma.
             // Continue its tangent as in Eternal, using a single gain for all channels.
@@ -752,6 +753,54 @@ void main()
             vec3 sceneHue = c * (referenceMax / max(sceneMax, 1e-6));
             float blend = (1.0 - settings.hue_preservation) * smoothstep(0.5, 1.0, sdrMax);
             outputColor = linearSRGB(mix(reference, sceneHue, blend) * gain);
+        }
+        else if (settings.tone_mapper >= 2.0)
+        {
+            float targetPeak = max(peak, 1.0);
+            float anchorIn = 0.18;
+            float coneBase = 1.0;
+            if (gamma > 0.0)
+            {
+                // Match vanilla Hable + grade gamma output midgray (0.18) and its local slope.
+                float scale = max(freqHigh_fragmentUniforms.colorcorrectioncurve1.z, 1e-6);
+                float y = pow(0.18 / scale, 1.0 / gamma);
+                float ratio = y + freqHigh_fragmentUniforms.colorcorrectioncurve0.w;
+                float a = ShoStren * (1.0 - ratio);
+                float b = freqHigh_fragmentUniforms.colorcorrectioncurve1.x - ratio * LinStren;
+                float k = freqHigh_fragmentUniforms.colorcorrectioncurve1.y - ratio * ToeStren * ToeDenom;
+                float root = sqrt(max(b * b - 4.0 * a * k, 0.0));
+                float solved = (b < 0.0) ? (root - b) / max(2.0 * a, 1e-6)
+                                         : -2.0 * k / max(root + b, 1e-6);
+                if (solved > 1e-4)
+                {
+                    anchorIn = solved;
+                    float denominator = anchorIn * (anchorIn * ShoStren + LinStren) + ToeStren * ToeDenom;
+                    float slope = 0.18 * gamma * root / max(y * denominator, 1e-6);
+                    coneBase = clamp(anchorIn * slope / 0.18, 0.25, 4.0);
+                }
+            }
+
+            vec3 mapped;
+            if (settings.tone_mapper == 2.0)
+            {
+                mapped = psychotm_test35(
+                    c,
+                    targetPeak,
+                    settings.psycho_purity,
+                    max(coneBase * settings.psycho_cone_response, 1e-4),
+                    vec3(anchorIn),
+                    vec3(0.18),
+                    settings.psycho_gamut_compression,
+                    int(settings.psycho_gamut_mode + 0.5),
+                    settings.psycho_compression,
+                    3,
+                    2.0);
+            }
+            else
+            {
+                mapped = prismToneMap(c * (0.18 / anchorIn), targetPeak);
+            }
+            outputColor = linearSRGB(max(mapped, vec3(0.0)));
         }
     }
     out_FragColor1.rgb = outputColor;
