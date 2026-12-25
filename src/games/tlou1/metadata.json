@@ -1,0 +1,28 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "tlou1",
+  "title": "The Last of Us Part I",
+  "maintainers": [
+    "GreatDanish"
+  ],
+  "summary": "Adds configurable HDR tone mapping that keeps the vanilla grade to The Last of Us Part I.",
+  "tags": [
+    "hdr",
+    "tone-mapping",
+    "vanilla-grade"
+  ],
+  "status": "beta",
+  "header": "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1888930/header.jpg",
+  "notes": [
+    "Beta: functionality is incomplete and still under development.",
+    "Keep the in-game Brightness slider at 0 and HUD Brightness slider at 5.",
+    "For HDR output, enable HDR in Windows and in game."
+  ],
+  "deploy": {
+    "steam_appid": 1888930,
+    "api": "d3d12",
+    "architecture": [
+      "x64"
+    ]
+  }
+}
