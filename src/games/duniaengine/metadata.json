@@ -37,7 +37,8 @@
   ],
   "deploy": {
     "architecture": [
-      "x86"
+      "x86",
+      "x64"
     ]
   }
 }

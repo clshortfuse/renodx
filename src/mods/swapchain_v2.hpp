@@ -946,10 +946,9 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
 
-  const auto& desc = data->swapchain_desc;
-  if (hwnd != nullptr && !resize && utils::swapchain::IsDXGI(swapchain)
-      && (desc.present_mode == static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
-          || desc.present_mode == static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_DISCARD))) {
+  // Match by swapchain, not by the device's current desc: games that create the
+  // replacement swapchain before releasing the old one have already overwritten it.
+  if (hwnd != nullptr && !resize && utils::swapchain::IsDXGI(swapchain)) {
     if (auto pair = flip_swapchains_by_window.find(hwnd);
         pair != flip_swapchains_by_window.end()) {
       pair->second.erase(swapchain);
