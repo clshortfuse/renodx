@@ -271,19 +271,11 @@ float3 ApplySDRTonemap(float3 exposed) {
   return saturate(ApplySDRCurve(exposed) * TONEMAP_CONSTANTS.fRcpMappedWhitePoint);
 }
 
-#if POSTCHAINMERGE_HDR
 // ApplySDRTonemap past SDR white: the SDR curve up to 0.18, then the weighted harmonic mean of the curve and its
 // tangent at 0.18, which keeps the curve's shoulder and maps white_clip (exposed) to peak (SDR white = 1). Inputs past
 // white_clip keep rising a little above peak. The linear curve has no shoulder, so it rolls off toward peak instead.
-// The tonal grading sliders apply first, anchored at the pivot.
 float3 ApplySDRTonemapExtended(float3 exposed, float peak, float white_clip = 100.f) {
   const float PIVOT = 0.18f;
-  exposed = ApplyAnchoredTonalGrading(
-      exposed, PIVOT, PIVOT,
-      RENODX_TONE_MAP_CONTRAST, 0.1f * pow(RENODX_TONE_MAP_FLARE, 10.f),
-      RENODX_TONE_MAP_CONTRAST_HIGHLIGHTS, RENODX_TONE_MAP_CONTRAST_SHADOWS,
-      RENODX_TONE_MAP_HIGHLIGHTS, RENODX_TONE_MAP_SHADOWS);
-
   float rcp_white = TONEMAP_CONSTANTS.fRcpMappedWhitePoint;
 #if POSTCHAINMERGE_TONEMAP == 0
   return renodx::tonemap::CInfinityRollOff(exposed * rcp_white, peak, PIVOT);
@@ -317,7 +309,6 @@ float3 ApplySDRTonemapExtended(float3 exposed, float peak, float white_clip = 10
   return select(exposed > PIVOT, blended, sdr) * rcp_white;
 #endif
 }
-#endif
 
 // The vertical fade adds vParams2.rgb from the top of the screen, gone by 1 / vParams2.w. MergePIP has none of these.
 float3 ComposeVignetteNoiseAndVerticalFade(PixelSetup setup, float3 tonemapped) {
@@ -368,19 +359,22 @@ float3 SampleColorGradingLUT(float3 color) {
   return srvColorCorrectionVolume.SampleLevel(samplerLinearClampNode, (lut_coord * 0.9375f) + 0.03125f, 0.f).rgb;
 }
 
-// The game's SDR path from the tonemap curve on. Its output is sRGB-encoded; alpha, which only MergePIP writes, is the
-// graded luminance before dithering.
-float4 ApplySDRPostChain(PixelSetup setup, float3 exposed) {
-  float3 composed = ComposeVignetteNoiseAndVerticalFade(setup, ApplySDRTonemap(exposed));
-  float3 graded = SampleColorGradingLUT(composed);
-  float luminance = dot(graded, GAME_BT709_LUMINANCE);
+// The game's SDR output: sRGB-encoded, with up to half an 8-bit step of dither either way at full strength. Alpha,
+// which only MergePIP writes, is the luminance before dithering.
+float4 DitherSDROutput(PixelSetup setup, float3 encoded) {
+  float luminance = dot(encoded, GAME_BT709_LUMINANCE);
   [branch]
   if (FX_DITHER_STRENGTH != 0.f) {
-    // Up to half an 8-bit step either way at full strength.
     float dither = (renodx::random::Generate(setup.dither_seed) * (1.f / 255.f)) - (0.5f / 255.f);
-    graded += dither * FX_DITHER_STRENGTH;
+    encoded += dither * FX_DITHER_STRENGTH;
   }
-  return float4(graded, luminance);
+  return float4(encoded, luminance);
+}
+
+// The game's SDR path from the tonemap curve on.
+float4 ApplySDRPostChain(PixelSetup setup, float3 exposed) {
+  float3 composed = ComposeVignetteNoiseAndVerticalFade(setup, ApplySDRTonemap(exposed));
+  return DitherSDROutput(setup, SampleColorGradingLUT(composed));
 }
 
 #if POSTCHAINMERGE_HDR
@@ -441,6 +435,7 @@ float4 ApplyHDRPostChain(PixelSetup setup, float3 exposed) {
   float3 dithered = DitherPQ(pq, setup.dither_seed, FX_DITHER_STRENGTH);
   return float4(renodx::color::pq::Decode(dithered) / 0.008f, dot(hdr_color, GAME_BT709_LUMINANCE));
 }
+#endif
 
 // Carries the SDR grade to HDR per channel, in the primaries the tone map ran in: each channel moves off the graded
 // value by HDR's difference from SDR times the grade's gain from its black, (graded - black) / SDR. Fades, dimmed or
@@ -485,10 +480,14 @@ float3 ApplyLUTScaling(inout float3 sdr_graded, float3 sdr_composed) {
   return lut_black;
 }
 
-// HDR output for every tone mapper but Vanilla, built from the game's SDR path. HDR_Resolve shows
-// GAME_HDR_BRIGHTNESS_SCALE at UI brightness, so the scene is scaled for its white to show at game brightness.
-float3 ApplyRenoDXPostChain(PixelSetup setup, float3 exposed) {
-  // Enhanced tone maps, carries the grade over and emulates the SDR EOTF in the custom primaries.
+// Every tone mapper but Vanilla, built from the game's SDR chain; HDR and SDR output run the same chain, SDR with its
+// peak at SDR white. SDR (3) is the game's chain as is. Enhanced tone maps, carries the grade over and emulates the SDR
+// EOTF in the custom primaries. HDR_Resolve shows GAME_HDR_BRIGHTNESS_SCALE at UI brightness, so HDR output is scaled
+// for its white to show at game brightness.
+float4 ApplyRenoDXPostChain(PixelSetup setup, float3 exposed) {
+  float3 sdr_composed = ComposeVignetteNoiseAndVerticalFade(setup, ApplySDRTonemap(exposed));
+  float3 sdr_graded = renodx::color::srgb::DecodeSafe(SampleColorGradingLUT(sdr_composed));
+
   float3x3 to_working = renodx::color::IDENTITY_MAT;
   float3x3 from_working = renodx::color::IDENTITY_MAT;
   if (RENODX_TONE_MAP_TYPE == 2.f) {
@@ -496,31 +495,36 @@ float3 ApplyRenoDXPostChain(PixelSetup setup, float3 exposed) {
     from_working = CUSTOM_PRIMARIES_TO_BT709_MAT;
   }
 
-  float3 linear_color;
-  if (RENODX_TONE_MAP_TYPE == 3.f) {  // SDR
-    linear_color = renodx::color::srgb::DecodeSafe(ApplySDRPostChain(setup, exposed).rgb);
-  } else {  // RenoDX (Vanilla+ and Enhanced)
+  float3 linear_color = sdr_graded;
+  [branch]
+  if (RENODX_TONE_MAP_TYPE != 3.f) {
+    // The tone sliders, anchored at mid gray.
+    float3 tone_graded = ApplyAnchoredTonalGrading(
+        mul(to_working, exposed), 0.18f, 0.18f,
+        RENODX_TONE_MAP_CONTRAST, 0.1f * pow(RENODX_TONE_MAP_FLARE, 10.f),
+        RENODX_TONE_MAP_CONTRAST_HIGHLIGHTS, RENODX_TONE_MAP_CONTRAST_SHADOWS,
+        RENODX_TONE_MAP_HIGHLIGHTS, RENODX_TONE_MAP_SHADOWS);
+#if POSTCHAINMERGE_HDR
     // The peak with SDR white at 1, inverted for HDR_Resolve's SDR EOTF emulation.
     float peak = RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS;
     if (RENODX_SDR_EOTF_EMULATION != 0.f) {
       peak = renodx::color::correct::Gamma(peak, true);
     }
+#else
+    // SDR white, which the emulation leaves in place.
+    float peak = 1.f;
+#endif
+    float3 composed = ComposeVignetteNoiseAndVerticalFade(
+        setup, mul(from_working, ApplySDRTonemapExtended(tone_graded, peak)));
 
-    float3 tonemapped = mul(from_working, ApplySDRTonemapExtended(mul(to_working, exposed), peak));
-    float3 composed = ComposeVignetteNoiseAndVerticalFade(setup, tonemapped);
-
-    // The LUT is sampled at the game's SDR input, and the grade carried over to HDR.
-    float3 sdr_composed = ComposeVignetteNoiseAndVerticalFade(setup, ApplySDRTonemap(exposed));
-    float3 sdr_graded = renodx::color::srgb::DecodeSafe(SampleColorGradingLUT(sdr_composed));
+    // The LUT is sampled at the game's SDR input, and the grade carried over.
     float3 lut_black = ApplyLUTScaling(sdr_graded, sdr_composed);
-
     float3 upgraded = UpgradeToneMapPerChannel(
         mul(to_working, composed), mul(to_working, sdr_composed), mul(to_working, sdr_graded),
         mul(to_working, lut_black));
-    linear_color = mul(from_working, upgraded);
 
     // LUT Strength blends the finished grade toward the ungraded color.
-    linear_color = lerp(composed, linear_color, COLOR_GRADE_LUT_STRENGTH);
+    linear_color = lerp(composed, mul(from_working, upgraded), COLOR_GRADE_LUT_STRENGTH);
 
     // Highlights are found in the scene before tone mapping, where mid gray is 0.18.
     linear_color = renodx::color::bt709::from::BT2020(ApplyAnchoredSaturationGrading(
@@ -528,6 +532,7 @@ float3 ApplyRenoDXPostChain(PixelSetup setup, float3 exposed) {
         0.18f, RENODX_TONE_MAP_SATURATION, RENODX_TONE_MAP_HIGHLIGHT_SATURATION, RENODX_TONE_MAP_DECHROMA));
   }
 
+#if POSTCHAINMERGE_HDR
   // HDR_Resolve applies SDR EOTF emulation, so the game brightness scale goes between emulating and undoing it. The
   // inverse below stays in BT.709 to cancel HDR_Resolve's emulation.
   if (RENODX_SDR_EOTF_EMULATION != 0.f) {
@@ -539,9 +544,22 @@ float3 ApplyRenoDXPostChain(PixelSetup setup, float3 exposed) {
   }
 
   // Per channel, as HDR_Resolve emulates the SDR EOTF; the extended curve and the LUT can both pass the peak.
-  return min(linear_color * GAME_HDR_BRIGHTNESS_SCALE, ComputeRenoDXOutputPeak());
-}
+  float3 color = min(linear_color * GAME_HDR_BRIGHTNESS_SCALE, ComputeRenoDXOutputPeak());
+  return float4(color, dot(color, GAME_BT709_LUMINANCE));
+#else
+  // On a 2.2 display, sRGB encoding already produces BT.709 SDR EOTF emulation; Enhanced emulates it in the custom
+  // primaries and encodes with 2.2 so HDR_ResolvePC_GammaAdjust_PS passes it straight through. With emulation off,
+  // sRGB encoding lets HDR_ResolvePC_GammaAdjust_PS re-encode for 2.2 to show the sRGB curve.
+  float3 encoded;
+  if (RENODX_SDR_EOTF_EMULATION != 0.f && RENODX_TONE_MAP_TYPE == 2.f) {
+    linear_color = mul(from_working, renodx::color::correct::GammaSafe(mul(to_working, linear_color)));
+    encoded = renodx::color::gamma::Encode(saturate(linear_color), 2.2f);
+  } else {
+    encoded = renodx::color::srgb::Encode(saturate(linear_color));
+  }
+  return DitherSDROutput(setup, encoded);
 #endif
+}
 
 #if POSTCHAINMERGE_PIP
 float4 main(
@@ -574,18 +592,17 @@ void main(
 #endif
   float3 exposed = ApplyExposure(bloomed_scene);
 
-#if POSTCHAINMERGE_HDR
   float4 output;
   [branch]
   if (RENODX_TONE_MAP_TYPE != 0.f) {
-    float3 color = ApplyRenoDXPostChain(setup, exposed);
-    output = float4(color, dot(color, GAME_BT709_LUMINANCE));
+    output = ApplyRenoDXPostChain(setup, exposed);
   } else {
+#if POSTCHAINMERGE_HDR
     output = ApplyHDRPostChain(setup, exposed);
-  }
 #else
-  float4 output = ApplySDRPostChain(setup, exposed);
+    output = ApplySDRPostChain(setup, exposed);
 #endif
+  }
 
 #if POSTCHAINMERGE_PIP
   return output;

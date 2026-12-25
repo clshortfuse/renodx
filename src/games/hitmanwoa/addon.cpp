@@ -11,10 +11,15 @@
 
 #include <embed/shaders.h>
 
+#include <atomic>
+#include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "../../mods/shader.hpp"
 #include "../../utils/date.hpp"
+#include "../../utils/mutex.hpp"
 #include "../../utils/platform.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/swapchain.hpp"
@@ -28,19 +33,72 @@ namespace {
 ShaderInjectData shader_injection;
 
 constexpr float FALLBACK_PEAK_NITS = 1000.f;
+constexpr float SDR_WHITE_NITS = 203.f;
 renodx::utils::settings::Setting* tone_map_peak_nits_setting = nullptr;
+renodx::utils::settings::Setting* tone_map_game_nits_setting = nullptr;
+renodx::utils::settings::Setting* tone_map_ui_nits_setting = nullptr;
 
 renodx::mods::shader::CustomShaders custom_shaders = {__ALL_CUSTOM_SHADERS};
+
+// Whether the game runs its HDR or SDR shaders, from the HDR_Resolve build that ran last: its HDR setting picks one
+// chain, and HDR_Resolve, its last pass, comes in both.
+std::atomic<bool> is_hdr_output = false;
+
+bool IsHdrOutput() {
+  return is_hdr_output;
+}
+
+// In SDR output, Peak, Game and UI Brightness are hidden and overridden to the same value so every ratio is 1
+// (including for HDR_ResolveGamma22_CS, which reads the HDR post chain), while leaving saved HDR settings intact.
+float ParseBrightnessNits(float value) {
+  return (IsHdrOutput() ? value : SDR_WHITE_NITS);
+}
 
 // Every tone mapper but Vanilla uses the mod's output; SDR (3) shows the game's SDR look in HDR as a reference.
 bool IsRenoDXOutput() {
   return shader_injection.tone_map_type != 0.f;
 }
 
-// The RenoDX tone mappers only exist in the game's HDR shaders; in SDR output every type but Vanilla acts alike.
 bool IsRenoDXToneMapper() {
-  return hitmanwoa::display::nvapi_hdr::IsHdrOutput()
-         && (shader_injection.tone_map_type == 1.f || shader_injection.tone_map_type == 2.f);
+  return shader_injection.tone_map_type == 1.f || shader_injection.tone_map_type == 2.f;
+}
+
+const std::vector<std::string> TONE_MAP_TYPE_LABELS = {"Vanilla", "RenoDX (Vanilla+)", "RenoDX (Enhanced)", "SDR"};
+const std::string TONE_MAP_TYPE_HDR_TOOLTIP =
+    "How the image is fit to your display."
+    "\nVanilla: the game's tone mapper."
+    "\nRenoDX (Vanilla+): based on the game's tone mapper, with HDR support and adjustable."
+    "\nRenoDX (Enhanced): Vanilla+, with custom-tuned hues and saturation.";
+const std::string TONE_MAP_TYPE_SDR_BASE_TOOLTIP =
+    "How the image is fit to your display."
+    "\nVanilla: the game's tone mapper."
+    "\nRenoDX (Vanilla+): based on the game's tone mapper, adjustable."
+    "\nRenoDX (Enhanced): Vanilla+, with custom-tuned hues and saturation.";
+const std::string TONE_MAP_TYPE_SDR_OPTION_TOOLTIP = "\nSDR: the game's SDR look, for comparison.";
+
+const std::string SDR_EOTF_EMULATION_HDR_TOOLTIP =
+    "Matches the deeper shadows the game has on a typical SDR display (gamma 2.2)."
+    "\nOff: uses the sRGB curve instead, with brighter shadows.";
+const std::string SDR_EOTF_EMULATION_SDR_TOOLTIP =
+    "2.2: keeps the game's normal gamma 2.2 shadows on a typical SDR display."
+    "\nOff: outputs the sRGB curve instead, with brighter shadows.";
+
+renodx::utils::settings::Setting* tone_map_type_setting = nullptr;
+renodx::utils::settings::Setting* sdr_eotf_emulation_setting = nullptr;
+bool applied_hdr_output = true;
+bool tone_map_type_lists_sdr = true;
+
+// SDR (3) is a reference for HDR output. In SDR output its option and tooltip line are listed only while it is
+// selected, since the slider needs a label for its value; choosing another drops them. Runs on the thread that draws
+// the overlay.
+void UpdateToneMapTypeOptions() {
+  const bool is_hdr = IsHdrOutput();
+  const bool lists_sdr = is_hdr || tone_map_type_setting->GetValue() == 3.f;
+  tone_map_type_lists_sdr = lists_sdr;
+  tone_map_type_setting->labels.assign(
+      TONE_MAP_TYPE_LABELS.begin(), TONE_MAP_TYPE_LABELS.end() - (lists_sdr ? 0 : 1));
+  const std::string& base_tooltip = (is_hdr ? TONE_MAP_TYPE_HDR_TOOLTIP : TONE_MAP_TYPE_SDR_BASE_TOOLTIP);
+  tone_map_type_setting->tooltip = (lists_sdr ? base_tooltip + TONE_MAP_TYPE_SDR_OPTION_TOOLTIP : base_tooltip);
 }
 
 renodx::utils::settings::Settings settings = {
@@ -55,10 +113,11 @@ renodx::utils::settings::Settings settings = {
         .min = 48.f,
         .max = 10000.f,
         .is_enabled = &IsRenoDXToneMapper,
-        .is_visible = &hitmanwoa::display::nvapi_hdr::IsHdrOutput,
+        .parse = &ParseBrightnessNits,
+        .is_visible = &IsHdrOutput,
         .is_logarithmic = true,
     },
-    new renodx::utils::settings::Setting{
+    tone_map_game_nits_setting = new renodx::utils::settings::Setting{
         .key = "ToneMapGameNits",
         .binding = &shader_injection.diffuse_white_nits,
         .default_value = 203.f,
@@ -68,9 +127,10 @@ renodx::utils::settings::Settings settings = {
         .min = 48.f,
         .max = 500.f,
         .is_enabled = &IsRenoDXOutput,
-        .is_visible = &hitmanwoa::display::nvapi_hdr::IsHdrOutput,
+        .parse = &ParseBrightnessNits,
+        .is_visible = &IsHdrOutput,
     },
-    new renodx::utils::settings::Setting{
+    tone_map_ui_nits_setting = new renodx::utils::settings::Setting{
         .key = "ToneMapUINits",
         .binding = &shader_injection.graphics_white_nits,
         .default_value = 203.f,
@@ -80,30 +140,28 @@ renodx::utils::settings::Settings settings = {
         .min = 48.f,
         .max = 500.f,
         .is_enabled = &IsRenoDXOutput,
-        .is_visible = &hitmanwoa::display::nvapi_hdr::IsHdrOutput,
+        .parse = &ParseBrightnessNits,
+        .is_visible = &IsHdrOutput,
     },
-    new renodx::utils::settings::Setting{
+    tone_map_type_setting = new renodx::utils::settings::Setting{
         .key = "ToneMapType",
         .binding = &shader_injection.tone_map_type,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 2.f,
         .label = "Tone Mapper",
         .section = "Tone Mapping",
-        .tooltip = "How the image is fit to your display."
-                   "\nVanilla: the game's HDR."
-                   "\nRenoDX (Vanilla+): the game's SDR look, extended to your display's peak brightness."
-                   "\nRenoDX (Enhanced): the same, with primaries tuned for more natural hues and saturation."
-                   "\nSDR: the game's SDR look, for comparison.",
-        .labels = {"Vanilla", "RenoDX (Vanilla+)", "RenoDX (Enhanced)", "SDR"},
+        .tooltip = TONE_MAP_TYPE_HDR_TOOLTIP + TONE_MAP_TYPE_SDR_OPTION_TOOLTIP,
+        .labels = TONE_MAP_TYPE_LABELS,
+        .on_change_value = [](float /*previous*/, float /*current*/) { UpdateToneMapTypeOptions(); },
     },
-    new renodx::utils::settings::Setting{
+    sdr_eotf_emulation_setting = new renodx::utils::settings::Setting{
         .key = "SDREOTFEmulation",
         .binding = &shader_injection.sdr_eotf_emulation,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
         .label = "SDR EOTF Emulation",
         .section = "Tone Mapping",
-        .tooltip = "Matches the slightly darker shadows the game has on a typical SDR display (gamma 2.2).",
+        .tooltip = SDR_EOTF_EMULATION_HDR_TOOLTIP,
         .labels = {"Off", "2.2"},
         .is_enabled = &IsRenoDXOutput,
     },
@@ -293,8 +351,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Effects",
         .tooltip = "How strong the game's dithering is: fine noise that hides banding.",
         .max = 100.f,
-        // The RenoDX tone mappers don't dither.
-        .is_enabled = []() { return !IsRenoDXToneMapper(); },
+        // Every tone mapper but Vanilla leaves HDR output undithered.
+        .is_enabled = []() { return !(IsHdrOutput() && IsRenoDXOutput()); },
         .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
@@ -371,24 +429,27 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = std::string("- Requires HDR on in Windows and in game\n"
+        .label = std::string("- For HDR, turn HDR on in Windows and in game\n"
                              "- Exclusive fullscreen runs as a borderless window\n"
                              "- The game's GAMMA CORRECTION and MAX. INTENSITY sliders only apply with the Vanilla tone mapper"),
         .section = "About",
     },
 };
 
-// The display's HDR peak becomes the default on the first HDR output. It is only reported while Windows HDR is on;
-// without that the fallback stays for the session.
-void OnFirstHdrOutput(reshade::api::swapchain* swapchain) {
+// The display's HDR peak becomes the default once detected. It is only reported while Windows HDR is on, so HDR
+// transitions retry until a positive peak is read; until then the fallback stays.
+bool OnHdrOutput(reshade::api::swapchain* swapchain) {
   const auto detected_peak_nits = renodx::utils::swapchain::GetPeakNits(swapchain);
-  tone_map_peak_nits_setting->can_reset = detected_peak_nits.has_value() && *detected_peak_nits > 0.f;
+  if (!detected_peak_nits.has_value() || *detected_peak_nits <= 0.f) return false;
 
+  const std::unique_lock lock(renodx::utils::mutex::global_mutex);
   const bool was_using_default = tone_map_peak_nits_setting->GetValue() == tone_map_peak_nits_setting->default_value;
-  tone_map_peak_nits_setting->default_value = (tone_map_peak_nits_setting->can_reset ? *detected_peak_nits : FALLBACK_PEAK_NITS);
+  tone_map_peak_nits_setting->can_reset = true;
+  tone_map_peak_nits_setting->default_value = *detected_peak_nits;
   if (was_using_default) {
     tone_map_peak_nits_setting->Set(tone_map_peak_nits_setting->default_value)->Write();
   }
+  return true;
 }
 
 // Off: the defaults, with the ones that change the game's look set to vanilla.
@@ -403,6 +464,34 @@ void OnPresetOff() {
       {"FxSharpeningType", 0.f},
       {"FxDitherStrength", 100.f},
   });
+}
+
+// The overlay is drawn during present, and mods::shader uploads shader_injection later in present, so output-mode
+// option, tooltip and brightness updates happen here on the same thread.
+void OnPresent(
+    reshade::api::command_queue* /*queue*/,
+    reshade::api::swapchain* /*swapchain*/,
+    const reshade::api::rect* /*source_rect*/,
+    const reshade::api::rect* /*dest_rect*/,
+    uint32_t /*dirty_rect_count*/,
+    const reshade::api::rect* /*dirty_rects*/) {
+  const bool is_hdr = IsHdrOutput();
+  const bool hdr_changed = (is_hdr != applied_hdr_output);
+  if (hdr_changed) {
+    applied_hdr_output = is_hdr;
+    {
+      const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+      tone_map_peak_nits_setting->Write();
+      tone_map_game_nits_setting->Write();
+      tone_map_ui_nits_setting->Write();
+    }
+    sdr_eotf_emulation_setting->tooltip = (is_hdr ? SDR_EOTF_EMULATION_HDR_TOOLTIP : SDR_EOTF_EMULATION_SDR_TOOLTIP);
+  }
+
+  const bool lists_sdr = is_hdr || tone_map_type_setting->GetValue() == 3.f;
+  if (hdr_changed || lists_sdr != tone_map_type_lists_sdr) {
+    UpdateToneMapTypeOptions();
+  }
 }
 
 bool initialized = false;
@@ -422,10 +511,25 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       if (!reshade::register_addon(h_module)) return FALSE;
 
       if (!initialized) {
-        hitmanwoa::display::nvapi_hdr::on_first_hdr_output = &OnFirstHdrOutput;
+        hitmanwoa::display::nvapi_hdr::on_hdr_output = &OnHdrOutput;
 
         renodx::mods::shader::on_create_pipeline_layout = &hitmanwoa::pipeline_layouts::OnCreatePipelineLayout;
         renodx::mods::shader::on_init_pipeline_layout = &hitmanwoa::pipeline_layouts::OnInitPipelineLayout;
+
+        // HDR_Resolve: the PC pixel shaders, then the compute shaders VR uses, normal and VR.
+        for (const auto& [hash, is_hdr] : {
+                 std::pair{0xB8C4A20Fu, true},   // HDR_ResolvePC_PQ_PS
+                 std::pair{0xE4C40E47u, false},  // HDR_ResolvePC_GammaAdjust_PS
+                 std::pair{0x15529BF2u, true},   // HDR_ResolvePQ_CS
+                 std::pair{0xB410FA1Du, true},   // HDR_ResolvePQ_CS
+                 std::pair{0x3AF74C6Bu, false},  // HDR_ResolveGamma22_CS
+                 std::pair{0x8D95052Cu, false},  // HDR_ResolveGamma22_CS
+             }) {
+          custom_shaders.at(hash).on_draw = [is_hdr](reshade::api::command_list* /*cmd_list*/) {
+            is_hdr_output = is_hdr;
+            return true;
+          };
+        }
 
         renodx::mods::shader::expected_constant_buffer_space = 50;
         renodx::mods::shader::expected_constant_buffer_index = 13;
@@ -435,8 +539,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       }
 
       hitmanwoa::display::Use(fdw_reason);
+      reshade::register_event<reshade::addon_event::present>(OnPresent);
       break;
     case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::present>(OnPresent);
       hitmanwoa::display::Use(fdw_reason);
       reshade::unregister_addon(h_module);
       break;

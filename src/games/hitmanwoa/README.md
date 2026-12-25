@@ -1,6 +1,6 @@
 # HITMAN World of Assassination
 
-RenoDX mod for HITMAN World of Assassination (HITMAN 3, D3D12). It keeps the game's HDR rendering, changes how HDR reaches the display, and adds tone mappers, grading controls, an Enhanced bloom, better LUT sampling and better sharpening. The Off preset puts every setting that changes the look back to Vanilla.
+RenoDX mod for HITMAN World of Assassination (HITMAN 3, D3D12). It keeps the game's HDR and SDR rendering, changes how HDR reaches the display, and adds tone mappers for both, grading controls, an Enhanced bloom, better LUT sampling and better sharpening. The Off preset puts every setting that changes the look back to Vanilla.
 
 ## Folders
 
@@ -33,7 +33,7 @@ This builds `build/Release/renodx-hitmanwoa.addon64`. Copy it next to `HITMAN3.e
 ## Checking a change
 
 1. Compare the shaders you changed with the game's, as described above.
-2. Start the game with HDR on. The Dubai benchmark loads a HITMAN 3 level and needs no input: `HITMAN3.exe -ao START_BENCHMARK true -ao BENCHMARK_SCENE_INDEX 1 -ao AUTO_QUIT_ENGINE 300`. HITMAN 1 and 2 levels use other shaders (`H2` and the gamma 2 LUT builder instead of `HC2` and the linear one), so also check one of those in play.
+2. Start the game with HDR on, and also check with HDR off (SDR) and toggling HDR off and on in game. The Dubai benchmark loads a HITMAN 3 level and needs no input: `HITMAN3.exe -ao START_BENCHMARK true -ao BENCHMARK_SCENE_INDEX 1 -ao AUTO_QUIT_ENGINE 300`. HITMAN 1 and 2 levels use other shaders (`H2` and the gamma 2 LUT builder instead of `HC2` and the linear one), so also check one of those in play.
 3. Do the in-game checks in the README of each folder you changed.
 
 HDR on AMD GPUs isn't supported; see [display](display/README.md).

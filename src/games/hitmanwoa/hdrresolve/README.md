@@ -30,7 +30,7 @@ Every other tone mapper uses `ApplyRenoDXResolve`, which ignores the game's gamm
 - **SDR pixel shader**: the game's SDR image is sRGB-encoded. Without emulation it is re-encoded so a 2.2 display shows the sRGB curve; with emulation it passes through unchanged.
 - **SDR compute shader**: encodes the linear HDR image with sRGB (emulation) or 2.2.
 
-**SDR EOTF Emulation** (2.2 by default): the game was graded on displays that decode its sRGB-encoded output with a 2.2 power, which makes shadows a little darker. Emulation reproduces that look in HDR; Off shows the sRGB curve.
+**SDR EOTF Emulation** (2.2 by default): the game was graded on displays that decode its sRGB-encoded output with a 2.2 power, which gives deeper shadows. In HDR, emulation reproduces that look and Off uses the sRGB curve with brighter shadows. In SDR, 2.2 keeps that normal gamma 2.2 output and Off re-encodes for the sRGB curve with brighter shadows.
 
 ## Checking a change
 

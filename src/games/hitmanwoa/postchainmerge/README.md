@@ -30,24 +30,27 @@ Two files start with `main_` on purpose: `main_s1-2_PostChainMergeH2` runs in HI
 
 ## Tone mappers
 
-The Tone Mapper setting applies to HDR output only. SDR output always runs the game's SDR chain (`ApplySDRPostChain`).
+The game's HDR setting picks the HDR builds (`H`) or the SDR builds, and the Tone Mapper applies to both. Every tone mapper but Vanilla runs `ApplyRenoDXPostChain`, the same chain for HDR and SDR output.
 
-- **Vanilla** (`ApplyHDRPostChain`): the game's HDR chain. A fixed curve, the LUT read at a third of the color so values up to 3 fit, an inverse tone map by luminance that restores what the LUT cut off, the game's highlight compression and a PQ dither. The output is linear, with 1.0 at 80 nits.
-- **RenoDX (Vanilla+)** and **RenoDX (Enhanced)** (`ApplyRenoDXPostChain`):
-  - `ApplySDRTonemapExtended` uses the level's SDR curve up to mid gray. Above it, it blends the curve with its tangent line, so the shoulder keeps its shape and reaches the peak. The tone sliders (Highlights, Shadows, Contrast, Highlight Contrast, Shadow Contrast, Flare) apply first, around mid gray.
-  - The LUT is read at the game's SDR color, which is what it was made for, and `UpgradeToneMapPerChannel` carries the grade over to HDR per channel.
+- **Vanilla**: the game's chains. SDR (`ApplySDRPostChain`) is the level's curve, the LUT and an 8-bit dither. HDR (`ApplyHDRPostChain`) is a fixed curve, the LUT read at a third of the color so values up to 3 fit, an inverse tone map by luminance that restores what the LUT cut off, the game's highlight compression and a PQ dither. The output is linear, with 1.0 at 80 nits.
+- **RenoDX (Vanilla+)** and **RenoDX (Enhanced)**:
+  - The tone sliders (Highlights, Shadows, Contrast, Highlight Contrast, Shadow Contrast, Flare) apply first, around mid gray.
+  - `ApplySDRTonemapExtended` uses the level's SDR curve up to mid gray. Above it, it blends the curve with its tangent line, so the shoulder keeps its shape and reaches the peak. SDR output puts the peak at SDR white.
+  - The LUT is read at the game's SDR color, which is what it was made for, and `UpgradeToneMapPerChannel` carries the grade over to the tone mapped color per channel.
   - LUT Scaling (`ApplyLUTScaling`) removes the lift the LUT adds to black. LUT Scaling Falloff sets, in stops, how fast that fades out above black.
   - LUT Strength mixes the finished grade with the ungraded color.
   - Saturation, Highlight Saturation and Dechroma work in BT.2020 and find highlights in the scene before tone mapping.
   - Enhanced does the tone map, the grade upgrade and the SDR EOTF emulation in custom primaries (`BT709_TO_CUSTOM_PRIMARIES_MAT` in `common.hlsli`). They are wider than BT.709, but the point is their tuning, which sets the hues and saturation the per-channel math produces. Vanilla+ does the same in BT.709.
-- **SDR**: the game's SDR chain shown in HDR, to see how a level looks in SDR.
+- **SDR**: the game's SDR chain shown in HDR, to see how a level looks in SDR. The setting lists it only for HDR output, or while it is selected.
 
-Every tone mapper but Vanilla then scales the image by Game Brightness over UI Brightness, multiplies it by 2.5, the scale the game draws its HDR UI at (`GAME_HDR_BRIGHTNESS_SCALE`), and clips each channel at the peak (`ComputeRenoDXOutputPeak`). HDR_Resolve divides the 2.5 back out.
+In HDR, every tone mapper but Vanilla then scales the image by Game Brightness over UI Brightness, multiplies it by 2.5, the scale the game draws its HDR UI at (`GAME_HDR_BRIGHTNESS_SCALE`), and clips each channel at the peak (`ComputeRenoDXOutputPeak`). HDR_Resolve divides the 2.5 back out. In SDR, the image is clipped at SDR white, encoded with sRGB like the game's, and dithered as the game's SDR chain does.
+
+In HDR, SDR EOTF Emulation is applied in the tone mapper's primaries and undone in BT.709, where HDR_Resolve applies it again. In SDR, Enhanced emulates it in the custom primaries and encodes with 2.2 so HDR_ResolvePC_GammaAdjust_PS passes it straight through, while Vanilla+ and SDR encode with sRGB directly (which already produces BT.709 emulation on a 2.2 display, or lets HDR_ResolvePC_GammaAdjust_PS re-encode for 2.2 when emulation is off).
 
 ## Other settings
 
 - **LUT Sampling** (`SampleColorGradingLUT`): Enhanced reads the LUT with sRGB-encoded input and tetrahedral interpolation. See [colorcorrection](../colorcorrection/README.md).
-- **Dither Strength**: scales the game's dither, 8-bit in SDR and PQ in the Vanilla HDR chain. The game always dithers at full strength; the mod defaults to 0, and the Off preset sets 100.
+- **Dither Strength**: scales the game's dither, 8-bit in SDR output and PQ in the Vanilla HDR chain. The game always dithers at full strength; the mod defaults to 0, and the Off preset sets 100.
 
 ## Checking a change
 

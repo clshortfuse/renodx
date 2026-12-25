@@ -9,7 +9,7 @@ The game turns HDR on with NVAPI's old `NvAPI_Disp_HdrColorControl`, which switc
 - When the game sets the mode, the call is recorded but not passed on. When it reads the mode, it gets the recorded one back.
 - The swapchain events turn the recorded mode into the swapchain's color space: scRGB for FP16 back buffers, HDR10 (PQ) for 10-bit ones, sRGB with HDR off. Windows handles the display.
 - ReShade's overlay is told about each change, since it otherwise reads the color space only at startup.
-- The first time the swapchain gets an HDR color space, the add-on reads the display's peak brightness once, for the Peak Brightness default.
+- When the swapchain gets an HDR color space, the add-on reads the display's peak brightness for the Peak Brightness default, retrying on later HDR transitions until Windows reports a peak.
 
 ## Borderless fullscreen (`borderless.hpp`)
 

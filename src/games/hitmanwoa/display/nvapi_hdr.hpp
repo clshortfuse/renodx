@@ -25,9 +25,9 @@
 // color space, with the display's HDR left to Windows.
 namespace hitmanwoa::display::nvapi_hdr {
 
-// Called once, from the swapchain event that first gives the game's swapchain an HDR color space; ReShade runs those
-// events one at a time. Set before Use.
-static void (*on_first_hdr_output)(reshade::api::swapchain* swapchain) = nullptr;
+// Called when the swapchain gets an HDR color space, until it returns true; ReShade runs swapchain events one at a
+// time. Set before Use.
+static bool (*on_hdr_output)(reshade::api::swapchain* swapchain) = nullptr;
 
 namespace internal {
 
@@ -54,8 +54,7 @@ static std::once_flag install_once;
 // presenting threads.
 static std::atomic<int32_t> requested_mode = NO_REQUEST;
 static std::atomic<int32_t> applied_mode = NO_REQUEST;
-static std::atomic<bool> is_hdr_output = false;
-static std::atomic<bool> had_hdr_output = false;
+static std::atomic<bool> hdr_output_handled = false;
 static std::atomic<reshade::api::effect_runtime*> effect_runtime = nullptr;
 
 static int32_t __cdecl OnHdrColorControl(uint32_t display_id, HdrColorData* hdr_color_data) {
@@ -93,9 +92,8 @@ static void ApplyColorSpace(reshade::api::swapchain* swapchain, int32_t mode) {
   }
   if (!renodx::utils::swapchain::ChangeColorSpace(swapchain, color_space)) return;
   const bool is_hdr = (color_space != reshade::api::color_space::srgb_nonlinear);
-  is_hdr_output = is_hdr;
-  if (is_hdr && on_first_hdr_output != nullptr && !had_hdr_output.exchange(true)) {
-    on_first_hdr_output(swapchain);
+  if (is_hdr && on_hdr_output != nullptr && !hdr_output_handled) {
+    hdr_output_handled = on_hdr_output(swapchain);
   }
 
   // ReShade reads the color space only when its runtime starts, so its overlay is told about later changes.
@@ -158,11 +156,6 @@ static void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
 }
 
 }  // namespace internal
-
-// True while the game's swapchain has an HDR color space.
-static bool IsHdrOutput() {
-  return internal::is_hdr_output;
-}
 
 static void Use(DWORD reason) {
   if (reason == DLL_PROCESS_ATTACH) {
