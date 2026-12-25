@@ -136,6 +136,10 @@ and keep evidence in a repository Markdown review record:
 - DRY means one authoritative source of truth per behavior, invariant, or
   policy — not extracting every similar snippet. Keep small duplication over
   unnecessary indirection.
+- Consolidate parallel maps that share the same key domain into one map keyed
+  to a value struct, avoiding duplicate key storage, hashing, and lookups. Keep
+  maps separate only when distinct lock granularity, independent lifetimes, or
+  hot/cold separation genuinely requires it.
 - No empty/stateless `struct`/`class` just to group functions; use free
   functions in the narrowest namespace.
 - Private helper rule (after classifying public APIs): require >= 2 call sites;
