@@ -16,6 +16,7 @@
 #include <shared_mutex>
 #include <span>
 #include <unordered_set>
+#include <vector>
 
 #include <embed/shaders.h>
 
@@ -26,6 +27,7 @@
 #include "../../utils/pipeline_layout.hpp"
 #include "../../utils/platform.hpp"
 #include "../../utils/resource.hpp"
+#include "../../utils/resource_upgrade.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/shader_dump.hpp"
 #include "../../utils/state.hpp"
@@ -33,6 +35,30 @@
 
 namespace {
 renodx::mods::shader::CustomShaders custom_shaders = {__ALL_CUSTOM_SHADERS};
+
+// RenoDX points D3D12 views of upgraded render targets at their clones but leaves the game's barriers on the
+// originals. Without barriers vkd3d-proton does not order a clone's clear before the next read of it, so the
+// inventory's GUI overlay layer kept the previous scene image and covered the equipped weapon and curio slots.
+void OnBarrierMirrorToClones(
+    reshade::api::command_list* cmd_list, uint32_t count, const reshade::api::resource* resources,
+    const reshade::api::resource_usage* old_states, const reshade::api::resource_usage* new_states) {
+  static thread_local std::vector<reshade::api::resource> clones;
+  static thread_local std::vector<reshade::api::resource_usage> clone_old_states;
+  static thread_local std::vector<reshade::api::resource_usage> clone_new_states;
+  clones.clear();
+  clone_old_states.clear();
+  clone_new_states.clear();
+  for (uint32_t i = 0; i < count; ++i) {
+    if (old_states[i] == reshade::api::resource_usage::undefined) continue;
+    const auto clone = renodx::utils::resource::upgrade::GetResourceClone(resources[i]);
+    if (clone.handle == 0u) continue;
+    clones.push_back(clone);
+    clone_old_states.push_back(old_states[i]);
+    clone_new_states.push_back(new_states[i]);
+  }
+  if (clones.empty()) return;
+  cmd_list->barrier(static_cast<uint32_t>(clones.size()), clones.data(), clone_old_states.data(), clone_new_states.data());
+}
 
 ShaderInjectData shader_injection;
 const std::string build_date = __DATE__;
@@ -483,6 +509,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         return params.size() <= 15;
       };
 
+      reshade::register_event<reshade::addon_event::barrier>(OnBarrierMirrorToClones);
       renodx::mods::shader::force_pipeline_cloning = true;
       renodx::mods::shader::expected_constant_buffer_space = 50;
       renodx::mods::swapchain::expected_constant_buffer_space = 50;
@@ -497,6 +524,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       renodx::mods::shader::allow_multiple_push_constants = true;
       renodx::mods::swapchain::use_resource_cloning = true;
+      // FidelityFX frame generation swapchain (always used, even with frame generation off) copies its
+      // own r10g10b10a2 replacement buffers into the back buffer; clone them so the copy reaches the
+      // back buffer clone instead of being dropped as a format mismatch (black screen, renodx#742).
+      renodx::mods::swapchain::use_auto_cloning = true;
 
       // renodx::utils::descriptor::trace_descriptor_tables = true;
       renodx::utils::shader::use_shader_cache = true;
@@ -524,6 +555,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       // });
       break;
     case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::barrier>(OnBarrierMirrorToClones);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       // reshade::unregister_event<reshade::addon_event::draw>(OnDraw);
       // reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
