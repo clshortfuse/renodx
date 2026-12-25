@@ -82,12 +82,7 @@ namespace internal {
 template <typename T>
 inline constexpr bool ALWAYS_FALSE = false;
 
-using ModuleToken = const void*;
-
-inline ModuleToken GetModuleToken() {
-  static const uint8_t TOKEN = 0u;
-  return &TOKEN;
-}
+inline const uint8_t MODULE_TOKEN = 0u;
 
 using RegisterReshadeEvent = void (*)(void* callback);
 using UnregisterReshadeEvent = void (*)(void* callback);
@@ -113,7 +108,7 @@ struct EventRecord {
 };
 
 struct ModuleRecord {
-  ModuleToken token = nullptr;
+  const void* token = nullptr;
   EventRecord* events = nullptr;
   ModuleRecord* next = nullptr;
   uint64_t sequence = 0u;
@@ -196,7 +191,7 @@ inline ModuleRecord* ElectHandler(ControlBlock<Data>& control) {
 }
 
 template <typename Data>
-inline ModuleRecord* FindModule(ControlBlock<Data>& control, ModuleToken token) {
+inline ModuleRecord* FindModule(ControlBlock<Data>& control, const void* token) {
   for (auto* module = control.modules; module != nullptr; module = module->next) {
     if (module->token == token) return module;
   }
@@ -205,7 +200,7 @@ inline ModuleRecord* FindModule(ControlBlock<Data>& control, ModuleToken token) 
 }
 
 template <typename Data>
-inline ModuleRecord* CreateModule(ControlBlock<Data>& control, ModuleToken token) {
+inline ModuleRecord* CreateModule(ControlBlock<Data>& control, const void* token) {
   auto* module = data::CreateSharedObject<ModuleRecord>();
   if (module == nullptr) return nullptr;
 
@@ -272,7 +267,7 @@ class Shared {
     if (control == nullptr || control->data == nullptr) return false;
 
     auto* module = this->module;
-    const auto* const token = internal::GetModuleToken();
+    const void* const token = &internal::MODULE_TOKEN;
     if (module == nullptr || module->token != token) {
       module = internal::FindModule(*control, token);
       if (module == nullptr) {
