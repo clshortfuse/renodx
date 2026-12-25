@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.27)
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tool-versions.cmake)
 
+option(RENODX_REQUIRE_EXACT_TOOL_VERSIONS "Require managed shader tool versions exactly" OFF)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -22,8 +24,9 @@ find_program(DXC_BIN dxc.exe
   ${CMAKE_WINDOWS_KITS_10_DIR}/bin/${CMAKE_SYSTEM_VERSION}/x64/
   REQUIRED)
 message("DXC_BIN: " ${DXC_BIN})
-renodx_check_minimum_tool_version(
+renodx_check_tool_version(
   "DirectX Shader Compiler" "${DXC_BIN}" "${RENODX_DXC_MIN_VERSION}"
+  "${RENODX_DXC_EXACT_VERSION}"
   "${RENODX_DXC_VERSION_REGEX}"
   --version)
 
@@ -32,8 +35,9 @@ find_program(SLANGC_BIN slangc.exe
   ${CMAKE_CURRENT_SOURCE_DIR}/bin/
   REQUIRED)
 message("SLANGC_BIN: " ${SLANGC_BIN})
-renodx_check_minimum_tool_version(
+renodx_check_tool_version(
   "Slang" "${SLANGC_BIN}" "${RENODX_SLANG_MIN_VERSION}"
+  "${RENODX_SLANG_EXACT_VERSION}"
   "${RENODX_SLANG_VERSION_REGEX}"
   -version)
 
@@ -516,8 +520,9 @@ function(build_shader_target ADDON ADDON_PATH)
         $ENV{VULKAN_SDK}/Bin
         REQUIRED)
       message("GLSLANG_BIN: " ${GLSLANG_BIN})
-      renodx_check_minimum_tool_version(
+      renodx_check_tool_version(
         "glslang" "${GLSLANG_BIN}" "${RENODX_GLSLANG_MIN_VERSION}"
+        "${RENODX_GLSLANG_EXACT_VERSION}"
         "${RENODX_GLSLANG_VERSION_REGEX}"
         --version)
     endif()
@@ -556,8 +561,14 @@ function(build_shader_target ADDON ADDON_PATH)
       HINTS "${CMAKE_SOURCE_DIR}/bin" "$ENV{VULKAN_SDK}/Bin")
     if(NOT SPIRV_AS_BIN OR NOT SPIRV_VAL_BIN)
       message(FATAL_ERROR
-        "SPIR-V assembly requires spirv-as and spirv-val from SPIRV-Tools. Set SPIRV_AS_BIN and SPIRV_VAL_BIN to the installed tools.")
+        "SPIR-V assembly requires spirv-as and spirv-val from SPIRV-Tools. Run scripts/setup-dev-env.ps1 -Update -Tools spirv-tools, or set SPIRV_AS_BIN and SPIRV_VAL_BIN.")
     endif()
+    foreach(SPIRV_TOOL IN ITEMS SPIRV_AS_BIN SPIRV_VAL_BIN)
+      renodx_check_tool_version(
+        "SPIRV-Tools" "${${SPIRV_TOOL}}" "${RENODX_SPIRV_TOOLS_MIN_VERSION}"
+        "${RENODX_SPIRV_TOOLS_EXACT_VERSION}" "${RENODX_SPIRV_TOOLS_VERSION_REGEX}"
+        --version)
+    endforeach()
   endif()
   foreach(FILE IN LISTS SHADER_SPVASM_SOURCES)
     cmake_path(GET FILE FILENAME FILENAME)
