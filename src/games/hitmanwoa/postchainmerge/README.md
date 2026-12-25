@@ -13,7 +13,7 @@ The game's builds are named `PostChainMerge[H][C][SD]<0|1|2>` (compute shaders, 
 | `POSTCHAINMERGE_HDR` | `H` | HDR output. |
 | `POSTCHAINMERGE_LUT_INPUT_GAMMA2` | no `C` | Reads the LUT with `sqrt(color)`, for the gamma 2 LUT builder. In HDR it also subtracts the LUT's black level. |
 | `POSTCHAINMERGE_OVERLAY` | `SD` | Blends in a distorted, masked overlay image and tints it. |
-| `POSTCHAINMERGE_TONEMAP` | the digit | The level's SDR curve: 0 linear, 1 Reinhard, 2 Hable. The game's HDR builds ignore it; the mod's HDR path uses it. |
+| `POSTCHAINMERGE_TONEMAP` | the digit | The SDR tone curve: 0 linear, 1 Reinhard, 2 Hable (normal play always uses 2). The game's HDR builds ignore it; the mod's HDR path uses it. |
 | `POSTCHAINMERGE_VR` | VR builds | Works on a list of pixel groups, computes vignette and fade per eye, and writes a texture array. |
 | `POSTCHAINMERGE_PIP` | `MergePIP` | Pixel shaders without bloom, vignette, grain or fade; alpha is a luminance. |
 
@@ -32,10 +32,10 @@ Two files start with `main_` on purpose: `main_s1-2_PostChainMergeH2` runs in HI
 
 The game's HDR setting picks the HDR builds (`H`) or the SDR builds, and the Tone Mapper applies to both. Every tone mapper but Vanilla runs `ApplyRenoDXPostChain`, the same chain for HDR and SDR output.
 
-- **Vanilla**: the game's chains. SDR (`ApplySDRPostChain`) is the level's curve, the LUT and an 8-bit dither. HDR (`ApplyHDRPostChain`) is a fixed curve, the LUT read at a third of the color so values up to 3 fit, an inverse tone map by luminance that restores what the LUT cut off, the game's highlight compression and a PQ dither. The output is linear, with 1.0 at 80 nits.
+- **Vanilla**: the game's chains. SDR (`ApplySDRPostChain`) is the SDR curve, the LUT and an 8-bit dither. HDR (`ApplyHDRPostChain`) is a fixed curve, the LUT read at a third of the color so values up to 3 fit, an inverse tone map by luminance that restores what the LUT cut off, the game's highlight compression and a PQ dither. The output is linear, with 1.0 at 80 nits.
 - **RenoDX (Vanilla+)** and **RenoDX (Enhanced)**:
   - The tone sliders (Highlights, Shadows, Contrast, Highlight Contrast, Shadow Contrast, Flare) apply first, around mid gray.
-  - `ApplySDRTonemapExtended` uses the level's SDR curve up to mid gray. Above it, it blends the curve with its tangent line, so the shoulder keeps its shape and reaches the peak. SDR output puts the peak at SDR white.
+  - `ApplySDRTonemapExtended` uses the SDR curve up to mid gray. Above it, it blends the curve with its tangent line, so the shoulder keeps its shape and reaches the peak. SDR output puts the peak at SDR white.
   - The LUT is read at the game's SDR color, which is what it was made for, and `UpgradeToneMapPerChannel` carries the grade over to the tone mapped color per channel.
   - LUT Scaling (`ApplyLUTScaling`) removes the lift the LUT adds to black. LUT Scaling Falloff sets, in stops, how fast that fades out above black.
   - LUT Strength mixes the finished grade with the ungraded color.

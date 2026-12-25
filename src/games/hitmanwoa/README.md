@@ -1,6 +1,21 @@
 # HITMAN World of Assassination
 
-RenoDX mod for HITMAN World of Assassination (HITMAN 3, D3D12). It keeps the game's HDR and SDR rendering, changes how HDR reaches the display, and adds tone mappers for both, grading controls, an Enhanced bloom, better LUT sampling and better sharpening. The Off preset puts every setting that changes the look back to Vanilla.
+RenoDX mod for HITMAN World of Assassination (HITMAN 3, D3D12). It fixes the game's HDR presentation and post-processing bottlenecks, adds tone mapping and grading for both HDR and SDR, and includes optional enhancements. The Off preset puts every setting that changes the look back to Vanilla.
+
+## Fixes
+
+- **HDR through DXGI and borderless fullscreen ([display](display/README.md)):** The game enables HDR via legacy NVAPI (`NvAPI_Disp_HdrColorControl`), which requires exclusive fullscreen, switches the monitor at the driver level, often leaves the wrong color space, and breaks HDR on Alt+Tab. The mod drives DXGI swapchain color spaces instead (leaving display HDR to Windows), runs exclusive fullscreen as a borderless window with tearing support, keeps HDR through Alt+Tab, and drops background input while unfocused.
+- **HDR tone mapping and brightness ([postchainmerge](postchainmerge/README.md), [hdrresolve](hdrresolve/README.md)):** Native HDR replaces the game's SDR tone curve with a separate fixed curve, crushes highlights into the LUT and expands them back with a luminance inverse tone map, adds heavy PQ dithering, lacks separate peak/game/UI brightness controls, and ignores the gamma 2.2 display response the game was graded on. **RenoDX (Vanilla+)** rebuilds HDR from the game's SDR chain and LUT grade, adds separate **Peak** (auto-detected), **Game**, and **UI Brightness**, **SDR EOTF Emulation** (2.2 by default), and **Dither Strength**, plus an **SDR** reference mode. The same pipeline also runs in SDR output without the HDR brightness controls.
+- **Sharpening highlight and gamut clipping ([sharpencas](sharpencas/README.md)):** The game's AMD CAS scales HDR input by 0.1 and clamps to `[0, 1]`, clipping highlights above 800 nits and colors beyond BT.709. **Lilium RCAS** sharpens on luminance relative to the output peak without clipping, and **Sharpening Strength** scales both RCAS and Vanilla CAS.
+
+## Fix and enhancement
+
+- **Enhanced LUT sampling ([colorcorrection](colorcorrection/README.md)):** The game resamples its 64×64 sRGB LUT atlas into a 16×16×16 volume spaced linearly (HITMAN 3) or by square root (HITMAN 1 and 2) and reads it with trilinear filtering. Linear sampling starves shadow bit depth—causing severe banding and color shifts such as a green cast in Dartmoor—while trilinear filtering pulls grays off neutral. Keeping the atlas's sRGB spacing (without clamping values above 1 in the gamma 2 builder) and sampling tetrahedrally fixes the precision loss, though the change is large enough to noticeably alter the image beyond reducing banding alone.
+
+## Enhancements
+
+- **RenoDX (Enhanced) and grading controls ([postchainmerge](postchainmerge/README.md)):** **Enhanced** runs the tone mapper, LUT upgrade, and SDR EOTF emulation in custom primaries tuned for more natural hues and saturation. Mid-gray-anchored tonal and saturation sliders adjust the image without breaking highlights, and **LUT Scaling** removes the raised gray black floor baked into many levels' LUTs while keeping their shadow tint.
+- **Enhanced bloom ([glare](glare/README.md)):** Vanilla bloom adds its full thresholded glare on top of the scene, washing out the frame with wide haze and producing flat, sharp-edged clamped lens-flare ghosts. Enhanced scatters a share of bright pixels into a tighter, B-spline-filtered glow with smoothly rolled-off, defocused ghosts and tint-preserving star streaks.
 
 ## Folders
 
