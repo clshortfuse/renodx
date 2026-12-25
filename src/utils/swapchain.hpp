@@ -29,6 +29,7 @@
 #include "./cross_addon.hpp"
 #include "./data.hpp"
 #include "./device.hpp"
+#include "./directx.hpp"
 #include "./format.hpp"
 #include "./log.hpp"
 #include "./platform.hpp"
@@ -100,7 +101,7 @@ static bool HasBackBufferRenderTarget(reshade::api::command_list* cmd_list) {
     return cmd_list_data->has_swapchain_render_target;
   }
 
-  const uint32_t count = cmd_list_data->current_render_targets.size();
+  const uint32_t count = static_cast<uint32_t>(cmd_list_data->current_render_targets.size());
   if (count == 0u) {
     cmd_list_data->has_swapchain_render_target_dirty = false;
     cmd_list_data->has_swapchain_render_target = false;
@@ -440,11 +441,22 @@ static bool TrySetDXGIColorSpace(reshade::api::swapchain* swapchain, reshade::ap
     default:                                              return false;
   }
 
-  auto* native_swapchain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
+  auto* native_swapchain = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(swapchain->get_native()));
+  if (native_swapchain == nullptr) return false;
 
-  IDXGISwapChain4* swapchain4;
+  renodx::utils::directx::ReShadeRetrieveBaseInterface* reshade_base = nullptr;
+  IUnknown* color_space_target = native_swapchain;
+  if (SUCCEEDED(native_swapchain->QueryInterface(&reshade_base))) {
+    color_space_target = reinterpret_cast<IUnknown*>(reshade_base);
+  }
 
-  if (!SUCCEEDED(native_swapchain->QueryInterface(IID_PPV_ARGS(&swapchain4)))) {
+  IDXGISwapChain4* swapchain4 = nullptr;
+  const HRESULT query_hr = color_space_target->QueryInterface(IID_PPV_ARGS(&swapchain4));
+  if (reshade_base != nullptr) {
+    reshade_base->Release();
+  }
+
+  if (FAILED(query_hr)) {
     reshade::log::message(reshade::log::level::error, "changeColorSpace(Failed to get native swap chain)");
     return false;
   }
@@ -492,7 +504,14 @@ static bool ChangeColorSpace(reshade::api::swapchain* swapchain, reshade::api::c
 
   for (auto* runtime : runtimes) {
     runtime->set_color_space(color_space);
-    reshade::log::message(reshade::log::level::debug, "renodx::utils::swapchain::ChangeColorSpace(Updated runtime)");
+#ifdef DEBUG_LEVEL_0
+    {
+      std::stringstream s;
+      s << "renodx::utils::swapchain::ChangeColorSpace(runtime set_color_space end, runtime=" << runtime;
+      s << ", requested=" << color_space << ")";
+      reshade::log::message(reshade::log::level::info, s.str().c_str());
+    }
+#endif
   }
 
   return true;
@@ -526,12 +545,16 @@ static void ResizeBufferWithColorSpaceSetter(
   auto new_format = static_cast<DXGI_FORMAT>(format);
 
   if (desc.Format == new_format) {
+#ifdef DEBUG_LEVEL_0
     reshade::log::message(reshade::log::level::debug, "resize_buffer(Format OK)");
+#endif
     swapchain4->Release();
     swapchain4 = nullptr;
     return;
   }
+#ifdef DEBUG_LEVEL_0
   reshade::log::message(reshade::log::level::debug, "resize_buffer(Resizing...)");
+#endif
 
   const HRESULT hr = renodx::utils::resource::RegisterSwapchainChange(swapchain, [&]() {
     const HRESULT result = swapchain4->ResizeBuffers(
@@ -557,6 +580,7 @@ static void ResizeBufferWithColorSpaceSetter(
     reshade::log::message(reshade::log::level::error, s.str().c_str());
     return;
   }
+#ifdef DEBUG_LEVEL_0
   {
     std::stringstream s;
     s << "mods::swapchain::ResizeBuffer(";
@@ -564,10 +588,13 @@ static void ResizeBufferWithColorSpaceSetter(
     s << ")";
     reshade::log::message(reshade::log::level::info, s.str().c_str());
   }
+#endif
 
   if (color_space != reshade::api::color_space::unknown) {
     if (set_color_space(swapchain, color_space)) {
+#ifdef DEBUG_LEVEL_0
       reshade::log::message(reshade::log::level::info, "resize_buffer(Color Space: OK)");
+#endif
     } else {
       reshade::log::message(reshade::log::level::error, "resize_buffer(Color Space: Failed.)");
     }
