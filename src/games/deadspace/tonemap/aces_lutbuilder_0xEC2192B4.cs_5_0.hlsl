@@ -268,31 +268,6 @@ void main(uint3 vThreadID: SV_DispatchThreadID) {
   float3 untonemapped_ap1 = float3(r0.w, r1.x, r0.x);
 
   if (TONE_MAP_TYPE != 0.f) {
-    // const float ACES_MIN = 0.0001f;
-    // const float ACES_MID = 15.232879f;
-    // const float ACES_DIFFUSE = ACES_MID * 10.f;
-
-    // float diffuse_white = ACES_DIFFUSE;
-    // if (OVERRIDE_GAME_BRIGHTNESS != 0.f) {
-    //   diffuse_white = RENODX_DIFFUSE_WHITE_NITS;
-    // }
-
-    // // const float ACES_MAX = 422.5f;  // 400
-    // // const float ACES_MAX = 30013.89f;  // 10k
-    // // const float ACES_MAX = 10000.f;
-    // float aces_min = ACES_MIN / diffuse_white;
-    // float aces_max = (RENODX_PEAK_WHITE_NITS / diffuse_white);
-
-    // const float EXP_SHIFT_REFERENCE_MAX = 10000.f;
-    // const float EXP_SHIFT_REFERENCE_MIN = 0.0001f;
-
-    // renodx::tonemap::aces::ODTConfig odt_config = renodx_custom::tonemap::aces::CreateODTConfig(
-    //     aces_min * ACES_DIFFUSE, aces_max * ACES_DIFFUSE, ACES_MID, true, EXP_SHIFT_REFERENCE_MAX, EXP_SHIFT_REFERENCE_MIN);
-    // r1.rgb = renodx::tonemap::aces::ODTToneMap(untonemapped_ap1, odt_config);
-    // r1.rgb /= EXP_SHIFT_REFERENCE_MAX;
-
-    // r1.rgb /= ACES_DIFFUSE;
-    // r1.rgb *= diffuse_white;
     r1.rgb = ApplyToneMap(untonemapped_ap1);
   } else {
     r0.xy = max(float2(5.9605e-08, 5.9605e-08), r0.xw);

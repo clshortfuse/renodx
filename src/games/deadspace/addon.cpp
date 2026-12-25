@@ -32,8 +32,7 @@ std::atomic_bool tone_map_lut_invalidated = false;
 float applied_tone_map_type = 1.f;
 float applied_peak_nits = 1000.f;
 float applied_override_game_brightness = 0.f;
-float applied_game_nits = 152.32879f;
-float applied_tone_map_working_color_space = 1.f;
+float applied_game_nits = 152.18202f;
 
 void SetToneMapLutInvalidated(bool invalidated) {
   tone_map_lut_invalidated.store(invalidated, std::memory_order_relaxed);
@@ -43,8 +42,7 @@ bool ToneMapLutValuesDirty() {
   return shader_injection.tone_map_type != applied_tone_map_type
          || shader_injection.peak_white_nits != applied_peak_nits
          || shader_injection.override_game_brightness != applied_override_game_brightness
-         || shader_injection.diffuse_white_nits != applied_game_nits
-         || shader_injection.tone_map_working_color_space != applied_tone_map_working_color_space;
+         || shader_injection.diffuse_white_nits != applied_game_nits;
 }
 
 void RefreshToneMapLutDirtyState() {
@@ -56,7 +54,6 @@ void MarkToneMapLutApplied() {
   applied_peak_nits = shader_injection.peak_white_nits;
   applied_override_game_brightness = shader_injection.override_game_brightness;
   applied_game_nits = shader_injection.diffuse_white_nits;
-  applied_tone_map_working_color_space = shader_injection.tone_map_working_color_space;
   RefreshToneMapLutDirtyState();
 }
 
@@ -65,7 +62,6 @@ void InitializeAppliedValues() {
   applied_peak_nits = shader_injection.peak_white_nits;
   applied_override_game_brightness = shader_injection.override_game_brightness;
   applied_game_nits = shader_injection.diffuse_white_nits;
-  applied_tone_map_working_color_space = shader_injection.tone_map_working_color_space;
 }
 
 void OnToneMapLutBuilderDrawn(reshade::api::command_list* /*cmd_list*/) {
@@ -166,24 +162,13 @@ renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "ToneMapGameNits",
         .binding = &shader_injection.diffuse_white_nits,
-        .default_value = 152.32879f,
+        .default_value = 152.18202f,
         .label = "Game Brightness",
         .section = "Tone Mapping",
         .tooltip = "Sets diffuse white brightness in nits.",
         .min = 48.f,
         .max = 500.f,
         .is_enabled = []() { return shader_injection.override_game_brightness != 0.f && shader_injection.tone_map_type != 0.f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapWorkingColorSpace",
-        .binding = &shader_injection.tone_map_working_color_space,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
-        .label = "Working Color Space",
-        .section = "Tone Mapping",
-        .labels = {"AP1", "LMS"},
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
     new renodx::utils::settings::Setting{
@@ -409,8 +394,7 @@ void OnPresetOff() {
       {"ToneMapType", 0.f},
       {"ToneMapPeakNits", 10000.f},
       {"OverrideGameBrightness", 0.f},
-      {"ToneMapGameNits", 152.32879f},
-      {"ToneMapWorkingColorSpace", 0.f},
+      {"ToneMapGameNits", 152.18202f},
       {"OverrideUIBrightness", 0.f},
       {"ToneMapUINits", 200.f},
       {"UIEOTFEmulation", 0.f},

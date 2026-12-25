@@ -19,7 +19,6 @@ struct ShaderInjectData {
   float peak_white_nits;
   float override_game_brightness;
   float diffuse_white_nits;
-  float tone_map_working_color_space;
   float tone_map_highlights;
   float tone_map_shadows;
   float tone_map_contrast;
@@ -62,7 +61,6 @@ cbuffer shader_injection : register(b13) {
 #define OVERRIDE_GAME_BRIGHTNESS            shader_injection.override_game_brightness
 #define RENODX_DIFFUSE_WHITE_NITS           shader_injection.diffuse_white_nits
 #define OVERRIDE_UI_BRIGHTNESS              shader_injection.override_ui_brightness
-#define RENODX_TONE_MAP_WORKING_COLOR_SPACE shader_injection.tone_map_working_color_space  // 0 - AP1, 1 - LMS
 
 #define RENODX_TONE_MAP_HIGHLIGHTS           shader_injection.tone_map_highlights
 #define RENODX_TONE_MAP_SHADOWS              shader_injection.tone_map_shadows
