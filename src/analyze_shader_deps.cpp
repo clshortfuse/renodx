@@ -8,14 +8,15 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <system_error>
 
 #include "./utils/hlsl_dependencies.hpp"
 
 namespace fs = std::filesystem;
 
 int main(int argc, char* argv[]) {
-  if (argc != 4) {
-    std::cerr << "Usage: " << argv[0] << " <input.source> <output.binary> <depfile.d>" << '\n';
+  if (argc != 4 && argc != 5) {
+    std::cerr << "Usage: " << argv[0] << " <input.source> <output.binary> <depfile.d> [dependency-manifest]" << '\n';
     std::cerr << "  Analyzes source #include dependencies and writes a Ninja-style .d file" << '\n';
     return 1;
   }
@@ -72,6 +73,32 @@ int main(int argc, char* argv[]) {
   if (!depfile) {
     std::cerr << "Error: Could not finish dependency file " << depfile_path << '\n';
     return 1;
+  }
+
+  if (argc == 5) {
+    const fs::path manifest_path = argv[4];
+    if (const auto manifest_parent_dir = manifest_path.parent_path(); !manifest_parent_dir.empty()) {
+      std::error_code error_code;
+      fs::create_directories(manifest_parent_dir, error_code);
+      if (error_code) {
+        std::cerr << "Error: Could not create directory " << manifest_parent_dir << ": " << error_code.message() << '\n';
+        return 1;
+      }
+    }
+
+    std::ofstream manifest(manifest_path, std::ios::binary | std::ios::trunc);
+    if (!manifest.is_open()) {
+      std::cerr << "Error: Could not write dependency manifest \"" << manifest_path << "\"" << '\n';
+      return 1;
+    }
+    for (const auto& dep : dependencies) {
+      manifest << (dep.exists ? "1\t" : "0\t") << dep.path.generic_string() << '\n';
+    }
+    manifest.close();
+    if (!manifest) {
+      std::cerr << "Error: Could not finish dependency manifest " << manifest_path << '\n';
+      return 1;
+    }
   }
 
   return 0;
