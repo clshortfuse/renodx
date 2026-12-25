@@ -10,6 +10,7 @@
 
 #include <glad/vulkan.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -26,7 +28,6 @@
 
 #include "../../utils/data.hpp"
 #include "../../utils/hash.hpp"
-#include "../../utils/pipeline_layout.hpp"
 #include "./shared.h"
 
 namespace renodx::games::doom2016 {
@@ -34,7 +35,7 @@ static constexpr std::uint32_t POST = 0xF600527E;
 static constexpr std::uint32_t OUTPUT = 0x49CBC37F;
 static constexpr std::size_t POST_BYTES = 54792;
 static constexpr std::size_t OUTPUT_BYTES = 22644;
-static_assert(sizeof(ShaderInjectData) == 64);
+static_assert(sizeof(ShaderInjectData) == 80);
 
 static bool MatchesTable(const reshade::api::pipeline_layout_param& param, bool post) {
   using namespace reshade::api;
@@ -55,13 +56,9 @@ static bool MatchesTable(const reshade::api::pipeline_layout_param& param, bool 
   return true;
 }
 
-static bool OnCreatePipelineLayout(reshade::api::device* device, std::span<reshade::api::pipeline_layout_param> params) {
-  return device->get_api() == reshade::api::device_api::vulkan && params.size() == 1
-         && (MatchesTable(params.front(), true) || MatchesTable(params.front(), false));
-}
-
 struct Variant {
   VkPipeline pipeline = VK_NULL_HANDLE;
+  VkPipelineLayout layout = VK_NULL_HANDLE;
   bool post = false;
 };
 
@@ -73,6 +70,7 @@ struct DeviceData {
   PFN_vkDestroyPipeline destroy_pipeline = nullptr;
   utils::data::ParallelFlatHashMap<VkShaderModule, std::uint32_t> shader_hashes;
   utils::data::ParallelFlatHashMap<VkPipeline, Variant> variants;
+  std::unordered_set<VkPipelineLayout> injected_layouts;
   std::size_t post_count = 0;
   std::size_t output_count = 0;
 };
@@ -80,13 +78,68 @@ struct DeviceData {
 static utils::data::ParallelFlatHashMap<VkDevice, std::shared_ptr<DeviceData>, std::shared_mutex> devices;
 static PFN_vkGetInstanceProcAddr reshade_get_instance_proc_addr = nullptr;
 static PFN_vkGetDeviceProcAddr reshade_get_device_proc_addr = nullptr;
+static const ShaderInjectData* injection_data = nullptr;
 static std::atomic_bool scrgb_active = false;
 static std::atomic_uint32_t logged_stages = 0;
+static std::array<std::atomic_uint64_t, 8> fast_variant_handles = {};
+static std::atomic_bool fast_variant_overflow = false;
+thread_local std::array<reshade::api::pipeline_layout_param, 2> injected_layout_params = {};
+thread_local bool layout_injection_pending = false;
 
 static std::shared_ptr<DeviceData> FindDevice(VkDevice device) {
   std::shared_ptr<DeviceData> result;
   devices.if_contains(device, [&](const auto& entry) { result = entry.second; });
   return result;
+}
+
+static bool OnCreatePipelineLayout(
+    reshade::api::device* device,
+    std::uint32_t& param_count,
+    reshade::api::pipeline_layout_param*& params) {
+  layout_injection_pending = false;
+  if (device == nullptr
+      || device->get_api() != reshade::api::device_api::vulkan
+      || param_count != 1u
+      || params == nullptr) {
+    return false;
+  }
+  if (!MatchesTable(params[0], true) && !MatchesTable(params[0], false)) {
+    return false;
+  }
+  injected_layout_params[0] = params[0];
+  injected_layout_params[1] = reshade::api::pipeline_layout_param(reshade::api::constant_range{
+      .binding = 0u,
+      .dx_register_index = 0u,
+      .dx_register_space = 0u,
+      .count = sizeof(ShaderInjectData) / sizeof(float),
+      .visibility = reshade::api::shader_stage::pixel,
+  });
+  param_count = 2u;
+  params = injected_layout_params.data();
+  layout_injection_pending = true;
+  return true;
+}
+
+static void OnInitPipelineLayout(
+    reshade::api::device* device,
+    std::uint32_t,
+    const reshade::api::pipeline_layout_param*,
+    reshade::api::pipeline_layout layout) {
+  if (!layout_injection_pending) return;
+  layout_injection_pending = false;
+  if (device == nullptr || !layout.handle) return;
+  const auto data = FindDevice(reinterpret_cast<VkDevice>(device->get_native()));
+  if (!data) return;
+  const std::unique_lock lock(data->mutex);
+  data->injected_layouts.insert(reinterpret_cast<VkPipelineLayout>(layout.handle));
+}
+
+static void OnDestroyPipelineLayout(reshade::api::device* device, reshade::api::pipeline_layout layout) {
+  if (device == nullptr || !layout.handle) return;
+  const auto data = FindDevice(reinterpret_cast<VkDevice>(device->get_native()));
+  if (!data) return;
+  const std::unique_lock lock(data->mutex);
+  data->injected_layouts.erase(reinterpret_cast<VkPipelineLayout>(layout.handle));
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL HookCreateShaderModule(
@@ -147,18 +200,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL HookCreateGraphicsPipelines(
         continue;
       }
       const bool post = (hash == POST);
-      const reshade::api::pipeline_layout layout{reinterpret_cast<std::uint64_t>(info.layout)};
       bool compatible = false;
-      utils::pipeline_layout::GetPipelineLayoutData(layout, [&](const auto* record) {
-        if (record->layout.handle != layout.handle || record->replacement_layout.handle != layout.handle
-            || record->injection_layout.handle != layout.handle || record->injection_index != 1
-            || record->injection_register_index != 0 || record->injection_constant_buffer_offset != 0
-            || record->failed_injection || record->params.size() != 2 || !MatchesTable(record->params[0], post)
-            || record->params[1].type != reshade::api::pipeline_layout_param_type::push_constants) return;
-        const auto& pc = record->params[1].push_constants;
-        compatible = pc.binding == 0 && pc.dx_register_index == 0 && pc.dx_register_space == 0
-                     && pc.count == sizeof(ShaderInjectData) / sizeof(float) && pc.visibility == reshade::api::shader_stage::pixel;
-      });
+      {
+        const std::shared_lock lock(data->mutex);
+        compatible = data->injected_layouts.contains(info.layout);
+      }
       if (!compatible) {
         reshade::log::message(reshade::log::level::warning, "DOOM: unexpected injected layout, keeping original.");
         continue;
@@ -195,7 +241,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL HookCreateGraphicsPipelines(
         continue;
       }
       const std::unique_lock lock(data->mutex);
-      data->variants.emplace(pipelines[i], Variant{.pipeline = replacement, .post = post});
+      data->variants.emplace(pipelines[i], Variant{.pipeline = replacement, .layout = info.layout, .post = post});
+      const auto original_handle = reinterpret_cast<std::uint64_t>(pipelines[i]);
+      bool cached = false;
+      for (auto& slot : fast_variant_handles) {
+        std::uint64_t expected = 0u;
+        if (slot.compare_exchange_strong(expected, original_handle, std::memory_order_release, std::memory_order_relaxed)) {
+          cached = true;
+          break;
+        }
+      }
+      if (!cached) {
+        fast_variant_overflow.store(true, std::memory_order_release);
+      }
       if (post) {
         ++data->post_count;
       } else {
@@ -271,10 +329,26 @@ static void OnDestroyDevice(reshade::api::device* device) {
   for (const auto& [original, variant] : data->variants) {
     device->destroy_pipeline({reinterpret_cast<std::uint64_t>(variant.pipeline)});
   }
+  for (auto& slot : fast_variant_handles) {
+    slot.store(0u, std::memory_order_relaxed);
+  }
+  fast_variant_overflow.store(false, std::memory_order_relaxed);
   reshade::log::message(reshade::log::level::info, "DOOM: Vulkan pipeline cleanup complete.");
 }
 
 static void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeline pipeline) {
+  if (!pipeline.handle) return;
+  if (!fast_variant_overflow.load(std::memory_order_acquire)) {
+    bool found_fast = false;
+    for (auto& slot : fast_variant_handles) {
+      std::uint64_t expected = pipeline.handle;
+      if (slot.compare_exchange_strong(expected, 0u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        found_fast = true;
+        break;
+      }
+    }
+    if (!found_fast) return;
+  }
   const auto native = reinterpret_cast<VkDevice>(device->get_native());
   const auto data = FindDevice(native);
   if (!data) return;
@@ -296,7 +370,17 @@ static void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeli
 }
 
 static void OnBindPipeline(reshade::api::command_list* cmd, reshade::api::pipeline_stage stages, reshade::api::pipeline pipeline) {
-  if (stages != reshade::api::pipeline_stage::all_graphics || !pipeline.handle || !scrgb_active.load()) return;
+  if (stages != reshade::api::pipeline_stage::all_graphics || !pipeline.handle || !scrgb_active.load(std::memory_order_relaxed)) return;
+  if (!fast_variant_overflow.load(std::memory_order_acquire)) {
+    bool matched = false;
+    for (const auto& slot : fast_variant_handles) {
+      if (slot.load(std::memory_order_acquire) == pipeline.handle) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return;
+  }
   const auto data = FindDevice(reinterpret_cast<VkDevice>(cmd->get_device()->get_native()));
   if (!data) return;
   Variant selected;
@@ -308,6 +392,15 @@ static void OnBindPipeline(reshade::api::command_list* cmd, reshade::api::pipeli
     selected = found->second;
   }
   cmd->bind_pipeline(stages, {reinterpret_cast<std::uint64_t>(selected.pipeline)});
+  if (injection_data != nullptr && selected.layout != VK_NULL_HANDLE) {
+    cmd->push_constants(
+        reshade::api::shader_stage::pixel,
+        {reinterpret_cast<std::uint64_t>(selected.layout)},
+        1u,
+        0u,
+        sizeof(ShaderInjectData) / sizeof(float),
+        injection_data);
+  }
   const auto bit = (selected.post ? 1u : 2u);
   if ((logged_stages.fetch_or(bit) & bit) == 0) {
     reshade::log::message(reshade::log::level::info, selected.post ? "DOOM: native post-process bound (0xF600527E)." : "DOOM: native scRGB output bound (0x49CBC37F).");

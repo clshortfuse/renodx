@@ -29,6 +29,8 @@ ShaderInjectData shader_injection = {
     .psycho_purity = 1.f,
     .psycho_gamut_compression = 1.f,
     .psycho_gamut_mode = 1.f,
+    .psycho_vanilla_midgray = 1.f,
+    .psycho_vanilla_slope = 1.f,
 };
 
 bool IsPsychoEnabled() {
@@ -69,6 +71,30 @@ renodx::utils::settings::Settings settings = renodx::templates::settings::JoinSe
         {"ColorGradeFlare", {.binding = &shader_injection.tone_map_flare}},
     }),
     {
+        new renodx::utils::settings::Setting{
+            .key = "PsychoVanillaMidgray",
+            .binding = &shader_injection.psycho_vanilla_midgray,
+            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+            .default_value = 1.f,
+            .label = "Vanilla Midgray Reference",
+            .section = "Tone Mapping",
+            .tooltip = "Matches PsychoV35 exposure anchor to DOOM: The Dark Ages' ACES midgray output.",
+            .labels = {"Off", "On"},
+            .is_enabled = []() { return IsPsychoEnabled(); },
+            .is_visible = []() { return IsPsychoEnabled(); },
+        },
+        new renodx::utils::settings::Setting{
+            .key = "PsychoVanillaSlope",
+            .binding = &shader_injection.psycho_vanilla_slope,
+            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+            .default_value = 1.f,
+            .label = "Vanilla Tonemapper Slope",
+            .section = "Tone Mapping",
+            .tooltip = "Matches PsychoV35 baseline cone response to ACES midgray slope (x * V'(x) / V(x)).",
+            .labels = {"Off", "On"},
+            .is_enabled = []() { return IsPsychoEnabled(); },
+            .is_visible = []() { return IsPsychoEnabled(); },
+        },
         new renodx::utils::settings::Setting{
             .key = "PsychoCompression",
             .binding = &shader_injection.psycho_compression,
@@ -232,6 +258,8 @@ void OnPresetOff() {
       {"ColorGradeHighlightSaturation", 50.f},
       {"ColorGradeBlowout", 0.f},
       {"ColorGradeFlare", 0.f},
+      {"PsychoVanillaMidgray", 1.f},
+      {"PsychoVanillaSlope", 1.f},
       {"PsychoCompression", 0.f},
       {"PsychoConeResponse", 50.f},
       {"PsychoPurity", 100.f},

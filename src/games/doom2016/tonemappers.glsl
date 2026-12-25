@@ -1,6 +1,47 @@
 #ifndef DOOM2016_TONEMAPPERS_GLSL
 #define DOOM2016_TONEMAPPERS_GLSL
 
+// ----------------------------------------------------------------- Hable Inflection
+// Analytic inflection point f''(x) = 0 of DOOM's Hable/Uncharted 2 curve
+// (matches Uncharted2::FindSecondDerivativeRoot used across RenoDX UC2 mods).
+float findDoomHableInflection(float A, float B, float CB, float DE, float DF) {
+  float A3 = A * A * (CB - B);
+  if (abs(A3) < 1e-12) return 0.0;
+  float B_DE_minus_CB_DF = (B * DE) - (CB * DF);
+  float A2 = 3.0 * A * A * (DE - DF);
+  float A1 = 3.0 * A * B_DE_minus_CB_DF;
+  float A0 = (A * DF * (DF - DE)) + (B * B_DE_minus_CB_DF);
+
+  float invA3 = 1.0 / A3;
+  float an = A2 * invA3;
+  float bn = A1 * invA3;
+  float cn = A0 * invA3;
+
+  float an_3 = an / 3.0;
+  float p = bn - (an * an_3);
+  float q = ((2.0 * an * an * an) / 27.0) - ((an * bn) / 3.0) + cn;
+
+  float half_q = 0.5 * q;
+  float p_over_3 = p / 3.0;
+  float delta = (half_q * half_q) + (p_over_3 * p_over_3 * p_over_3);
+
+  float t;
+  if (delta >= 0.0) {
+    float sqrt_d = sqrt(delta);
+    float u = -half_q + sqrt_d;
+    float v = -half_q - sqrt_d;
+    t = sign(u) * pow(abs(u), 1.0 / 3.0) + sign(v) * pow(abs(v), 1.0 / 3.0);
+  } else {
+    float neg_p_over_3 = max(-p_over_3, 1e-12);
+    float m = 2.0 * sqrt(neg_p_over_3);
+    float denom = max(sqrt(neg_p_over_3 * neg_p_over_3 * neg_p_over_3), 1e-12);
+    float angle = acos(clamp(-half_q / denom, -1.0, 1.0));
+    t = m * cos(angle / 3.0);
+  }
+
+  return max(t - an_3, 0.0);
+}
+
 // ----------------------------------------------------------------- PrismTM
 // Adapted from src/games/COD2/prismTM.hlsl and display_mapping.hlsli.
 

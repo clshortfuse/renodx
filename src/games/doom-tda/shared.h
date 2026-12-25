@@ -25,8 +25,8 @@ struct ShaderInjectData {
 
   float psycho_gamut_compression;
   float psycho_gamut_mode;
-  float padding0;
-  float padding1;
+  float psycho_vanilla_midgray;
+  float psycho_vanilla_slope;
 };
 
 #define DOOM_TDA_TM_VANILLA      0.0
@@ -60,6 +60,8 @@ layout(push_constant) uniform PushData {
 #define CUSTOM_PSYCHO_PURITY                 shader_injection.psycho_purity
 #define CUSTOM_PSYCHO_GAMUT_COMPRESSION      shader_injection.psycho_gamut_compression
 #define CUSTOM_PSYCHO_GAMUT_MODE             shader_injection.psycho_gamut_mode
+#define CUSTOM_PSYCHO_VANILLA_MIDGRAY        shader_injection.psycho_vanilla_midgray
+#define CUSTOM_PSYCHO_VANILLA_SLOPE          shader_injection.psycho_vanilla_slope
 
 // Legacy compatibility aliases used by aces_lutbuilder / filmgrain
 #define RENODX_SDR_EOTF_EMULATION    2.0

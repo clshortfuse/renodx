@@ -11,7 +11,20 @@
 #include "./shared.h"
 
 namespace {
-ShaderInjectData shader_injection;
+ShaderInjectData shader_injection = {
+    .hue_correction_mode = 0.f,
+    .psycho_compression = 0.f,
+    .psycho_cone_response = 1.f,
+    .psycho_purity = 1.f,
+    .psycho_gamut_compression = 1.f,
+    .psycho_gamut_mode = 1.f,
+    .psycho_vanilla_midgray = 1.f,
+    .psycho_vanilla_slope = 1.f,
+};
+
+bool IsPsychoEnabled() {
+  return shader_injection.tone_map_type == DOOM_TM_PSYCHOV35;
+}
 
 #define OutputShaderEntry(value)                     \
   {                                                  \
@@ -65,6 +78,8 @@ renodx::utils::settings::Settings settings = renodx::templates::settings::JoinSe
                 .default_value = 100.f,
                 .label = "SDR Hue Preservation",
                 .tooltip = "Preserves DOOM Eternal's vanilla SDR Hable hues in bright highlights (fire, lava, explosions).",
+                .is_enabled = []() { return shader_injection.tone_map_type != DOOM_TM_VANILLA && shader_injection.hue_correction_mode >= 0.5f; },
+                .is_visible = []() { return shader_injection.tone_map_type != DOOM_TM_VANILLA && shader_injection.hue_correction_mode >= 0.5f; },
             },
         },
         {"ColorGradeExposure", {.binding = &shader_injection.tone_map_exposure}},
@@ -77,6 +92,110 @@ renodx::utils::settings::Settings settings = renodx::templates::settings::JoinSe
         {"ColorGradeFlare", {.binding = &shader_injection.tone_map_flare}},
     }),
     {
+        new renodx::utils::settings::Setting{
+            .key = "HighlightHueMode",
+            .binding = &shader_injection.hue_correction_mode,
+            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+            .default_value = 0.f,
+            .label = "Highlight Hue Mode",
+            .section = "Tone Mapping",
+            .tooltip = "Tonemap Extension extends the original tonemapper directly into HDR without forcing SDR hues.\n"
+                       "SDR Hue Correction aligns HDR highlights toward vanilla SDR Hable hues.",
+            .labels = {"Tonemap Extension", "SDR Hue Correction"},
+            .is_enabled = []() { return shader_injection.tone_map_type != DOOM_TM_VANILLA; },
+            .is_visible = []() { return shader_injection.tone_map_type != DOOM_TM_VANILLA; },
+        },
+        new renodx::utils::settings::Setting{
+            .key = "PsychoVanillaMidgray",
+            .binding = &shader_injection.psycho_vanilla_midgray,
+            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+            .default_value = 1.f,
+            .label = "Vanilla Midgray Reference",
+            .section = "Tone Mapping",
+            .tooltip = "Matches PsychoV35 exposure anchor to DOOM Eternal's vanilla Hable midgray (V(x) = 0.18).",
+            .labels = {"Off", "On"},
+            .is_enabled = []() { return IsPsychoEnabled(); },
+            .is_visible = []() { return IsPsychoEnabled(); },
+        },
+        new renodx::utils::settings::Setting{
+            .key = "PsychoVanillaSlope",
+            .binding = &shader_injection.psycho_vanilla_slope,
+            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+            .default_value = 1.f,
+            .label = "Vanilla Tonemapper Slope",
+            .section = "Tone Mapping",
+            .tooltip = "Matches PsychoV35 baseline cone response to DOOM Eternal's vanilla Hable midgray slope (x * V'(x) / V(x)).",
+            .labels = {"Off", "On"},
+            .is_enabled = []() { return IsPsychoEnabled(); },
+            .is_visible = []() { return IsPsychoEnabled(); },
+        },
+        new renodx::utils::settings::Setting{
+            .key = "PsychoCompression",
+            .binding = &shader_injection.psycho_compression,
+            .default_value = 0.f,
+            .label = "PsychoV35 Compression",
+            .section = "Tone Mapping",
+            .tooltip = "PsychoV35 response compression. 0 = automatic; positive values select a manual response power.",
+            .min = 0.f,
+            .max = 400.f,
+            .format = "%.2f",
+            .is_enabled = []() { return IsPsychoEnabled(); },
+            .parse = [](float value) { return value * 0.02f; },
+            .is_visible = []() { return IsPsychoEnabled(); },
+        },
+        new renodx::utils::settings::Setting{
+            .key = "PsychoConeResponse",
+            .binding = &shader_injection.psycho_cone_response,
+            .default_value = 50.f,
+            .label = "PsychoV35 Cone Response",
+            .section = "Tone Mapping",
+            .tooltip = "Scales Psycho cone response relative to vanilla midgray slope. 50 = 1.00 neutral.",
+            .min = 0.f,
+            .max = 100.f,
+            .format = "%.2f",
+            .is_enabled = []() { return IsPsychoEnabled(); },
+            .parse = [](float value) { return value * 0.02f; },
+            .is_visible = []() { return IsPsychoEnabled(); },
+        },
+        new renodx::utils::settings::Setting{
+            .key = "PsychoPurity",
+            .binding = &shader_injection.psycho_purity,
+            .default_value = 100.f,
+            .label = "PsychoV35 Purity",
+            .section = "Tone Mapping",
+            .tooltip = "Controls Psycho adaptation-relative LMS purity. 100% = neutral.",
+            .min = 0.f,
+            .max = 200.f,
+            .format = "%.0f%%",
+            .is_enabled = []() { return IsPsychoEnabled(); },
+            .parse = [](float value) { return value * 0.01f; },
+            .is_visible = []() { return IsPsychoEnabled(); },
+        },
+        new renodx::utils::settings::Setting{
+            .key = "PsychoGamutCompression",
+            .binding = &shader_injection.psycho_gamut_compression,
+            .default_value = 100.f,
+            .label = "PsychoV35 Gamut Compression",
+            .section = "Tone Mapping",
+            .tooltip = "Controls Psycho target-gamut projection strength.",
+            .min = 0.f,
+            .max = 100.f,
+            .format = "%.0f%%",
+            .is_enabled = []() { return IsPsychoEnabled(); },
+            .parse = [](float value) { return value * 0.01f; },
+            .is_visible = []() { return IsPsychoEnabled(); },
+        },
+        new renodx::utils::settings::Setting{
+            .key = "PsychoGamutMode",
+            .binding = &shader_injection.psycho_gamut_mode,
+            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+            .default_value = 1.f,
+            .label = "PsychoV35 Gamut Mode",
+            .section = "Tone Mapping",
+            .labels = {"BT709", "BT2020"},
+            .is_enabled = []() { return IsPsychoEnabled(); },
+            .is_visible = []() { return IsPsychoEnabled(); },
+        },
         new renodx::utils::settings::Setting{
             .value_type = renodx::utils::settings::SettingValueType::TEXT,
             .label = "Set in-game HDR to ON (native HDR10 swapchain). RenoDX forces DOOM Eternal's SDR tonemapper/LUT path for accurate SDR hues in HDR.",
@@ -116,6 +235,7 @@ void OnPresetOff() {
       {"ToneMapGameNits", 203.f},
       {"ToneMapUINits", 203.f},
       {"ToneMapGammaCorrection", 1.f},
+      {"HighlightHueMode", 0.f},
       {"SceneGradeHueShift", 100.f},
       {"ColorGradeExposure", 1.f},
       {"ColorGradeHighlights", 50.f},
@@ -125,6 +245,13 @@ void OnPresetOff() {
       {"ColorGradeHighlightSaturation", 50.f},
       {"ColorGradeBlowout", 0.f},
       {"ColorGradeFlare", 0.f},
+      {"PsychoVanillaMidgray", 1.f},
+      {"PsychoVanillaSlope", 1.f},
+      {"PsychoCompression", 0.f},
+      {"PsychoConeResponse", 50.f},
+      {"PsychoPurity", 100.f},
+      {"PsychoGamutCompression", 100.f},
+      {"PsychoGamutMode", 1.f},
   });
 }
 

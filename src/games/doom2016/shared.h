@@ -18,6 +18,10 @@ struct ShaderInjectData {
   float psycho_purity;
   float psycho_gamut_compression;
   float psycho_gamut_mode;
+  float hue_correction_mode;
+  float psycho_vanilla_midgray;
+  float psycho_vanilla_slope;
+  float padding0;
 };
 
 #ifndef __cplusplus

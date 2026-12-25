@@ -22,6 +22,16 @@ struct ShaderInjectData {
   float output_has_drawn;
   float color_grade_hue_shift;
   float gamma_correction;
+  float hue_correction_mode;
+
+  float psycho_compression;
+  float psycho_cone_response;
+  float psycho_purity;
+  float psycho_gamut_compression;
+
+  float psycho_gamut_mode;
+  float psycho_vanilla_midgray;
+  float psycho_vanilla_slope;
   float padding0;
 };
 
@@ -41,6 +51,14 @@ struct ShaderInjectData {
 #define RENODX_RENO_DRT_TONE_MAP_METHOD      renodx::tonemap::renodrt::config::tone_map_method::REINHARD
 #define CUSTOM_OUTPUT_SHADER_DRAWN           shader_injection.output_has_drawn
 #define CUSTOM_COLOR_GRADE_HUE_SHIFT         shader_injection.color_grade_hue_shift
+#define CUSTOM_HUE_CORRECTION_MODE           shader_injection.hue_correction_mode
+#define CUSTOM_PSYCHO_COMPRESSION            shader_injection.psycho_compression
+#define CUSTOM_PSYCHO_CONE_RESPONSE          shader_injection.psycho_cone_response
+#define CUSTOM_PSYCHO_PURITY                 shader_injection.psycho_purity
+#define CUSTOM_PSYCHO_GAMUT_COMPRESSION      shader_injection.psycho_gamut_compression
+#define CUSTOM_PSYCHO_GAMUT_MODE             shader_injection.psycho_gamut_mode
+#define CUSTOM_PSYCHO_VANILLA_MIDGRAY        shader_injection.psycho_vanilla_midgray
+#define CUSTOM_PSYCHO_VANILLA_SLOPE          shader_injection.psycho_vanilla_slope
 
 // ToneMapType values (Vanilla is 0 / Preset Off, Vanilla+ is 1 / default)
 #define DOOM_TM_VANILLA      0.f

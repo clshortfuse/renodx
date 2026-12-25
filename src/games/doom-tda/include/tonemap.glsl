@@ -159,16 +159,27 @@ vec3 ToneMapDoomTDA(vec3 untonemapped_bt709) {
 
   vec3 tonemapped_bt709;
   if (RENODX_TONE_MAP_TYPE == DOOM_TDA_TM_PSYCHOV35) {
-    // Share the exact ACES shadow toe up to midgray (X_PIVOT -> y_pivot) so shadows and
-    // midgray match Vanilla+ ACES and PrismTM, while keeping all PsychoV 35 controls active.
-    vec3 hdr_input = BuildACESAnchoredHDRInput(graded_bt709, odt_config, X_PIVOT, y_pivot);
+    // Starfield-style ACES midgray exposure & slope matching: V(0.18) = y_pivot,
+    // baseline cone = 0.18 * V'(0.18) / y_pivot, scaled by the user Cone Response slider.
+    bool match_midgray = CUSTOM_PSYCHO_VANILLA_MIDGRAY >= 0.5;
+    bool match_slope = CUSTOM_PSYCHO_VANILLA_SLOPE >= 0.5;
+    float anchor_out = match_midgray ? y_pivot : X_PIVOT;
+    float cone_base = 1.0;
+    if (match_slope) {
+      float dx = X_PIVOT * 0.01;
+      float y_lo = ODTToneMap(X_PIVOT - dx, odt_config) / ACES_DIFFUSE_WHITE;
+      float y_hi = ODTToneMap(X_PIVOT + dx, odt_config) / ACES_DIFFUSE_WHITE;
+      float aces_slope = max((y_hi - y_lo) / (2.0 * dx), 1e-4);
+      cone_base = clamp(X_PIVOT * aces_slope / y_pivot, 0.25, 4.0);
+    }
+    float cone_response = max(cone_base * max(CUSTOM_PSYCHO_CONE_RESPONSE, 1e-4), 1e-4);
     tonemapped_bt709 = PsychoV35Tonemap(
-        hdr_input,
+        graded_bt709,
         peak,
-        max(CUSTOM_PSYCHO_CONE_RESPONSE, 1e-4),
+        cone_response,
         max(CUSTOM_PSYCHO_PURITY, 0.0),
-        vec3(y_pivot),
-        vec3(y_pivot),
+        vec3(X_PIVOT),
+        vec3(anchor_out),
         clamp(CUSTOM_PSYCHO_GAMUT_COMPRESSION, 0.0, 1.0),
         int(CUSTOM_PSYCHO_GAMUT_MODE + 0.5),
         max(CUSTOM_PSYCHO_COMPRESSION, 0.0));

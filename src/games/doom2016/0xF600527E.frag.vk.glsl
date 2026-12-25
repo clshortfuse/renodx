@@ -721,68 +721,169 @@ void main()
     if (hdrEnabled() && freqHigh_fragmentUniforms.colorcorrection.x <= 2.0)
     {
         float peak = settings.peak_nits / settings.paper_white;
-        float sceneMax = max(c.r, max(c.g, c.b));
-        float sdrMax = max(param_65.r, max(param_65.g, param_65.b));
-        if (settings.tone_mapper == 1.0 && peak > 1.0 && sdrMax > 0.5 && gamma > 0.0)
-        {
-            // Solve the game's Hable curve for 0.5 linear, including grade gamma.
-            // Continue its tangent as in Eternal, using a single gain for all channels.
-            float scale = max(freqHigh_fragmentUniforms.colorcorrectioncurve1.z, 1e-6);
-            float y = pow(0.5 / scale, 1.0 / gamma);
-            float ratio = y + freqHigh_fragmentUniforms.colorcorrectioncurve0.w;
-            float a = ShoStren * (1.0 - ratio);
-            float b = freqHigh_fragmentUniforms.colorcorrectioncurve1.x - ratio * LinStren;
-            float k = freqHigh_fragmentUniforms.colorcorrectioncurve1.y - ratio * ToeStren * ToeDenom;
-            float root = sqrt(max(b * b - 4.0 * a * k, 0.0));
-            float split = (b < 0.0) ? (root - b) / max(2.0 * a, 1e-6)
-                                    : -2.0 * k / max(root + b, 1e-6);
-            float denominator = split * (split * ShoStren + LinStren) + ToeStren * ToeDenom;
-            float slope = 0.5 * gamma * root / max(y * denominator, 1e-6);
-            float extended = 0.5 + slope * max(sceneMax - split, 0.0);
-            // Roll off above paper white with unit slope at the join. The long
-            // Reinhard shoulder keeps bright emitters separated near display peak.
-            float headroom = peak - 1.0;
-            float excess = max(extended - 1.0, 0.0);
-            float mapped = min(extended, 1.0) + headroom * (excess / (headroom + excess));
+        float cb = freqHigh_fragmentUniforms.colorcorrectioncurve1.x;
+        float de = freqHigh_fragmentUniforms.colorcorrectioncurve1.y;
+        float df = ToeStren * ToeDenom;
+        float ef = freqHigh_fragmentUniforms.colorcorrectioncurve0.w;
+        float scale = max(freqHigh_fragmentUniforms.colorcorrectioncurve1.z, 1e-6);
 
-            // Decode the actual SDR reference after contrast and dither to preserve its hue.
-            vec3 reference = mix(outputColor / 12.92, pow((outputColor + 0.055) / 1.055, vec3(2.4)),
-                                 greaterThan(outputColor, vec3(0.04045)));
-            float gain = max(1.0, mapped / min(sdrMax, 1.0));
-            float referenceMax = max(reference.r, max(reference.g, reference.b));
-            vec3 sceneHue = c * (referenceMax / max(sceneMax, 1e-6));
-            float blend = (1.0 - settings.hue_preservation) * smoothstep(0.5, 1.0, sdrMax);
-            outputColor = linearSRGB(mix(reference, sceneHue, blend) * gain);
+        if (settings.tone_mapper == 1.0 && peak > 1.0 && gamma > 0.0)
+        {
+            // Extend DOOM's dynamic Hable curve from its analytic inflection point f''(x) = 0
+            // (handling edge-case env decls where ShoStren == 0 or whitePoint is very small).
+            float split = findDoomHableInflection(ShoStren, LinStren, cb, de, df);
+            float yPivot = 0.0;
+            if (split > 1e-4)
+            {
+                float num = split * (split * ShoStren + cb) + de;
+                float den = split * (split * ShoStren + LinStren) + df;
+                float hPivot = max(num / max(den, 1e-6) - ef, 1e-6);
+                yPivot = pow(hPivot, gamma) * scale;
+            }
+            if (split <= 1e-4 || yPivot >= min(peak * 0.85, 0.85))
+            {
+                float targetY = min(peak * 0.5, 0.5);
+                float hTarget = min(pow(targetY / scale, 1.0 / gamma), max((1.0 - ef) * 0.99, 1e-5));
+                float ratio = hTarget + ef;
+                float a = ShoStren * (1.0 - ratio);
+                float b = cb - ratio * LinStren;
+                float k = de - ratio * df;
+                if (abs(a) < 1e-6)
+                {
+                    split = max(-k / max(b, 1e-6), 1e-4);
+                }
+                else
+                {
+                    float root = sqrt(max(b * b - 4.0 * a * k, 0.0));
+                    split = (b < 0.0) ? (root - b) / (2.0 * a)
+                                      : -2.0 * k / max(root + b, 1e-6);
+                    split = max(split, 1e-4);
+                }
+                float num = split * (split * ShoStren + cb) + de;
+                float den = split * (split * ShoStren + LinStren) + df;
+                float hPivot = max(num / max(den, 1e-6) - ef, 1e-6);
+                yPivot = pow(hPivot, gamma) * scale;
+            }
+            // Unified Hable extension + display mapping: keep exact vanilla Hable+gamma
+            // below the inflection point, then scale DOOM's own Hable shoulder proportionally
+            // from its SDR asymptote vInf to display peak (C2-smooth at the inflection point):
+            //   V_hdr(x) = yPivot + alpha * (V(split + (x - split) / alpha) - yPivot)
+            float hInf = (ShoStren > 1e-6) ? max(1.0 - ef, 1e-4)
+                                           : max(cb / max(LinStren, 1e-6) - ef, 1e-4);
+            float vInf = pow(hInf, gamma) * scale;
+            float alpha = max((peak - yPivot) / max(vInf - yPivot, 1e-4), 1e-4);
+            vec3 xScaled = vec3(split) + max(c - vec3(split), vec3(0.0)) / alpha;
+            vec3 hScaled = max((((xScaled * ((xScaled * ShoStren) + vec3(cb))) + vec3(de))
+                                / ((xScaled * ((xScaled * ShoStren) + vec3(LinStren))) + vec3(df)))
+                               - vec3(ef), vec3(0.0));
+            vec3 vScaled = pow(hScaled, vec3(gamma)) * scale;
+            vec3 safeSdr = vec3(
+                (!isnan(param_65.r) && !isinf(param_65.r)) ? max(param_65.r, 0.0) : 0.0,
+                (!isnan(param_65.g) && !isinf(param_65.g)) ? max(param_65.g, 0.0) : 0.0,
+                (!isnan(param_65.b) && !isinf(param_65.b)) ? max(param_65.b, 0.0) : 0.0);
+            vec3 mapped = mix(
+                safeSdr,
+                vec3(yPivot) + alpha * max(vScaled - vec3(yPivot), vec3(0.0)),
+                greaterThan(c, vec3(split)));
+
+            // Optionally align hue toward unclamped SDR Hable in the isoluminant plane while
+            // preserving HDR luminance and unclipped fire/particle chroma magnitude.
+            if (settings.hue_correction_mode >= 0.5 && settings.hue_preservation > 0.0)
+            {
+                float hdrY = GetLuma(mapped);
+                float refY = GetLuma(safeSdr);
+                vec3 hdrC = mapped - vec3(hdrY);
+                vec3 refC = safeSdr - vec3(refY);
+                float hdrLen = length(hdrC);
+                float refLen = length(refC);
+                if (hdrLen > 1e-6 && refLen > 1e-6)
+                {
+                    float w = saturate(settings.hue_preservation) * smoothstep(0.005, 0.05, refLen);
+                    vec3 blendedDir = mix(hdrC / hdrLen, refC / refLen, w);
+                    float blendedLen = length(blendedDir);
+                    if (blendedLen > 1e-6)
+                    {
+                        mapped = vec3(hdrY) + (blendedDir / blendedLen) * hdrLen;
+                        float minCh = min(mapped.r, min(mapped.g, mapped.b));
+                        if (minCh < 0.0 && hdrY > 1e-6)
+                        {
+                            mapped = mix(vec3(hdrY), mapped, hdrY / (hdrY - minCh));
+                        }
+                        mapped = max(mapped, vec3(0.0));
+                        float maxCh = max(mapped.r, max(mapped.g, mapped.b));
+                        if (maxCh > peak)
+                        {
+                            mapped *= peak / maxCh;
+                        }
+                    }
+                }
+            }
+            outputColor = linearSRGB(mapped);
         }
         else if (settings.tone_mapper >= 2.0)
         {
             float targetPeak = max(peak, 1.0);
-            float anchorIn = 0.18;
-            float coneBase = 1.0;
+            float solvedMidgray = 0.18;
+            float solvedConeBase = 1.0;
             if (gamma > 0.0)
             {
                 // Match vanilla Hable + grade gamma output midgray (0.18) and its local slope.
-                float scale = max(freqHigh_fragmentUniforms.colorcorrectioncurve1.z, 1e-6);
-                float y = pow(0.18 / scale, 1.0 / gamma);
-                float ratio = y + freqHigh_fragmentUniforms.colorcorrectioncurve0.w;
+                float y = min(pow(0.18 / scale, 1.0 / gamma), max((1.0 - ef) * 0.99, 1e-5));
+                float ratio = y + ef;
                 float a = ShoStren * (1.0 - ratio);
-                float b = freqHigh_fragmentUniforms.colorcorrectioncurve1.x - ratio * LinStren;
-                float k = freqHigh_fragmentUniforms.colorcorrectioncurve1.y - ratio * ToeStren * ToeDenom;
-                float root = sqrt(max(b * b - 4.0 * a * k, 0.0));
-                float solved = (b < 0.0) ? (root - b) / max(2.0 * a, 1e-6)
-                                         : -2.0 * k / max(root + b, 1e-6);
+                float b = cb - ratio * LinStren;
+                float k = de - ratio * df;
+                float solved;
+                if (abs(a) < 1e-6)
+                {
+                    solved = -k / max(b, 1e-6);
+                }
+                else
+                {
+                    float root = sqrt(max(b * b - 4.0 * a * k, 0.0));
+                    solved = (b < 0.0) ? (root - b) / (2.0 * a)
+                                       : -2.0 * k / max(root + b, 1e-6);
+                }
                 if (solved > 1e-4)
                 {
-                    anchorIn = solved;
-                    float denominator = anchorIn * (anchorIn * ShoStren + LinStren) + ToeStren * ToeDenom;
-                    float slope = 0.18 * gamma * root / max(y * denominator, 1e-6);
-                    coneBase = clamp(anchorIn * slope / 0.18, 0.25, 4.0);
+                    solvedMidgray = solved;
+                    float num = solvedMidgray * (solvedMidgray * ShoStren + cb) + de;
+                    float den = solvedMidgray * (solvedMidgray * ShoStren + LinStren) + df;
+                    float h = max(num / max(den, 1e-6) - ef, 1e-6);
+                    float dnum = 2.0 * ShoStren * solvedMidgray + cb;
+                    float dden = 2.0 * ShoStren * solvedMidgray + LinStren;
+                    float dh = max((dnum * den - num * dden) / max(den * den, 1e-12), 1e-6);
+                    solvedConeBase = clamp(gamma * solvedMidgray * dh / h, 0.25, 4.0);
                 }
             }
 
             vec3 mapped;
             if (settings.tone_mapper == 2.0)
             {
+                bool matchMidgray = settings.psycho_vanilla_midgray >= 0.5;
+                bool matchSlope = settings.psycho_vanilla_slope >= 0.5;
+                float anchorIn = matchMidgray ? solvedMidgray : 0.18;
+                float coneBase = 1.0;
+                if (matchSlope && gamma > 0.0)
+                {
+                    if (matchMidgray)
+                    {
+                        coneBase = solvedConeBase;
+                    }
+                    else
+                    {
+                        // Analytic log-slope x * V'(x) / V(x) at x = 0.18.
+                        float x = 0.18;
+                        float num = x * (x * ShoStren + freqHigh_fragmentUniforms.colorcorrectioncurve1.x)
+                                    + freqHigh_fragmentUniforms.colorcorrectioncurve1.y;
+                        float den = x * (x * ShoStren + LinStren) + ToeStren * ToeDenom;
+                        float h = max(num / max(den, 1e-6) - freqHigh_fragmentUniforms.colorcorrectioncurve0.w, 1e-6);
+                        float dnum = 2.0 * ShoStren * x + freqHigh_fragmentUniforms.colorcorrectioncurve1.x;
+                        float dden = 2.0 * ShoStren * x + LinStren;
+                        float dh = (dnum * den - num * dden) / max(den * den, 1e-12);
+                        coneBase = clamp(gamma * x * dh / h, 0.25, 4.0);
+                    }
+                }
                 mapped = psychotm_test35(
                     c,
                     targetPeak,
@@ -798,7 +899,7 @@ void main()
             }
             else
             {
-                mapped = prismToneMap(c * (0.18 / anchorIn), targetPeak);
+                mapped = prismToneMap(c * (0.18 / solvedMidgray), targetPeak);
             }
             outputColor = linearSRGB(max(mapped, vec3(0.0)));
         }
