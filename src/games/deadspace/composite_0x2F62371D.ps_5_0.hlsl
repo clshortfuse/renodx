@@ -148,7 +148,7 @@ void main(
     r2.xyz = r2.xyz + r0.www;
 
     // srgb decode
-    r2.rgb = renodx::color::srgb::DecodeSafe(r2.rgb);
+    r0.rgb = renodx::color::srgb::DecodeSafe(r2.rgb);
   }
 
   // Optional screen-space dither/chroma-noise block.
@@ -202,7 +202,7 @@ void main(
   // scRGB uses 1.0 == 80 nits, so 100 / 80 == 1.25.
   o0.xyz = float3(1.25, 1.25, 1.25) * r0.xyz;
 
-  o0.rgb = renodx::color::bt709::clamp::AP1(o0.rgb);
+  o0.rgb = renodx::color::bt709::clamp::BT2020(o0.rgb);
 
 #if 0
   // normalize and print cbuffers

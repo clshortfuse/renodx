@@ -1,0 +1,1505 @@
+/*
+ * Copyright (C) 2026 Musa Haji
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <shared_mutex>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include <include/reshade.hpp>
+
+#include "../../utils/bitwise.hpp"
+#include "../../utils/data.hpp"
+#include "../../utils/descriptor.hpp"
+#include "../../utils/pipeline.hpp"
+#include "../../utils/pipeline_layout.hpp"
+#include "../../utils/resource.hpp"
+#include "../../utils/state.hpp"
+#include "shared.h"
+
+namespace deadspace::lut_replay {
+
+namespace internal {
+
+constexpr uint32_t MAX_TRACKED_PARAMS = 16u;
+constexpr uint32_t MAX_SAMPLER_SLOTS = 16u;
+constexpr uint32_t MAX_DECLARED_SLOTS = 8u;
+constexpr uint32_t MAX_DECLARED_CBVS = 4u;
+constexpr uint32_t TABLE_RING_COUNT = 3u;
+constexpr uint32_t INJECTED_CBV_SLOT = 13u;
+constexpr uint64_t CBV_ALIGNMENT = 256u;
+constexpr uint64_t MIN_CBV_BACKUP_SIZE = 1024u;
+constexpr uint64_t MIN_LUT_THREAD_DIM = 32u;
+constexpr uint64_t MAX_LUT_THREAD_DIM = 40u;
+constexpr uint32_t D3D10_RESOURCE_DIM_TEXTURE3D = 5u;
+
+constexpr std::array<uint32_t, 4> INNER_LUT_BUILDER_HASHES = {
+    0xEC2192B4u,
+    0x6F0456CDu,
+    0xD97D273Fu,
+    0xADB4C074u,
+};
+
+struct CbvDeclaration {
+  uint32_t slot = 0u;
+  uint32_t vec4_count = 0u;
+};
+
+struct ComputeShaderBindings {
+  std::array<uint32_t, MAX_DECLARED_SLOTS> srv_slots = {};
+  uint8_t srv_count = 0u;
+  std::array<uint32_t, MAX_DECLARED_SLOTS> uav_slots = {};
+  uint8_t uav_count = 0u;
+  std::array<CbvDeclaration, MAX_DECLARED_CBVS> cbv_bindings = {};
+  uint8_t cbv_count = 0u;
+  std::array<uint32_t, MAX_DECLARED_SLOTS> sampler_slots = {};
+  uint8_t sampler_count = 0u;
+  uint32_t tg_x = 0u;
+  uint32_t tg_y = 0u;
+  uint32_t tg_z = 0u;
+};
+
+struct __declspec(uuid("c9d3e1a4-7b2f-4e6a-9c5d-8f1a2b3c4d01")) ComputeCommandListState {
+  reshade::api::pipeline_layout layout = {0u};
+  std::array<reshade::api::buffer_range, MAX_TRACKED_PARAMS> root_cbvs = {};
+  std::array<reshade::api::descriptor_table, MAX_TRACKED_PARAMS> tables = {};
+};
+
+struct CapturedCbv {
+  uint32_t slot = 0u;
+  uint32_t param_index = 0u;
+  reshade::api::resource buffer = {0u};
+  uint64_t copy_size = 0u;
+};
+
+struct CapturedResourceBinding {
+  uint32_t slot = 0u;
+  uint32_t binding = 0u;
+  reshade::api::resource original_resource = {0u};
+  reshade::api::resource actual_resource = {0u};
+  bool is_clone = false;
+  reshade::api::resource_usage initial_state = reshade::api::resource_usage::undefined;
+  reshade::api::resource_view replay_view = {0u};
+};
+
+struct StageCapture {
+  bool valid = false;
+  uint64_t capture_generation = 0u;
+  reshade::api::pipeline original_pipeline = {0u};
+  reshade::api::pipeline_layout layout = {0u};
+  uint32_t dispatch_x = 0u;
+  uint32_t dispatch_y = 0u;
+  uint32_t dispatch_z = 0u;
+  uint32_t srv_param_index = UINT32_MAX;
+  uint32_t uav_param_index = UINT32_MAX;
+  uint32_t sampler_param_index = UINT32_MAX;
+  uint32_t sampler_count = 0u;
+  int32_t injection_index = -1;
+  uint32_t injection_offset = 0u;
+  std::vector<CapturedCbv> cbvs;
+  std::vector<CapturedResourceBinding> srvs;
+  CapturedResourceBinding uav = {};
+};
+
+struct PersistentCbvBuffer {
+  reshade::api::resource buffer = {0u};
+  uint64_t size = 0u;
+};
+
+struct OwnedReplayView {
+  reshade::api::resource resource = {0u};
+  reshade::api::resource_usage usage = reshade::api::resource_usage::undefined;
+  reshade::api::resource_view_desc desc = {};
+  reshade::api::resource_view view = {0u};
+};
+
+struct CachedDescriptorTableKey {
+  uint32_t stage_id = 0u;
+  uint64_t layout_handle = 0u;
+  uint32_t param_index = 0u;
+
+  bool operator==(const CachedDescriptorTableKey& other) const = default;
+};
+
+struct CachedDescriptorTableKeyHash {
+  size_t operator()(const CachedDescriptorTableKey& key) const noexcept {
+    size_t seed = std::hash<uint64_t>{}(key.layout_handle);
+    seed ^= std::hash<uint32_t>{}(key.stage_id) + 0x9e3779b9u + (seed << 6u) + (seed >> 2u);
+    seed ^= std::hash<uint32_t>{}(key.param_index) + 0x9e3779b9u + (seed << 6u) + (seed >> 2u);
+    return seed;
+  }
+};
+
+struct CachedDescriptorTableRing {
+  std::array<reshade::api::descriptor_table, TABLE_RING_COUNT> tables = {};
+  uint32_t active_slot = 0u;
+  uint64_t uploaded_generation = 0u;
+};
+
+struct CbvKey {
+  uint32_t stage_id = 0u;
+  uint32_t slot = 0u;
+
+  bool operator==(const CbvKey& other) const = default;
+};
+
+struct CbvKeyHash {
+  size_t operator()(const CbvKey& key) const noexcept {
+    return std::hash<uint64_t>{}((static_cast<uint64_t>(key.stage_id) << 32u) | key.slot);
+  }
+};
+
+struct __declspec(uuid("5b2f8c7a-9f1e-4d3b-8a6c-1e4d7f9b2c03")) ReplayDeviceState {
+  std::shared_mutex mutex;
+  std::atomic_bool has_inner_capture = false;
+  uint64_t next_capture_generation = 1u;
+  StageCapture inner;
+  StageCapture outer;
+  reshade::api::sampler linear_clamp_sampler = {0u};
+  std::unordered_map<CbvKey, PersistentCbvBuffer, CbvKeyHash> cbv_buffers;
+  std::vector<reshade::api::resource> retired_buffers;
+  std::vector<OwnedReplayView> owned_views;
+  std::unordered_map<CachedDescriptorTableKey, CachedDescriptorTableRing, CachedDescriptorTableKeyHash> descriptor_tables;
+  std::unordered_map<uint64_t, reshade::api::resource_usage> tracked_clone_states;
+};
+
+static bool (*is_dirty_callback)() = nullptr;
+static void (*mark_applied_callback)(const ShaderInjectData&) = nullptr;
+static const ShaderInjectData* shader_injection_ptr = nullptr;
+
+static renodx::utils::data::ParallelFlatHashMap<uint64_t, ComputeShaderBindings, std::shared_mutex> compute_shader_bindings;
+
+inline bool ResourceViewDescEquals(
+    const reshade::api::resource_view_desc& a,
+    const reshade::api::resource_view_desc& b) {
+  if (a.type != b.type || a.format != b.format) return false;
+  if (a.type == reshade::api::resource_view_type::buffer) {
+    return a.buffer.offset == b.buffer.offset && a.buffer.size == b.buffer.size;
+  }
+  return a.texture.first_level == b.texture.first_level
+         && a.texture.level_count == b.texture.level_count
+         && a.texture.first_layer == b.texture.first_layer
+         && a.texture.layer_count == b.texture.layer_count;
+}
+
+inline bool FindRangeMatch(
+    const reshade::api::pipeline_layout_param& param,
+    reshade::api::descriptor_type desired_type,
+    uint32_t slot,
+    reshade::api::descriptor_range* out_range) {
+  const auto scan_ranges = [&](uint32_t count, const reshade::api::descriptor_range* ranges) -> bool {
+    for (uint32_t i = 0u; i < count; ++i) {
+      const auto& range = ranges[i];
+      if (!renodx::utils::bitwise::HasAnyFlag(range.visibility, reshade::api::shader_stage::compute)) continue;
+      if (range.type != desired_type || range.dx_register_space != 0u) continue;
+      if (slot < range.dx_register_index) continue;
+      if (range.count != UINT32_MAX && (slot - range.dx_register_index) >= range.count) continue;
+      if (out_range != nullptr) {
+        *out_range = range;
+      }
+      return true;
+    }
+    return false;
+  };
+
+  switch (param.type) {
+    case reshade::api::pipeline_layout_param_type::descriptor_table:
+    case reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges:
+      return scan_ranges(param.descriptor_table.count, param.descriptor_table.ranges);
+#if RESHADE_API_VERSION >= 20
+    case reshade::api::pipeline_layout_param_type::descriptor_table_with_flags:
+    case reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges_and_flags:
+      // descriptor_range_with_flags is not layout-compatible with descriptor_range; scan manually.
+      for (uint32_t i = 0u; i < param.descriptor_table_with_flags.count; ++i) {
+        const auto& range = param.descriptor_table_with_flags.ranges[i];
+        if (!renodx::utils::bitwise::HasAnyFlag(range.visibility, reshade::api::shader_stage::compute)) continue;
+        if (range.type != desired_type || range.dx_register_space != 0u) continue;
+        if (slot < range.dx_register_index) continue;
+        if (range.count != UINT32_MAX && (slot - range.dx_register_index) >= range.count) continue;
+        if (out_range != nullptr) {
+          *out_range = {
+              .binding = range.binding,
+              .dx_register_index = range.dx_register_index,
+              .dx_register_space = range.dx_register_space,
+              .count = range.count,
+              .visibility = range.visibility,
+              .array_size = range.array_size,
+              .type = range.type,
+          };
+        }
+        return true;
+      }
+      return false;
+#else
+    case reshade::api::pipeline_layout_param_type::descriptor_table_with_static_samplers:
+    case reshade::api::pipeline_layout_param_type::push_descriptors_with_static_samplers:
+      return scan_ranges(param.descriptor_table_with_static_samplers.count, param.descriptor_table_with_static_samplers.ranges);
+#endif
+    default:
+      return false;
+  }
+}
+
+inline bool ResolveTableResourceView(
+    reshade::api::device* device,
+    const ComputeCommandListState& bind_state,
+    uint32_t param_index,
+    const reshade::api::descriptor_range& range,
+    uint32_t slot,
+    reshade::api::resource_view* out_view) {
+  if (param_index >= MAX_TRACKED_PARAMS || out_view == nullptr) return false;
+  const reshade::api::descriptor_table table = bind_state.tables[param_index];
+  if (table.handle == 0u) return false;
+
+  auto* descriptor_data = renodx::utils::data::Get<renodx::utils::descriptor::DeviceData>(device);
+  if (descriptor_data == nullptr) return false;
+
+  reshade::api::descriptor_heap heap = {0u};
+  uint32_t base_offset = 0u;
+  device->get_descriptor_heap_offset(table, range.binding, 0u, &heap, &base_offset);
+  if (heap.handle == 0u) return false;
+
+  const uint32_t index = base_offset + (slot - range.dx_register_index);
+  const std::shared_lock lock(descriptor_data->mutex);
+  const auto heap_it = descriptor_data->heaps.find(heap.handle);
+  if (heap_it == descriptor_data->heaps.end() || index >= heap_it->second.size()) return false;
+
+  const auto& descriptor = heap_it->second[index];
+  if (!descriptor.HasResourceView() || descriptor.resource_view.handle == 0u) return false;
+
+  *out_view = descriptor.resource_view;
+  return true;
+}
+
+inline bool ResolveViewTarget(
+    reshade::api::device* device,
+    reshade::api::resource_view view,
+    reshade::api::resource* out_original_resource,
+    reshade::api::resource* out_actual_resource,
+    bool* out_is_clone,
+    reshade::api::resource_usage* out_initial_state,
+    reshade::api::resource_view_desc* out_actual_desc) {
+  if (view.handle == 0u) return false;
+
+  bool found = false;
+  reshade::api::resource original_resource = {0u};
+  reshade::api::resource actual_resource = {0u};
+  bool is_clone = false;
+  reshade::api::resource_usage initial_state = reshade::api::resource_usage::undefined;
+  reshade::api::resource_view_desc actual_desc = {};
+
+  renodx::utils::resource::GetResourceViewInfo(view, [&](const renodx::utils::resource::ResourceViewInfo& view_info) {
+    if (view_info.destroyed || view_info.original_resource.handle == 0u) return;
+    original_resource = view_info.original_resource;
+    if (view_info.clone_enabled && view_info.clone_resource.handle != 0u) {
+      actual_resource = view_info.clone_resource;
+      actual_desc = view_info.clone_desc;
+      is_clone = true;
+    } else {
+      actual_resource = view_info.original_resource;
+      actual_desc = view_info.desc;
+    }
+    found = true;
+  });
+
+  if (found) {
+    if (is_clone) {
+      renodx::utils::resource::GetResourceInfo(original_resource, [&](const renodx::utils::resource::ResourceInfo& res_info) {
+        initial_state = res_info.initial_state;
+      });
+    }
+  } else {
+    original_resource = device->get_resource_from_view(view);
+    if (original_resource.handle == 0u) return false;
+    actual_resource = original_resource;
+    actual_desc = device->get_resource_view_desc(view);
+  }
+
+  *out_original_resource = original_resource;
+  *out_actual_resource = actual_resource;
+  *out_is_clone = is_clone;
+  *out_initial_state = initial_state;
+  *out_actual_desc = actual_desc;
+  return true;
+}
+
+inline reshade::api::resource_view GetOrCreateReplayView(
+    reshade::api::device* device,
+    ReplayDeviceState* state,
+    reshade::api::resource resource,
+    reshade::api::resource_usage usage,
+    const reshade::api::resource_view_desc& desc) {
+  {
+    const std::shared_lock lock(state->mutex);
+    for (const auto& entry : state->owned_views) {
+      if (entry.resource.handle == resource.handle
+          && entry.usage == usage
+          && ResourceViewDescEquals(entry.desc, desc)) {
+        return entry.view;
+      }
+    }
+  }
+
+  reshade::api::resource_view view = {0u};
+  if (!device->create_resource_view(resource, usage, desc, &view) || view.handle == 0u) {
+    return {0u};
+  }
+
+  const std::unique_lock lock(state->mutex);
+  for (const auto& entry : state->owned_views) {
+    if (entry.resource.handle == resource.handle
+        && entry.usage == usage
+        && ResourceViewDescEquals(entry.desc, desc)) {
+      device->destroy_resource_view(view);
+      return entry.view;
+    }
+  }
+  state->owned_views.push_back({
+      .resource = resource,
+      .usage = usage,
+      .desc = desc,
+      .view = view,
+  });
+  return view;
+}
+
+inline bool StageReferencesResource(const StageCapture& stage, reshade::api::resource resource) {
+  if (!stage.valid || resource.handle == 0u) return false;
+  if (stage.uav.original_resource.handle == resource.handle
+      || stage.uav.actual_resource.handle == resource.handle) {
+    return true;
+  }
+  for (const auto& srv : stage.srvs) {
+    if (srv.original_resource.handle == resource.handle
+        || srv.actual_resource.handle == resource.handle) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline reshade::api::descriptor_table AcquireDescriptorTableForGeneration(
+    reshade::api::device* device,
+    ReplayDeviceState* state,
+    uint32_t stage_id,
+    reshade::api::pipeline_layout layout,
+    uint32_t param_index,
+    uint64_t capture_generation,
+    bool* out_needs_upload) {
+  const CachedDescriptorTableKey key = {
+      .stage_id = stage_id,
+      .layout_handle = layout.handle,
+      .param_index = param_index,
+  };
+
+  uint32_t target_slot = 0u;
+  reshade::api::descriptor_table existing = {0u};
+  {
+    const std::unique_lock lock(state->mutex);
+    auto& ring = state->descriptor_tables[key];
+    if (ring.uploaded_generation == capture_generation && ring.tables[ring.active_slot].handle != 0u) {
+      *out_needs_upload = false;
+      return ring.tables[ring.active_slot];
+    }
+    target_slot = ((ring.uploaded_generation == 0u)
+                       ? ring.active_slot
+                       : ((ring.active_slot + 1u) % TABLE_RING_COUNT));
+    existing = ring.tables[target_slot];
+    ring.active_slot = target_slot;
+    ring.uploaded_generation = capture_generation;
+  }
+
+  *out_needs_upload = true;
+  if (existing.handle != 0u) return existing;
+
+  reshade::api::descriptor_table allocated = {0u};
+  if (!device->allocate_descriptor_table(layout, param_index, &allocated) || allocated.handle == 0u) {
+    const std::unique_lock lock(state->mutex);
+    const auto it = state->descriptor_tables.find(key);
+    if (it != state->descriptor_tables.end() && it->second.active_slot == target_slot) {
+      it->second.uploaded_generation = 0u;
+    }
+    return {0u};
+  }
+
+  const std::unique_lock lock(state->mutex);
+  auto& ring = state->descriptor_tables[key];
+  if (ring.tables[target_slot].handle != 0u) {
+    device->free_descriptor_tables(1u, &allocated);
+    return ring.tables[target_slot];
+  }
+  ring.tables[target_slot] = allocated;
+  return allocated;
+}
+
+inline bool CaptureStage(
+    reshade::api::command_list* cmd_list,
+    ReplayDeviceState* state,
+    uint32_t stage_id,
+    reshade::api::pipeline original_pipeline,
+    reshade::api::pipeline_layout layout,
+    const ComputeShaderBindings& bindings,
+    const ComputeCommandListState& bind_state,
+    uint32_t dispatch_x,
+    uint32_t dispatch_y,
+    uint32_t dispatch_z,
+    StageCapture* out_capture) {
+  auto* device = cmd_list->get_device();
+
+  StageCapture capture = {
+      .valid = false,
+      .original_pipeline = original_pipeline,
+      .layout = layout,
+      .dispatch_x = dispatch_x,
+      .dispatch_y = dispatch_y,
+      .dispatch_z = dispatch_z,
+  };
+
+  uint32_t srv_param = UINT32_MAX;
+  uint32_t uav_param = UINT32_MAX;
+  uint32_t sampler_param = UINT32_MAX;
+  reshade::api::descriptor_range srv_range = {};
+  reshade::api::descriptor_range uav_range = {};
+  reshade::api::descriptor_range sampler_range = {};
+  std::array<std::pair<uint32_t, uint32_t>, MAX_TRACKED_PARAMS> cbv_params = {};
+  size_t cbv_param_count = 0u;
+
+  const bool found_layout = renodx::utils::pipeline_layout::GetPipelineLayoutData(
+      layout,
+      [&](const renodx::utils::pipeline_layout::PipelineLayoutData* layout_data) {
+        capture.injection_index = layout_data->injection_index;
+        capture.injection_offset = ((layout_data->injection_constant_buffer_offset > 0)
+                                        ? static_cast<uint32_t>(layout_data->injection_constant_buffer_offset)
+                                        : 0u);
+        const auto param_count = static_cast<uint32_t>(layout_data->params.size());
+        for (uint32_t param_index = 0u; param_index < param_count; ++param_index) {
+          const auto& param = layout_data->params[param_index];
+          if (param.type == reshade::api::pipeline_layout_param_type::push_descriptors
+              && param.push_descriptors.type == reshade::api::descriptor_type::constant_buffer
+              && param.push_descriptors.dx_register_space == 0u
+              && cbv_param_count < cbv_params.size()) {
+            cbv_params[cbv_param_count++] = {param.push_descriptors.dx_register_index, param_index};
+          }
+          if (srv_param == UINT32_MAX && bindings.srv_count > 0u
+              && FindRangeMatch(param, reshade::api::descriptor_type::shader_resource_view, bindings.srv_slots[0], &srv_range)) {
+            srv_param = param_index;
+          }
+          if (uav_param == UINT32_MAX && bindings.uav_count > 0u
+              && FindRangeMatch(param, reshade::api::descriptor_type::unordered_access_view, bindings.uav_slots[0], &uav_range)) {
+            uav_param = param_index;
+          }
+          if (sampler_param == UINT32_MAX && bindings.sampler_count > 0u
+              && FindRangeMatch(param, reshade::api::descriptor_type::sampler, bindings.sampler_slots[0], &sampler_range)) {
+            sampler_param = param_index;
+          }
+        }
+      });
+
+  if (!found_layout || uav_param == UINT32_MAX) return false;
+  if (bindings.srv_count > 0u && srv_param == UINT32_MAX) return false;
+  if (bindings.sampler_count > 0u && sampler_param == UINT32_MAX) return false;
+
+  capture.srv_param_index = srv_param;
+  capture.uav_param_index = uav_param;
+  capture.sampler_param_index = sampler_param;
+  capture.sampler_count = ((sampler_param != UINT32_MAX) ? std::min(sampler_range.count, MAX_SAMPLER_SLOTS) : 0u);
+
+  reshade::api::resource_view uav_view = {0u};
+  if (!ResolveTableResourceView(device, bind_state, uav_param, uav_range, 0u, &uav_view)) return false;
+
+  reshade::api::resource uav_orig = {0u};
+  reshade::api::resource uav_actual = {0u};
+  bool uav_is_clone = false;
+  reshade::api::resource_usage uav_initial_state = reshade::api::resource_usage::undefined;
+  reshade::api::resource_view_desc uav_desc = {};
+  if (!ResolveViewTarget(device, uav_view, &uav_orig, &uav_actual, &uav_is_clone, &uav_initial_state, &uav_desc)) {
+    return false;
+  }
+
+  const reshade::api::resource_view replay_uav = GetOrCreateReplayView(
+      device, state, uav_actual, reshade::api::resource_usage::unordered_access, uav_desc);
+  if (replay_uav.handle == 0u) return false;
+
+  capture.uav = {
+      .slot = 0u,
+      .binding = uav_range.binding + (0u - uav_range.dx_register_index),
+      .original_resource = uav_orig,
+      .actual_resource = uav_actual,
+      .is_clone = uav_is_clone,
+      .initial_state = uav_initial_state,
+      .replay_view = replay_uav,
+  };
+
+  capture.srvs.reserve(bindings.srv_count);
+  for (uint8_t i = 0u; i < bindings.srv_count; ++i) {
+    const uint32_t slot = bindings.srv_slots[i];
+    reshade::api::resource_view srv_view = {0u};
+    if (!ResolveTableResourceView(device, bind_state, srv_param, srv_range, slot, &srv_view)) return false;
+
+    reshade::api::resource srv_orig = {0u};
+    reshade::api::resource srv_actual = {0u};
+    bool srv_is_clone = false;
+    reshade::api::resource_usage srv_initial_state = reshade::api::resource_usage::undefined;
+    reshade::api::resource_view_desc srv_desc = {};
+    if (!ResolveViewTarget(device, srv_view, &srv_orig, &srv_actual, &srv_is_clone, &srv_initial_state, &srv_desc)) {
+      return false;
+    }
+
+    const reshade::api::resource_view replay_srv = GetOrCreateReplayView(
+        device, state, srv_actual, reshade::api::resource_usage::shader_resource, srv_desc);
+    if (replay_srv.handle == 0u) return false;
+
+    capture.srvs.push_back({
+        .slot = slot,
+        .binding = srv_range.binding + (slot - srv_range.dx_register_index),
+        .original_resource = srv_orig,
+        .actual_resource = srv_actual,
+        .is_clone = srv_is_clone,
+        .initial_state = srv_initial_state,
+        .replay_view = replay_srv,
+    });
+  }
+
+  capture.cbvs.reserve(bindings.cbv_count);
+  for (uint8_t i = 0u; i < bindings.cbv_count; ++i) {
+    const auto& cbv_decl = bindings.cbv_bindings[i];
+    if (cbv_decl.slot == INJECTED_CBV_SLOT) continue;
+
+    uint32_t param_index = UINT32_MAX;
+    for (size_t j = 0u; j < cbv_param_count; ++j) {
+      const auto& [reg_slot, p_idx] = cbv_params[j];
+      if (reg_slot == cbv_decl.slot) {
+        param_index = p_idx;
+        break;
+      }
+    }
+    if (param_index == UINT32_MAX || param_index >= MAX_TRACKED_PARAMS) return false;
+
+    const auto& src_range = bind_state.root_cbvs[param_index];
+    if (src_range.buffer.handle == 0u) return false;
+
+    const auto src_desc = device->get_resource_desc(src_range.buffer);
+    if (src_desc.type != reshade::api::resource_type::buffer || src_range.offset >= src_desc.buffer.size) {
+      return false;
+    }
+
+    const uint64_t avail = src_desc.buffer.size - src_range.offset;
+    const uint64_t decl_bytes = std::max<uint64_t>(static_cast<uint64_t>(cbv_decl.vec4_count) * 16u, CBV_ALIGNMENT);
+    const uint64_t required_size = (decl_bytes + CBV_ALIGNMENT - 1u) & ~(CBV_ALIGNMENT - 1u);
+    const uint64_t copy_size = std::min<uint64_t>(avail, required_size);
+    const uint64_t alloc_size = std::max<uint64_t>(required_size, MIN_CBV_BACKUP_SIZE);
+
+    const CbvKey cbv_key = {.stage_id = stage_id, .slot = cbv_decl.slot};
+    reshade::api::resource dst_buffer = {0u};
+    {
+      const std::shared_lock lock(state->mutex);
+      const auto it = state->cbv_buffers.find(cbv_key);
+      if (it != state->cbv_buffers.end() && it->second.size >= alloc_size) {
+        dst_buffer = it->second.buffer;
+      }
+    }
+
+    if (dst_buffer.handle == 0u) {
+      const reshade::api::resource_desc dst_desc(
+          alloc_size,
+          reshade::api::memory_heap::gpu_only,
+          reshade::api::resource_usage::constant_buffer | reshade::api::resource_usage::copy_dest);
+      if (!device->create_resource(
+              dst_desc,
+              nullptr,
+              reshade::api::resource_usage::constant_buffer,
+              &dst_buffer)
+          || dst_buffer.handle == 0u) {
+        return false;
+      }
+
+      const std::unique_lock lock(state->mutex);
+      auto& slot_buf = state->cbv_buffers[cbv_key];
+      if (slot_buf.buffer.handle != 0u) {
+        // Defer destruction until device teardown so in-flight replays cannot reference a freed buffer.
+        state->retired_buffers.push_back(slot_buf.buffer);
+      }
+      slot_buf = {.buffer = dst_buffer, .size = alloc_size};
+    }
+
+    const bool barrier_src = (src_desc.heap == reshade::api::memory_heap::gpu_only);
+    if (barrier_src) {
+      const std::array pre_resources = {src_range.buffer, dst_buffer};
+      const std::array pre_old = {reshade::api::resource_usage::constant_buffer, reshade::api::resource_usage::constant_buffer};
+      const std::array pre_new = {reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest};
+      cmd_list->barrier(2u, pre_resources.data(), pre_old.data(), pre_new.data());
+    } else {
+      const auto old_state = reshade::api::resource_usage::constant_buffer;
+      const auto new_state = reshade::api::resource_usage::copy_dest;
+      cmd_list->barrier(1u, &dst_buffer, &old_state, &new_state);
+    }
+
+    cmd_list->copy_buffer_region(src_range.buffer, src_range.offset, dst_buffer, 0u, copy_size);
+
+    if (barrier_src) {
+      const std::array post_resources = {src_range.buffer, dst_buffer};
+      const std::array post_old = {reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest};
+      const std::array post_new = {reshade::api::resource_usage::constant_buffer, reshade::api::resource_usage::constant_buffer};
+      cmd_list->barrier(2u, post_resources.data(), post_old.data(), post_new.data());
+    } else {
+      const auto old_state = reshade::api::resource_usage::copy_dest;
+      const auto new_state = reshade::api::resource_usage::constant_buffer;
+      cmd_list->barrier(1u, &dst_buffer, &old_state, &new_state);
+    }
+
+    capture.cbvs.push_back({
+        .slot = cbv_decl.slot,
+        .param_index = param_index,
+        .buffer = dst_buffer,
+        .copy_size = required_size,
+    });
+  }
+
+  capture.valid = true;
+  *out_capture = std::move(capture);
+  return true;
+}
+
+inline void OnInitDevice(reshade::api::device* device) {
+  if (device->get_api() != reshade::api::device_api::d3d12) return;
+  renodx::utils::data::Create<ReplayDeviceState>(device);
+}
+
+inline void OnDestroyDevice(reshade::api::device* device) {
+  auto* state = renodx::utils::data::Get<ReplayDeviceState>(device);
+  if (state == nullptr) return;
+
+  std::vector<reshade::api::descriptor_table> tables_to_free;
+  std::vector<reshade::api::resource_view> views_to_destroy;
+  std::vector<reshade::api::resource> buffers_to_destroy;
+  reshade::api::sampler sampler_to_destroy = {0u};
+  {
+    const std::unique_lock lock(state->mutex);
+    tables_to_free.reserve(state->descriptor_tables.size() * TABLE_RING_COUNT);
+    for (const auto& [key, ring] : state->descriptor_tables) {
+      (void)key;
+      for (const auto table : ring.tables) {
+        if (table.handle != 0u) {
+          tables_to_free.push_back(table);
+        }
+      }
+    }
+    state->descriptor_tables.clear();
+
+    views_to_destroy.reserve(state->owned_views.size());
+    for (const auto& entry : state->owned_views) {
+      if (entry.view.handle != 0u) {
+        views_to_destroy.push_back(entry.view);
+      }
+    }
+    state->owned_views.clear();
+
+    buffers_to_destroy.reserve(state->cbv_buffers.size() + state->retired_buffers.size());
+    for (const auto& [key, entry] : state->cbv_buffers) {
+      (void)key;
+      if (entry.buffer.handle != 0u) {
+        buffers_to_destroy.push_back(entry.buffer);
+      }
+    }
+    state->cbv_buffers.clear();
+    for (const auto buffer : state->retired_buffers) {
+      if (buffer.handle != 0u) {
+        buffers_to_destroy.push_back(buffer);
+      }
+    }
+    state->retired_buffers.clear();
+
+    sampler_to_destroy = state->linear_clamp_sampler;
+    state->linear_clamp_sampler = {0u};
+    state->inner.valid = false;
+    state->outer.valid = false;
+    state->has_inner_capture.store(false, std::memory_order_release);
+    state->tracked_clone_states.clear();
+  }
+
+  if (!tables_to_free.empty()) {
+    device->free_descriptor_tables(static_cast<uint32_t>(tables_to_free.size()), tables_to_free.data());
+  }
+  for (const auto view : views_to_destroy) {
+    device->destroy_resource_view(view);
+  }
+  for (const auto buffer : buffers_to_destroy) {
+    device->destroy_resource(buffer);
+  }
+  if (sampler_to_destroy.handle != 0u) {
+    device->destroy_sampler(sampler_to_destroy);
+  }
+
+  renodx::utils::data::Delete<ReplayDeviceState>(device);
+}
+
+inline void OnInitPipeline(
+    reshade::api::device* device,
+    reshade::api::pipeline_layout /*layout*/,
+    uint32_t subobject_count,
+    const reshade::api::pipeline_subobject* subobjects,
+    reshade::api::pipeline pipeline) {
+  if (device->get_api() != reshade::api::device_api::d3d12 || pipeline.handle == 0u) return;
+
+  for (uint32_t i = 0u; i < subobject_count; ++i) {
+    if (subobjects[i].type != reshade::api::pipeline_subobject_type::compute_shader) continue;
+    const auto* shader_desc = static_cast<const reshade::api::shader_desc*>(subobjects[i].data);
+    if (shader_desc == nullptr || shader_desc->code == nullptr || shader_desc->code_size < 32u) return;
+
+    const auto* bytes = static_cast<const uint8_t*>(shader_desc->code);
+    if (std::memcmp(bytes, "DXBC", 4u) != 0) return;
+
+    uint32_t chunk_count = 0u;
+    std::memcpy(&chunk_count, bytes + 28u, sizeof(chunk_count));
+    if (32u + static_cast<size_t>(chunk_count) * 4u > shader_desc->code_size) return;
+
+    ComputeShaderBindings parsed = {};
+    bool found_shex = false;
+    bool has_3d_uav0 = false;
+    bool has_3d_srv = false;
+    for (uint32_t chunk_index = 0u; chunk_index < chunk_count; ++chunk_index) {
+      uint32_t chunk_offset = 0u;
+      std::memcpy(&chunk_offset, bytes + 32u + chunk_index * 4u, sizeof(chunk_offset));
+      if (static_cast<size_t>(chunk_offset) + 8u > shader_desc->code_size) continue;
+      if (std::memcmp(bytes + chunk_offset, "SHEX", 4u) != 0) continue;
+
+      uint32_t chunk_size = 0u;
+      std::memcpy(&chunk_size, bytes + chunk_offset + 4u, sizeof(chunk_size));
+      if (static_cast<size_t>(chunk_offset) + 8u + chunk_size > shader_desc->code_size) break;
+
+      const size_t word_count = chunk_size / sizeof(uint32_t);
+      const auto* shex_bytes = bytes + chunk_offset + 8u;
+      const auto read_word = [shex_bytes](size_t word_index) -> uint32_t {
+        uint32_t value = 0u;
+        std::memcpy(&value, shex_bytes + word_index * sizeof(uint32_t), sizeof(value));
+        return value;
+      };
+
+      size_t idx = 2u;
+      while (idx < word_count) {
+        const uint32_t tok0 = read_word(idx);
+        const uint32_t opcode = tok0 & 0x7FFu;
+        const uint32_t len = ((opcode == 0x35u)
+                                  ? ((idx + 1u < word_count) ? read_word(idx + 1u) : 0u)
+                                  : ((tok0 >> 24u) & 0x7Fu));
+        if (len == 0u || idx + len > word_count) break;
+
+        if (opcode == 0x9Bu && len >= 4u) {
+          parsed.tg_x = read_word(idx + 1u);
+          parsed.tg_y = read_word(idx + 2u);
+          parsed.tg_z = read_word(idx + 3u);
+          idx += len;
+          continue;
+        }
+
+        size_t p = idx + 1u;
+        while (p < idx + len && (read_word(p - 1u) & 0x80000000u) != 0u) {
+          ++p;
+        }
+
+        const uint32_t resource_dim = (tok0 >> 11u) & 0x1Fu;
+        switch (opcode) {
+          case 0x58u:
+          case 0xA1u:
+          case 0xA2u:
+            if (p + 1u < idx + len) {
+              const uint32_t slot = read_word(p + 1u);
+              if (opcode == 0x58u && resource_dim == D3D10_RESOURCE_DIM_TEXTURE3D) {
+                has_3d_srv = true;
+              }
+              const std::span srv_span(parsed.srv_slots.data(), parsed.srv_count);
+              if (parsed.srv_count < MAX_DECLARED_SLOTS && std::ranges::find(srv_span, slot) == srv_span.end()) {
+                parsed.srv_slots[parsed.srv_count++] = slot;
+              }
+            }
+            break;
+          case 0x9Cu:
+          case 0x9Du:
+          case 0x9Eu:
+            if (p + 1u < idx + len) {
+              const uint32_t slot = read_word(p + 1u);
+              if (opcode == 0x9Cu && slot == 0u && resource_dim == D3D10_RESOURCE_DIM_TEXTURE3D) {
+                has_3d_uav0 = true;
+              }
+              const std::span uav_span(parsed.uav_slots.data(), parsed.uav_count);
+              if (parsed.uav_count < MAX_DECLARED_SLOTS && std::ranges::find(uav_span, slot) == uav_span.end()) {
+                parsed.uav_slots[parsed.uav_count++] = slot;
+              }
+            }
+            break;
+          case 0x59u:
+            if (p + 2u < idx + len) {
+              const uint32_t slot = read_word(p + 1u);
+              const uint32_t vec4_count = read_word(p + 2u);
+              const std::span cbv_span(parsed.cbv_bindings.data(), parsed.cbv_count);
+              const bool exists = std::ranges::any_of(cbv_span, [slot](const CbvDeclaration& entry) {
+                return entry.slot == slot;
+              });
+              if (!exists && parsed.cbv_count < MAX_DECLARED_CBVS) {
+                parsed.cbv_bindings[parsed.cbv_count++] = {.slot = slot, .vec4_count = vec4_count};
+              }
+            }
+            break;
+          case 0x5Au:
+            if (p + 1u < idx + len) {
+              const uint32_t slot = read_word(p + 1u);
+              const std::span sampler_span(parsed.sampler_slots.data(), parsed.sampler_count);
+              if (parsed.sampler_count < MAX_DECLARED_SLOTS && std::ranges::find(sampler_span, slot) == sampler_span.end()) {
+                parsed.sampler_slots[parsed.sampler_count++] = slot;
+              }
+            }
+            break;
+          default:
+            break;
+        }
+
+        idx += len;
+      }
+
+      found_shex = true;
+      break;
+    }
+
+    if (found_shex && has_3d_uav0 && has_3d_srv) {
+      compute_shader_bindings.insert_or_assign(pipeline.handle, parsed);
+    }
+    return;
+  }
+}
+
+inline void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeline pipeline) {
+  if (pipeline.handle == 0u) return;
+  compute_shader_bindings.erase(pipeline.handle);
+
+  auto* state = renodx::utils::data::Get<ReplayDeviceState>(device);
+  if (state == nullptr) return;
+  const std::unique_lock lock(state->mutex);
+  if (state->inner.valid && state->inner.original_pipeline.handle == pipeline.handle) {
+    state->inner.valid = false;
+    state->outer.valid = false;
+    state->has_inner_capture.store(false, std::memory_order_release);
+  }
+  if (state->outer.valid && state->outer.original_pipeline.handle == pipeline.handle) {
+    state->outer.valid = false;
+  }
+}
+
+inline void OnDestroyPipelineLayout(reshade::api::device* device, reshade::api::pipeline_layout layout) {
+  if (layout.handle == 0u) return;
+  auto* state = renodx::utils::data::Get<ReplayDeviceState>(device);
+  if (state == nullptr) return;
+
+  std::vector<reshade::api::descriptor_table> tables_to_free;
+  {
+    const std::unique_lock lock(state->mutex);
+    for (auto it = state->descriptor_tables.begin(); it != state->descriptor_tables.end();) {
+      const auto& [key, ring] = *it;
+      if (key.layout_handle == layout.handle) {
+        for (const auto table : ring.tables) {
+          if (table.handle != 0u) {
+            tables_to_free.push_back(table);
+          }
+        }
+        it = state->descriptor_tables.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (state->inner.valid && state->inner.layout.handle == layout.handle) {
+      state->inner.valid = false;
+      state->outer.valid = false;
+      state->has_inner_capture.store(false, std::memory_order_release);
+    }
+    if (state->outer.valid && state->outer.layout.handle == layout.handle) {
+      state->outer.valid = false;
+    }
+  }
+
+  if (!tables_to_free.empty()) {
+    device->free_descriptor_tables(static_cast<uint32_t>(tables_to_free.size()), tables_to_free.data());
+  }
+}
+
+inline void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
+  if (resource.handle == 0u) return;
+  auto* state = renodx::utils::data::Get<ReplayDeviceState>(device);
+  if (state == nullptr) return;
+
+  std::vector<reshade::api::resource_view> views_to_destroy;
+  {
+    const std::unique_lock lock(state->mutex);
+    for (auto it = state->owned_views.begin(); it != state->owned_views.end();) {
+      if (it->resource.handle == resource.handle) {
+        if (it->view.handle != 0u) {
+          views_to_destroy.push_back(it->view);
+        }
+        it = state->owned_views.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    state->tracked_clone_states.erase(resource.handle);
+    if (StageReferencesResource(state->inner, resource)) {
+      state->inner.valid = false;
+      state->outer.valid = false;
+      state->has_inner_capture.store(false, std::memory_order_release);
+    } else if (StageReferencesResource(state->outer, resource)) {
+      state->outer.valid = false;
+    }
+  }
+
+  for (const auto view : views_to_destroy) {
+    device->destroy_resource_view(view);
+  }
+}
+
+inline void OnInitCommandList(reshade::api::command_list* cmd_list) {
+  if (cmd_list->get_device()->get_api() != reshade::api::device_api::d3d12) return;
+  renodx::utils::data::Create<ComputeCommandListState>(cmd_list);
+}
+
+inline void OnDestroyCommandList(reshade::api::command_list* cmd_list) {
+  renodx::utils::data::Delete<ComputeCommandListState>(cmd_list);
+}
+
+inline void OnResetCommandList(reshade::api::command_list* cmd_list) {
+  auto* bind_state = renodx::utils::data::Get<ComputeCommandListState>(cmd_list);
+  if (bind_state == nullptr) return;
+  *bind_state = {};
+}
+
+inline void OnPushDescriptors(
+    reshade::api::command_list* cmd_list,
+    reshade::api::shader_stage stages,
+    reshade::api::pipeline_layout layout,
+    uint32_t layout_param,
+    const reshade::api::descriptor_table_update& update) {
+  if (!renodx::utils::bitwise::HasAnyFlag(stages, reshade::api::shader_stage::compute)) return;
+  auto* bind_state = renodx::utils::data::Get<ComputeCommandListState>(cmd_list);
+  if (bind_state == nullptr) return;
+
+  if (bind_state->layout.handle != layout.handle) {
+    *bind_state = {.layout = layout};
+  }
+  if (layout_param < MAX_TRACKED_PARAMS
+      && update.type == reshade::api::descriptor_type::constant_buffer
+      && update.count >= 1u
+      && update.descriptors != nullptr) {
+    bind_state->root_cbvs[layout_param] = *static_cast<const reshade::api::buffer_range*>(update.descriptors);
+  }
+}
+
+inline void OnBindDescriptorTables(
+    reshade::api::command_list* cmd_list,
+    reshade::api::shader_stage stages,
+    reshade::api::pipeline_layout layout,
+    uint32_t first,
+    uint32_t count,
+    const reshade::api::descriptor_table* tables) {
+  if (!renodx::utils::bitwise::HasAnyFlag(stages, reshade::api::shader_stage::compute)) return;
+  auto* bind_state = renodx::utils::data::Get<ComputeCommandListState>(cmd_list);
+  if (bind_state == nullptr) return;
+
+  if (bind_state->layout.handle != layout.handle) {
+    *bind_state = {.layout = layout};
+  }
+  for (uint32_t i = 0u; i < count; ++i) {
+    if (first + i < MAX_TRACKED_PARAMS) {
+      bind_state->tables[first + i] = tables[i];
+    }
+  }
+}
+
+inline bool OnDispatch(
+    reshade::api::command_list* cmd_list,
+    uint32_t group_count_x,
+    uint32_t group_count_y,
+    uint32_t group_count_z) {
+  auto* device = cmd_list->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d12) return false;
+
+  auto* state = renodx::utils::data::Get<ReplayDeviceState>(device);
+  auto* bind_state = renodx::utils::data::Get<ComputeCommandListState>(cmd_list);
+  if (state == nullptr || bind_state == nullptr) return false;
+
+  const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
+      cmd_list, reshade::api::pipeline_stage::compute_shader);
+  if (pipeline_info == nullptr || pipeline_info->pipeline.handle == 0u) return false;
+
+  std::optional<ComputeShaderBindings> bindings;
+  compute_shader_bindings.if_contains(pipeline_info->pipeline.handle, [&](const auto& pair) {
+    const auto& [pipeline_handle, value] = pair;
+    (void)pipeline_handle;
+    bindings = value;
+  });
+  if (!bindings.has_value()) return false;
+
+  uint32_t shader_hash = 0u;
+  for (const auto& detail : pipeline_info->shader_details) {
+    if (detail.stage == reshade::api::pipeline_stage::compute_shader) {
+      shader_hash = detail.shader_hash;
+      break;
+    }
+  }
+  if (shader_hash == 0u) return false;
+
+  const reshade::api::pipeline_layout layout =
+      ((pipeline_info->details.replacement_layout.handle != 0u)
+           ? pipeline_info->details.replacement_layout
+           : pipeline_info->layout);
+  if (layout.handle == 0u) return false;
+
+  const bool is_inner = std::ranges::find(INNER_LUT_BUILDER_HASHES, shader_hash) != INNER_LUT_BUILDER_HASHES.end();
+  if (is_inner) {
+    if (bind_state->layout.handle == 0u
+        || (bind_state->layout.handle != layout.handle && bind_state->layout.handle != pipeline_info->layout.handle)) {
+      return false;
+    }
+
+    StageCapture captured = {};
+    if (!CaptureStage(
+            cmd_list,
+            state,
+            0u,
+            pipeline_info->pipeline,
+            layout,
+            *bindings,
+            *bind_state,
+            group_count_x,
+            group_count_y,
+            group_count_z,
+            &captured)) {
+      return false;
+    }
+
+    const auto uav_desc = device->get_resource_desc(captured.uav.original_resource);
+    if (uav_desc.type != reshade::api::resource_type::texture_3d
+        || uav_desc.texture.width != 33u
+        || uav_desc.texture.height != 33u
+        || uav_desc.texture.depth_or_layers != 33u) {
+      return false;
+    }
+
+    const std::unique_lock lock(state->mutex);
+    captured.capture_generation = state->next_capture_generation++;
+    const bool keep_outer = state->outer.valid
+                            && StageReferencesResource(state->outer, captured.uav.original_resource);
+    state->inner = std::move(captured);
+    state->has_inner_capture.store(true, std::memory_order_release);
+    if (!keep_outer) {
+      state->outer.valid = false;
+    }
+    return false;
+  }
+
+  if (!state->has_inner_capture.load(std::memory_order_acquire)) return false;
+
+  if (bindings->tg_x != 0u && bindings->tg_y != 0u && bindings->tg_z != 0u) {
+    const uint64_t total_x = static_cast<uint64_t>(group_count_x) * bindings->tg_x;
+    const uint64_t total_y = static_cast<uint64_t>(group_count_y) * bindings->tg_y;
+    const uint64_t total_z = static_cast<uint64_t>(group_count_z) * bindings->tg_z;
+    if (total_x < MIN_LUT_THREAD_DIM || total_x > MAX_LUT_THREAD_DIM
+        || total_y < MIN_LUT_THREAD_DIM || total_y > MAX_LUT_THREAD_DIM
+        || total_z < MIN_LUT_THREAD_DIM || total_z > MAX_LUT_THREAD_DIM) {
+      return false;
+    }
+  }
+
+  if (bind_state->layout.handle == 0u
+      || (bind_state->layout.handle != layout.handle && bind_state->layout.handle != pipeline_info->layout.handle)) {
+    return false;
+  }
+
+  reshade::api::resource inner_uav_orig = {0u};
+  reshade::api::resource inner_uav_actual = {0u};
+  {
+    const std::shared_lock lock(state->mutex);
+    if (!state->inner.valid) return false;
+    inner_uav_orig = state->inner.uav.original_resource;
+    inner_uav_actual = state->inner.uav.actual_resource;
+  }
+
+  const std::span uav_span(bindings->uav_slots.data(), bindings->uav_count);
+  if (std::ranges::find(uav_span, 0u) == uav_span.end()) return false;
+
+  uint32_t uav_param = UINT32_MAX;
+  uint32_t srv_param = UINT32_MAX;
+  reshade::api::descriptor_range uav_range = {};
+  reshade::api::descriptor_range srv_range = {};
+  renodx::utils::pipeline_layout::GetPipelineLayoutData(
+      layout,
+      [&](const renodx::utils::pipeline_layout::PipelineLayoutData* layout_data) {
+        const auto param_count = static_cast<uint32_t>(layout_data->params.size());
+        for (uint32_t param_index = 0u; param_index < param_count; ++param_index) {
+          const auto& param = layout_data->params[param_index];
+          if (uav_param == UINT32_MAX
+              && FindRangeMatch(param, reshade::api::descriptor_type::unordered_access_view, 0u, &uav_range)) {
+            uav_param = param_index;
+          }
+          if (srv_param == UINT32_MAX && bindings->srv_count > 0u
+              && FindRangeMatch(param, reshade::api::descriptor_type::shader_resource_view, bindings->srv_slots[0], &srv_range)) {
+            srv_param = param_index;
+          }
+        }
+      });
+  if (uav_param == UINT32_MAX) return false;
+
+  reshade::api::resource_view uav_view = {0u};
+  if (!ResolveTableResourceView(device, *bind_state, uav_param, uav_range, 0u, &uav_view)) return false;
+
+  reshade::api::resource uav_orig = {0u};
+  reshade::api::resource uav_actual = {0u};
+  bool uav_is_clone = false;
+  reshade::api::resource_usage uav_initial_state = reshade::api::resource_usage::undefined;
+  reshade::api::resource_view_desc uav_view_desc = {};
+  if (!ResolveViewTarget(device, uav_view, &uav_orig, &uav_actual, &uav_is_clone, &uav_initial_state, &uav_view_desc)) {
+    return false;
+  }
+
+  // Invalidate cached HDR LUTs if an unknown writer (such as SDR 0xB40230AF) overwrites Stage 1's output.
+  if (uav_orig.handle == inner_uav_orig.handle || uav_actual.handle == inner_uav_actual.handle) {
+    const std::unique_lock lock(state->mutex);
+    state->inner.valid = false;
+    state->outer.valid = false;
+    state->has_inner_capture.store(false, std::memory_order_release);
+    return false;
+  }
+
+  const auto uav_desc = device->get_resource_desc(uav_orig);
+  if (uav_desc.type != reshade::api::resource_type::texture_3d
+      || uav_desc.texture.width != 32u
+      || uav_desc.texture.height != 32u
+      || uav_desc.texture.depth_or_layers != 32u) {
+    return false;
+  }
+
+  if (srv_param == UINT32_MAX) return false;
+  bool reads_inner_uav = false;
+  for (uint8_t i = 0u; i < bindings->srv_count; ++i) {
+    reshade::api::resource_view srv_view = {0u};
+    if (!ResolveTableResourceView(device, *bind_state, srv_param, srv_range, bindings->srv_slots[i], &srv_view)) continue;
+
+    reshade::api::resource srv_orig = {0u};
+    reshade::api::resource srv_actual = {0u};
+    bool srv_is_clone = false;
+    reshade::api::resource_usage srv_initial_state = reshade::api::resource_usage::undefined;
+    reshade::api::resource_view_desc srv_desc = {};
+    if (!ResolveViewTarget(device, srv_view, &srv_orig, &srv_actual, &srv_is_clone, &srv_initial_state, &srv_desc)) {
+      continue;
+    }
+    if (srv_orig.handle == inner_uav_orig.handle || srv_actual.handle == inner_uav_actual.handle) {
+      reads_inner_uav = true;
+      break;
+    }
+  }
+  if (!reads_inner_uav) return false;
+
+  StageCapture captured = {};
+  if (!CaptureStage(
+          cmd_list,
+          state,
+          1u,
+          pipeline_info->pipeline,
+          layout,
+          *bindings,
+          *bind_state,
+          group_count_x,
+          group_count_y,
+          group_count_z,
+          &captured)) {
+    return false;
+  }
+
+  const std::unique_lock lock(state->mutex);
+  if (!state->inner.valid || state->inner.uav.original_resource.handle != inner_uav_orig.handle) {
+    return false;
+  }
+  captured.capture_generation = state->next_capture_generation++;
+  state->outer = std::move(captured);
+  return false;
+}
+
+inline void OnPresent(
+    reshade::api::command_queue* queue,
+    reshade::api::swapchain* swapchain,
+    const reshade::api::rect* /*source_rect*/,
+    const reshade::api::rect* /*dest_rect*/,
+    uint32_t /*dirty_rect_count*/,
+    const reshade::api::rect* /*dirty_rects*/) {
+  if (is_dirty_callback == nullptr || !is_dirty_callback()) return;
+  if (queue == nullptr || swapchain == nullptr) return;
+
+  auto* device = swapchain->get_device();
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
+  if (queue->get_device() != device) return;
+
+  auto* state = renodx::utils::data::Get<ReplayDeviceState>(device);
+  if (state == nullptr) return;
+
+  StageCapture inner = {};
+  StageCapture outer = {};
+  reshade::api::sampler sampler = {0u};
+  reshade::api::resource_usage inner_prev_state = reshade::api::resource_usage::shader_resource;
+  reshade::api::resource_usage outer_prev_state = reshade::api::resource_usage::shader_resource;
+  {
+    const std::shared_lock lock(state->mutex);
+    if (!state->inner.valid || !state->outer.valid) return;
+    if (!StageReferencesResource(state->outer, state->inner.uav.original_resource)) return;
+    inner = state->inner;
+    outer = state->outer;
+    sampler = state->linear_clamp_sampler;
+
+    if (inner.uav.is_clone) {
+      const auto it = state->tracked_clone_states.find(inner.uav.actual_resource.handle);
+      if (it != state->tracked_clone_states.end()) {
+        inner_prev_state = it->second;
+      } else {
+        inner_prev_state = ((inner.uav.initial_state != reshade::api::resource_usage::undefined)
+                                ? inner.uav.initial_state
+                                : reshade::api::resource_usage::general);
+      }
+    }
+    if (outer.uav.is_clone) {
+      const auto it = state->tracked_clone_states.find(outer.uav.actual_resource.handle);
+      if (it != state->tracked_clone_states.end()) {
+        outer_prev_state = it->second;
+      } else {
+        outer_prev_state = ((outer.uav.initial_state != reshade::api::resource_usage::undefined)
+                                ? outer.uav.initial_state
+                                : reshade::api::resource_usage::general);
+      }
+    }
+  }
+
+  auto* cmd_list = queue->get_immediate_command_list();
+  if (cmd_list == nullptr) return;
+
+  const std::array<const StageCapture*, 2> stages = {&inner, &outer};
+  std::array<reshade::api::pipeline, 2> replay_pipelines = {};
+  std::array<reshade::api::descriptor_table, 2> srv_tables = {};
+  std::array<reshade::api::descriptor_table, 2> uav_tables = {};
+  std::array<reshade::api::descriptor_table, 2> sampler_tables = {};
+
+  for (uint32_t stage_id = 0u; stage_id < 2u; ++stage_id) {
+    const StageCapture& stage = *stages[stage_id];
+    reshade::api::pipeline replay_pipeline = stage.original_pipeline;
+    renodx::utils::pipeline::GetPipelineInfo(stage.original_pipeline, [&](const renodx::utils::pipeline::PipelineInfo& info) {
+      if (info.details.replacement_pipeline.handle != 0u) {
+        replay_pipeline = info.details.replacement_pipeline;
+      }
+    });
+    if (replay_pipeline.handle == 0u) return;
+    replay_pipelines[stage_id] = replay_pipeline;
+
+    std::vector<reshade::api::descriptor_table_update> updates;
+    std::array<reshade::api::sampler, MAX_SAMPLER_SLOTS> samplers = {};
+
+    if (stage.sampler_param_index != UINT32_MAX && stage.sampler_count > 0u) {
+      bool needs_upload = false;
+      sampler_tables[stage_id] = AcquireDescriptorTableForGeneration(
+          device, state, stage_id, stage.layout, stage.sampler_param_index, stage.capture_generation, &needs_upload);
+      if (sampler_tables[stage_id].handle == 0u) return;
+
+      if (needs_upload) {
+        if (sampler.handle == 0u) {
+          const reshade::api::sampler_desc sampler_desc = {};
+          if (!device->create_sampler(sampler_desc, &sampler) || sampler.handle == 0u) return;
+          const std::unique_lock lock(state->mutex);
+          if (state->linear_clamp_sampler.handle == 0u) {
+            state->linear_clamp_sampler = sampler;
+          } else {
+            device->destroy_sampler(sampler);
+            sampler = state->linear_clamp_sampler;
+          }
+        }
+        const uint32_t count = std::min(stage.sampler_count, MAX_SAMPLER_SLOTS);
+        for (uint32_t i = 0u; i < count; ++i) {
+          samplers[i] = sampler;
+        }
+        updates.push_back({
+            .table = sampler_tables[stage_id],
+            .binding = 0u,
+            .array_offset = 0u,
+            .count = count,
+            .type = reshade::api::descriptor_type::sampler,
+            .descriptors = samplers.data(),
+        });
+      }
+    }
+
+    if (stage.srv_param_index != UINT32_MAX && !stage.srvs.empty()) {
+      bool needs_upload = false;
+      srv_tables[stage_id] = AcquireDescriptorTableForGeneration(
+          device, state, stage_id, stage.layout, stage.srv_param_index, stage.capture_generation, &needs_upload);
+      if (srv_tables[stage_id].handle == 0u) return;
+
+      if (needs_upload) {
+        for (const auto& srv : stage.srvs) {
+          updates.push_back({
+              .table = srv_tables[stage_id],
+              .binding = srv.binding,
+              .array_offset = 0u,
+              .count = 1u,
+              .type = reshade::api::descriptor_type::shader_resource_view,
+              .descriptors = &srv.replay_view,
+          });
+        }
+      }
+    }
+
+    {
+      bool needs_upload = false;
+      uav_tables[stage_id] = AcquireDescriptorTableForGeneration(
+          device, state, stage_id, stage.layout, stage.uav_param_index, stage.capture_generation, &needs_upload);
+      if (uav_tables[stage_id].handle == 0u) return;
+
+      if (needs_upload) {
+        updates.push_back({
+            .table = uav_tables[stage_id],
+            .binding = stage.uav.binding,
+            .array_offset = 0u,
+            .count = 1u,
+            .type = reshade::api::descriptor_type::unordered_access_view,
+            .descriptors = &stage.uav.replay_view,
+        });
+      }
+    }
+
+    if (!updates.empty()) {
+      device->update_descriptor_tables(static_cast<uint32_t>(updates.size()), updates.data());
+    }
+  }
+
+  // Snapshot once so the constants pushed to the GPU exactly match what mark_applied records.
+  const ShaderInjectData injection_snapshot = ((shader_injection_ptr != nullptr) ? *shader_injection_ptr : ShaderInjectData{});
+  constexpr uint32_t INJECTION_FLOAT_COUNT = static_cast<uint32_t>(sizeof(ShaderInjectData) / sizeof(uint32_t));
+
+  const auto inner_new_state = reshade::api::resource_usage::unordered_access;
+  cmd_list->barrier(1u, &inner.uav.actual_resource, &inner_prev_state, &inner_new_state);
+
+  for (uint32_t stage_id = 0u; stage_id < 2u; ++stage_id) {
+    const StageCapture& stage = *stages[stage_id];
+    cmd_list->bind_pipeline(reshade::api::pipeline_stage::compute_shader, replay_pipelines[stage_id]);
+
+    for (const auto& cbv : stage.cbvs) {
+      const reshade::api::buffer_range cbv_range = {
+          .buffer = cbv.buffer,
+          .offset = 0u,
+          .size = cbv.copy_size,
+      };
+      const reshade::api::descriptor_table_update cbv_update = {
+          .table = {0u},
+          .binding = 0u,
+          .array_offset = 0u,
+          .count = 1u,
+          .type = reshade::api::descriptor_type::constant_buffer,
+          .descriptors = &cbv_range,
+      };
+      cmd_list->push_descriptors(reshade::api::shader_stage::compute, stage.layout, cbv.param_index, cbv_update);
+    }
+
+    if (srv_tables[stage_id].handle != 0u) {
+      cmd_list->bind_descriptor_tables(reshade::api::shader_stage::compute, stage.layout, stage.srv_param_index, 1u, &srv_tables[stage_id]);
+    }
+    cmd_list->bind_descriptor_tables(reshade::api::shader_stage::compute, stage.layout, stage.uav_param_index, 1u, &uav_tables[stage_id]);
+    if (sampler_tables[stage_id].handle != 0u) {
+      cmd_list->bind_descriptor_tables(reshade::api::shader_stage::compute, stage.layout, stage.sampler_param_index, 1u, &sampler_tables[stage_id]);
+    }
+
+    if (stage.injection_index >= 0 && shader_injection_ptr != nullptr) {
+      cmd_list->push_constants(
+          reshade::api::shader_stage::compute,
+          stage.layout,
+          static_cast<uint32_t>(stage.injection_index),
+          stage.injection_offset,
+          INJECTION_FLOAT_COUNT,
+          &injection_snapshot);
+    }
+
+    cmd_list->dispatch(stage.dispatch_x, stage.dispatch_y, stage.dispatch_z);
+
+    if (stage_id == 0u) {
+      const std::array mid_resources = {inner.uav.actual_resource, outer.uav.actual_resource};
+      const std::array mid_old = {reshade::api::resource_usage::unordered_access, outer_prev_state};
+      const std::array mid_new = {reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::unordered_access};
+      cmd_list->barrier(2u, mid_resources.data(), mid_old.data(), mid_new.data());
+    } else {
+      const auto old_state = reshade::api::resource_usage::unordered_access;
+      const auto new_state = reshade::api::resource_usage::shader_resource;
+      cmd_list->barrier(1u, &outer.uav.actual_resource, &old_state, &new_state);
+    }
+  }
+
+  queue->flush_immediate_command_list();
+
+  if (inner.uav.is_clone || outer.uav.is_clone) {
+    const std::unique_lock lock(state->mutex);
+    if (inner.uav.is_clone) {
+      state->tracked_clone_states[inner.uav.actual_resource.handle] = reshade::api::resource_usage::shader_resource;
+    }
+    if (outer.uav.is_clone) {
+      state->tracked_clone_states[outer.uav.actual_resource.handle] = reshade::api::resource_usage::shader_resource;
+    }
+  }
+
+  if (mark_applied_callback != nullptr) {
+    mark_applied_callback(injection_snapshot);
+  }
+}
+
+}  // namespace internal
+
+inline void Register(
+    bool (*is_dirty)(),
+    void (*mark_applied)(const ShaderInjectData&),
+    const ShaderInjectData* injection_data) {
+  internal::is_dirty_callback = is_dirty;
+  internal::mark_applied_callback = mark_applied;
+  internal::shader_injection_ptr = injection_data;
+
+  reshade::register_event<reshade::addon_event::init_device>(internal::OnInitDevice);
+  reshade::register_event<reshade::addon_event::destroy_device>(internal::OnDestroyDevice);
+  reshade::register_event<reshade::addon_event::init_pipeline>(internal::OnInitPipeline);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(internal::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::destroy_pipeline_layout>(internal::OnDestroyPipelineLayout);
+  reshade::register_event<reshade::addon_event::destroy_resource>(internal::OnDestroyResource);
+  reshade::register_event<reshade::addon_event::init_command_list>(internal::OnInitCommandList);
+  reshade::register_event<reshade::addon_event::destroy_command_list>(internal::OnDestroyCommandList);
+  reshade::register_event<reshade::addon_event::reset_command_list>(internal::OnResetCommandList);
+  reshade::register_event<reshade::addon_event::push_descriptors>(internal::OnPushDescriptors);
+  reshade::register_event<reshade::addon_event::bind_descriptor_tables>(internal::OnBindDescriptorTables);
+  reshade::register_event<reshade::addon_event::dispatch>(internal::OnDispatch);
+  reshade::register_event<reshade::addon_event::present>(internal::OnPresent);
+}
+
+inline void Unregister() {
+  reshade::unregister_event<reshade::addon_event::init_device>(internal::OnInitDevice);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(internal::OnDestroyDevice);
+  reshade::unregister_event<reshade::addon_event::init_pipeline>(internal::OnInitPipeline);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(internal::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline_layout>(internal::OnDestroyPipelineLayout);
+  reshade::unregister_event<reshade::addon_event::destroy_resource>(internal::OnDestroyResource);
+  reshade::unregister_event<reshade::addon_event::init_command_list>(internal::OnInitCommandList);
+  reshade::unregister_event<reshade::addon_event::destroy_command_list>(internal::OnDestroyCommandList);
+  reshade::unregister_event<reshade::addon_event::reset_command_list>(internal::OnResetCommandList);
+  reshade::unregister_event<reshade::addon_event::push_descriptors>(internal::OnPushDescriptors);
+  reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(internal::OnBindDescriptorTables);
+  reshade::unregister_event<reshade::addon_event::dispatch>(internal::OnDispatch);
+  reshade::unregister_event<reshade::addon_event::present>(internal::OnPresent);
+
+  internal::is_dirty_callback = nullptr;
+  internal::mark_applied_callback = nullptr;
+  internal::shader_injection_ptr = nullptr;
+}
+
+}  // namespace deadspace::lut_replay
