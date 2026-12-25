@@ -763,6 +763,8 @@ static ProxySharedResourcePair GetProxySharedResourcePair(
   if (new_desc.type == reshade::api::resource_type::surface) {
     new_desc.type = reshade::api::resource_type::texture_2d;
   }
+  // The shared texture receives the resolved image (StretchRect resolves an MSAA source).
+  new_desc.texture.samples = 1;
 
   // Override original flags
   new_desc.flags = reshade::api::resource_flags::shared;
