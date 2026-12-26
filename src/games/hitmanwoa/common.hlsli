@@ -21,17 +21,29 @@ float ComputeRenoDXOutputPeak() {
   return ui_relative_peak * GAME_HDR_BRIGHTNESS_SCALE;
 }
 
-static const float3x3 CUSTOM_PRIMARIES_TO_XYZ_MAT = float3x3(
-    0.664607135f, 0.103967747f, 0.181881044f,
-    0.311253649f, 0.631844824f, 0.056901527f,
-    0.001686582f, 0.117926792f, 0.969444377f);
+// Custom working gamut enclosing BT.709, as each primary's hue angle in degrees and reach,
+// both measured from BT.709 D65 in CIE xy.
+static const float3 CUSTOM_PRIMARIES_ANGLE = float3(-3.f, 95.39f, -119.62f);
+static const float3 CUSTOM_PRIMARIES_REACH = float3(0.3565f, 0.3505f, 0.3409f);
 
-static const float3x3 XYZ_TO_CUSTOM_PRIMARIES_MAT = float3x3(
-    1.603745490f, -0.210034555f, -0.288556646f,
-    -0.798518833f, 1.704774889f, 0.049751327f,
-    0.094344676f, -0.207009704f, 1.025968775f);
+#ifdef __SLANG__
+[__readNone]
+#endif
+float3x3 CustomPrimariesToXYZMatrix(float3 angle_degrees, float3 reach) {
+  const float3 white = mul(renodx::color::BT709_TO_XYZ_MAT, 1.f.xxx);
+  const float2 white_xy = white.xy / (white.x + white.y + white.z);
+  const float3 angle = radians(angle_degrees);
+  const float3 x = white_xy.x + (reach * cos(angle));
+  const float3 y = white_xy.y + (reach * sin(angle));
 
-static const float3x3 BT709_TO_CUSTOM_PRIMARIES_MAT = mul(XYZ_TO_CUSTOM_PRIMARIES_MAT, renodx::color::BT709_TO_XYZ_MAT);
+  // Columns are the primaries' (x, y, z) chromaticities, scaled so RGB white maps to D65.
+  const float3x3 primaries = float3x3(x, y, 1.f - x - y);
+  const float3 scale = mul(renodx::math::Invert3x3(primaries), white);
+  return primaries * float3x3(scale, scale, scale);
+}
+
+static const float3x3 CUSTOM_PRIMARIES_TO_XYZ_MAT = CustomPrimariesToXYZMatrix(CUSTOM_PRIMARIES_ANGLE, CUSTOM_PRIMARIES_REACH);
+static const float3x3 BT709_TO_CUSTOM_PRIMARIES_MAT = mul(renodx::math::Invert3x3(CUSTOM_PRIMARIES_TO_XYZ_MAT), renodx::color::BT709_TO_XYZ_MAT);
 static const float3x3 CUSTOM_PRIMARIES_TO_BT709_MAT = mul(renodx::color::XYZ_TO_BT709_MAT, CUSTOM_PRIMARIES_TO_XYZ_MAT);
 
 float3 CInfinityTransition(float3 position) {
