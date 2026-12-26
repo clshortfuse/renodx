@@ -7,150 +7,60 @@
 
 #define DEBUG_LEVEL_0
 
-#include <atomic>
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <string>
 
-#include <deps/imgui/imgui.h>
+#include <deps/imgui/imgui.h>  // IWYU pragma: keep
 #include <include/reshade.hpp>
 
 #include <embed/shaders.h>
 
 #include "../../mods/shader.hpp"
 #include "../../utils/date.hpp"
-#include "../../utils/descriptor.hpp"
-#include "../../utils/resource.hpp"
+#include "../../utils/mutex.hpp"
+#include "../../utils/platform.hpp"
 #include "../../utils/settings.hpp"
-#include "lut_replay.hpp"
-#include "shared.h"
-#if DEADSPACE_FORCE_HDR10
 #include "../../utils/swapchain.hpp"
-#endif
+#include "lut_replay.hpp"
 #include "pipeline_layouts.hpp"
 #include "resource_upgrades.hpp"
+#include "shared.h"
 
 namespace {
 
 ShaderInjectData shader_injection;
 
 constexpr float DEFAULT_GAME_NITS = 152.18202f;
+constexpr float FALLBACK_PEAK_NITS = 1000.f;
 
-struct AppliedLutSettings {
-  float tone_map_type = DEADSPACE_TONE_MAP_TYPE_VANILLA_PLUS;
-  float peak_white_nits = 1000.f;
-  float diffuse_white_nits = DEFAULT_GAME_NITS;
-  float tone_map_exposure = 1.f;
-  float tone_map_highlights = 1.f;
-  float tone_map_shadows = 1.f;
-  float tone_map_contrast = 1.f;
-  float tone_map_saturation = 1.f;
-  float tone_map_blowout = 0.f;
-  float tone_map_flare = 0.f;
-  float color_grade_strength = 1.f;
+renodx::utils::settings::Setting* tone_map_peak_nits_setting = nullptr;
 
-  bool operator==(const AppliedLutSettings& other) const = default;
+const deadspace::lut_replay::Config LUT_REPLAY_CONFIG = {
+    .inner_shader_hashes = {0xEC2192B4u, 0x6F0456CDu, 0xD97D273Fu, 0xADB4C074u},
+    .inner_lut_size = 33u,
+    .outer_lut_size = 32u,
+    .tracked_values = {
+        &shader_injection.tone_map_type,
+        &shader_injection.peak_white_nits,
+        &shader_injection.diffuse_white_nits,
+        &shader_injection.tone_map_exposure,
+        &shader_injection.tone_map_highlights,
+        &shader_injection.tone_map_shadows,
+        &shader_injection.tone_map_contrast,
+        &shader_injection.tone_map_saturation,
+        &shader_injection.tone_map_blowout,
+        &shader_injection.tone_map_flare,
+        &shader_injection.color_grade_strength,
+    },
 };
 
-std::atomic_bool tone_map_lut_invalidated = false;
-std::atomic_bool tone_map_lut_drawn = false;
-AppliedLutSettings applied_lut_settings = {};
-
-AppliedLutSettings CaptureLutSettings(const ShaderInjectData& data) {
-  return {
-      .tone_map_type = data.tone_map_type,
-      .peak_white_nits = data.peak_white_nits,
-      .diffuse_white_nits = data.diffuse_white_nits,
-      .tone_map_exposure = data.tone_map_exposure,
-      .tone_map_highlights = data.tone_map_highlights,
-      .tone_map_shadows = data.tone_map_shadows,
-      .tone_map_contrast = data.tone_map_contrast,
-      .tone_map_saturation = data.tone_map_saturation,
-      .tone_map_blowout = data.tone_map_blowout,
-      .tone_map_flare = data.tone_map_flare,
-      .color_grade_strength = data.color_grade_strength,
-  };
+bool IsCustomToneMap() {
+  return shader_injection.tone_map_type != 0.f;
 }
 
-bool ToneMapLutValuesDirty() {
-  return CaptureLutSettings(shader_injection) != applied_lut_settings;
-}
-
-void RefreshToneMapLutDirtyState() {
-  tone_map_lut_invalidated.store(ToneMapLutValuesDirty(), std::memory_order_relaxed);
-}
-
-void MarkToneMapLutApplied(const ShaderInjectData& applied_data) {
-  applied_lut_settings = CaptureLutSettings(applied_data);
-  RefreshToneMapLutDirtyState();
-}
-
-void InitializeAppliedValues() {
-  applied_lut_settings = CaptureLutSettings(shader_injection);
-}
-
-void OnToneMapLutBuilderDrawn(reshade::api::command_list* /*cmd_list*/) {
-  tone_map_lut_drawn.store(true, std::memory_order_relaxed);
-  MarkToneMapLutApplied(shader_injection);
-}
-
-void OnToneMapLutControlledSettingChanged(float /*previous*/, float /*current*/) {
-  RefreshToneMapLutDirtyState();
-}
-
-void OnPresetChangedInvalidateIfChanged() {
-  RefreshToneMapLutDirtyState();
-}
-
-renodx::mods::shader::CustomShaders custom_shaders = {
-    {0xEC2192B4, {
-                     .crc32 = 0xEC2192B4,
-                     .code = __0xEC2192B4,
-                     .on_drawn = &OnToneMapLutBuilderDrawn,
-                 }},
-    {0x6F0456CD, {
-                     .crc32 = 0x6F0456CD,
-                     .code = __0x6F0456CD,
-                     .on_drawn = &OnToneMapLutBuilderDrawn,
-                 }},
-    {0xD97D273F, {
-                     .crc32 = 0xD97D273F,
-                     .code = __0xD97D273F,
-                     .on_drawn = &OnToneMapLutBuilderDrawn,
-                 }},
-    {0xADB4C074, {
-                     .crc32 = 0xADB4C074,
-                     .code = __0xADB4C074,
-                     .on_drawn = &OnToneMapLutBuilderDrawn,
-                 }},
-    __ALL_CUSTOM_SHADERS};
-
-bool ShouldInjectShaderCBuffer(
-    reshade::api::device* device,
-    std::span<const reshade::api::pipeline_layout_param> params) {
-  if (device->get_api() != reshade::api::device_api::d3d12) return false;
-
-  const bool allow_injection = deadspace::pipeline_layouts::ShouldInjectPipelineLayout(params, false);
-
-  return allow_injection;
-}
-
-#if DEADSPACE_FORCE_HDR10
-bool OnCreateSwapchain(reshade::api::device_api device_api, reshade::api::swapchain_desc& desc, void* /*hwnd*/) {
-  if (device_api != reshade::api::device_api::d3d12 || desc.back_buffer.texture.format != reshade::api::format::r16g16b16a16_float) {
-    return false;
-  }
-
-  desc.back_buffer.texture.format = reshade::api::format::r10g10b10a2_unorm;
-  return true;
-}
-
-void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/) {
-  if (swapchain->get_device()->get_api() != reshade::api::device_api::d3d12) return;
-
-  const auto back_buffer_desc = swapchain->get_device()->get_resource_desc(swapchain->get_current_back_buffer());
-  if (back_buffer_desc.texture.format != reshade::api::format::r10g10b10a2_unorm) return;
-
-  renodx::utils::swapchain::ChangeColorSpace(swapchain, reshade::api::color_space::hdr10_st2084);
-}
-#endif
+renodx::mods::shader::CustomShaders custom_shaders = {__ALL_CUSTOM_SHADERS};
 
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
@@ -161,20 +71,19 @@ renodx::utils::settings::Settings settings = {
         .label = "Tone Mapper",
         .section = "Tone Mapping",
         .labels = {"Vanilla", "RenoDX (Vanilla+)", "RenoDX (PhotopicDRT)"},
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
-    new renodx::utils::settings::Setting{
+    tone_map_peak_nits_setting = new renodx::utils::settings::Setting{
         .key = "ToneMapPeakNits",
         .binding = &shader_injection.peak_white_nits,
-        .default_value = 1000.f,
+        .default_value = FALLBACK_PEAK_NITS,
         .can_reset = false,
         .label = "Peak Brightness",
         .section = "Tone Mapping",
-        .tooltip = "Sets the peak white brightness in nits.",
+        .tooltip = "Sets the peak white brightness in nits.\nDetected from your display, or 1000 if it can't be detected.",
         .min = 100.f,
-        .max = 4000.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
+        .max = 10000.f,
+        .is_enabled = &IsCustomToneMap,
+        .is_logarithmic = true,
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapGameNits",
@@ -185,31 +94,21 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets diffuse white brightness in nits.",
         .min = 48.f,
         .max = 500.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
+        .is_enabled = &IsCustomToneMap,
     },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "Move the in-game brightness slider back and forth to apply settings.",
-        .section = "Tone Mapping",
-        .tint = 0xFF0000,
-        .is_visible = []() {
-          return tone_map_lut_drawn.load(std::memory_order_relaxed)
-                 && tone_map_lut_invalidated.load(std::memory_order_relaxed)
-                 && !deadspace::lut_replay::CanReplay();
-        },
-        .is_sticky = true,
-    },
+    deadspace::lut_replay::CreateFallbackWarningSetting(
+        "Move the in-game brightness slider back and forth to apply settings.",
+        "Tone Mapping"),
     new renodx::utils::settings::Setting{
         .key = "ToneMapUINits",
         .binding = &shader_injection.graphics_white_nits,
         .default_value = 200.f,
         .label = "UI Brightness",
         .section = "UI",
-        .tooltip = "Sets the brightness of UI and HUD elements in nits",
+        .tooltip = "Sets the brightness of UI and HUD elements in nits.",
         .min = 48.f,
         .max = 500.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = &IsCustomToneMap,
     },
     new renodx::utils::settings::Setting{
         .key = "UIEOTFEmulation",
@@ -218,7 +117,7 @@ renodx::utils::settings::Settings settings = {
         .default_value = 1.f,
         .label = "UI SDR EOTF Emulation",
         .section = "UI",
-        .tooltip = "Emulates a 2.2 EOTF for the UI",
+        .tooltip = "Emulates a 2.2 EOTF for the UI.",
         .labels = {"Off", "2.2"},
     },
     new renodx::utils::settings::Setting{
@@ -238,8 +137,7 @@ renodx::utils::settings::Settings settings = {
         .section = "Color Grading",
         .max = 2.f,
         .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
+        .is_enabled = &IsCustomToneMap,
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeHighlights",
@@ -248,9 +146,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Highlights",
         .section = "Color Grading",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = &IsCustomToneMap,
         .parse = [](float value) { return value * 0.02f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeShadows",
@@ -259,9 +156,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Shadows",
         .section = "Color Grading",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = &IsCustomToneMap,
         .parse = [](float value) { return value * 0.02f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeContrast",
@@ -270,9 +166,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Contrast",
         .section = "Color Grading",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = &IsCustomToneMap,
         .parse = [](float value) { return value * 0.02f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeSaturation",
@@ -281,9 +176,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Saturation",
         .section = "Color Grading",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = &IsCustomToneMap,
         .parse = [](float value) { return value * 0.02f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeBlowout",
@@ -295,7 +189,6 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = []() { return shader_injection.tone_map_type == DEADSPACE_TONE_MAP_TYPE_PHOTOPIC_DRT; },
         .parse = [](float value) { return value * 0.01f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeFlare",
@@ -305,9 +198,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Color Grading",
         .tooltip = "Flare/glare compensation.",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = &IsCustomToneMap,
         .parse = [](float value) { return value * 0.01f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeStrength",
@@ -318,7 +210,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Controls the strength of the game's color grading LUTs.",
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
     new renodx::utils::settings::Setting{
         .key = "FxGrainStrength",
@@ -402,26 +293,52 @@ renodx::utils::settings::Settings settings = {
 };
 
 void OnPresetOff() {
+  renodx::utils::settings::ResetSettings();
   renodx::utils::settings::UpdateSettings({
       {"ToneMapType", DEADSPACE_TONE_MAP_TYPE_VANILLA},
       {"ToneMapPeakNits", 10000.f},
-      {"ToneMapGameNits", DEFAULT_GAME_NITS},
-      {"ToneMapUINits", 200.f},
       {"UIEOTFEmulation", 0.f},
-      {"UIVisibility", 1.f},
-      {"ColorGradeExposure", 1.f},
-      {"ColorGradeHighlights", 50.f},
-      {"ColorGradeShadows", 50.f},
-      {"ColorGradeContrast", 50.f},
-      {"ColorGradeSaturation", 50.f},
-      {"ColorGradeBlowout", 0.f},
-      {"ColorGradeFlare", 0.f},
-      {"ColorGradeStrength", 100.f},
-      {"FxGrainStrength", 100.f},
-      {"FxDitherStrength", 100.f},
   });
+}
 
-  RefreshToneMapLutDirtyState();
+#if DEADSPACE_FORCE_HDR10
+bool OnCreateSwapchain(reshade::api::device_api device_api, reshade::api::swapchain_desc& desc, void* /*hwnd*/) {
+  if (device_api != reshade::api::device_api::d3d12 || desc.back_buffer.texture.format != reshade::api::format::r16g16b16a16_float) {
+    return false;
+  }
+
+  desc.back_buffer.texture.format = reshade::api::format::r10g10b10a2_unorm;
+  return true;
+}
+#endif
+
+void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (swapchain->get_device()->get_api() != reshade::api::device_api::d3d12) return;
+
+#if DEADSPACE_FORCE_HDR10
+  const auto back_buffer_desc = swapchain->get_device()->get_resource_desc(swapchain->get_current_back_buffer());
+  if (back_buffer_desc.texture.format == reshade::api::format::r10g10b10a2_unorm) {
+    renodx::utils::swapchain::ChangeColorSpace(swapchain, reshade::api::color_space::hdr10_st2084);
+  }
+#endif
+
+  if (resize) return;
+
+  const auto peak = renodx::utils::swapchain::GetPeakNits(swapchain);
+  if (!peak.has_value() || *peak <= 0.f) return;
+
+  const float detected_peak = std::clamp(
+      std::round(*peak),
+      tone_map_peak_nits_setting->min,
+      tone_map_peak_nits_setting->max);
+
+  const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+  const bool was_using_default = tone_map_peak_nits_setting->IsUsingDefault();
+  tone_map_peak_nits_setting->can_reset = true;
+  tone_map_peak_nits_setting->default_value = detected_peak;
+  if (was_using_default) {
+    tone_map_peak_nits_setting->Set(detected_peak)->Write();
+  }
 }
 
 bool initialized = false;
@@ -436,65 +353,38 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
 
-      renodx::mods::shader::on_init_pipeline_layout = [](reshade::api::device* device, auto, auto params) {
-        if (device->get_api() != reshade::api::device_api::d3d12) return false;  // So overlays don't kill the game
-        return ShouldInjectShaderCBuffer(device, params);
-      };
-      renodx::mods::shader::on_create_pipeline_layout = [](reshade::api::device* device, auto params) {
-        if (device->get_api() != reshade::api::device_api::d3d12) return false;  // So overlays don't kill the game
-        return ShouldInjectShaderCBuffer(device, params);
-      };
-
       if (!initialized) {
+        renodx::mods::shader::on_create_pipeline_layout = &deadspace::pipeline_layouts::OnCreatePipelineLayout;
+        renodx::mods::shader::on_init_pipeline_layout = &deadspace::pipeline_layouts::OnInitPipelineLayout;
         renodx::mods::shader::allow_multiple_push_constants = true;
         renodx::mods::shader::expected_constant_buffer_index = 13;
         renodx::mods::shader::expected_constant_buffer_space = 0;
         renodx::mods::shader::force_pipeline_cloning = true;
-        renodx::utils::settings::on_preset_changed_callbacks.emplace_back(&OnPresetChangedInvalidateIfChanged);
 
         initialized = true;
       }
 
 #if DEADSPACE_FORCE_HDR10
       reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
+#endif
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-#endif
-#if DEADSPACE_ENABLE_RESOURCE_UPGRADES
-      deadspace::resource_upgrades::Register();
-#else
-      renodx::utils::resource::Use(fdw_reason);
-#endif
-      renodx::utils::descriptor::trace_descriptor_tables = true;
+      deadspace::resource_upgrades::Use(fdw_reason);
 
       break;
     case DLL_PROCESS_DETACH:
-      deadspace::lut_replay::Unregister();
 #if DEADSPACE_FORCE_HDR10
       reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
+#endif
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-#endif
-#if DEADSPACE_ENABLE_RESOURCE_UPGRADES
-      deadspace::resource_upgrades::Unregister();
-#else
-      renodx::utils::resource::Use(fdw_reason);
-#endif
+      deadspace::resource_upgrades::Use(fdw_reason);
 
       reshade::unregister_addon(h_module);
       break;
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
-  if (fdw_reason == DLL_PROCESS_ATTACH) {
-    InitializeAppliedValues();
-    RefreshToneMapLutDirtyState();
-  }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
-  if (fdw_reason == DLL_PROCESS_ATTACH) {
-    deadspace::lut_replay::Register(
-        &ToneMapLutValuesDirty,
-        &MarkToneMapLutApplied,
-        &shader_injection);
-  }
+  deadspace::lut_replay::Use(fdw_reason, &shader_injection, LUT_REPLAY_CONFIG);
 
   return TRUE;
 }

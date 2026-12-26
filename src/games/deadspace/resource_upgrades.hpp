@@ -10,6 +10,7 @@
 
 #include <include/reshade.hpp>
 
+#include "../../utils/resource.hpp"
 #include "../../utils/resource_upgrade.hpp"
 #include "../../utils/settings.hpp"
 #include "shared.h"
@@ -92,21 +93,25 @@ inline void OnInitDevice(reshade::api::device* device) {
   renodx::utils::resource::upgrade::SetUpgradeInfos(device, upgrade_infos);
 }
 
-inline void Register() {
-  renodx::utils::resource::upgrade::use_resource_cloning_dx12_only = true;
-  renodx::utils::resource::upgrade::Use(DLL_PROCESS_ATTACH);
-  reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
-}
-
-inline void Unregister() {
-  renodx::utils::resource::upgrade::Use(DLL_PROCESS_DETACH);
-  reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
+inline void Use(DWORD fdw_reason) {
+  switch (fdw_reason) {
+    case DLL_PROCESS_ATTACH:
+      renodx::utils::resource::upgrade::use_resource_cloning_dx12_only = true;
+      renodx::utils::resource::upgrade::Use(DLL_PROCESS_ATTACH);
+      reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
+      break;
+    case DLL_PROCESS_DETACH:
+      renodx::utils::resource::upgrade::Use(DLL_PROCESS_DETACH);
+      reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
+      break;
+  }
 }
 
 #else
 
-inline void Register() {}
-inline void Unregister() {}
+inline void Use(DWORD fdw_reason) {
+  renodx::utils::resource::Use(fdw_reason);
+}
 
 #endif  // DEADSPACE_ENABLE_RESOURCE_UPGRADES
 
