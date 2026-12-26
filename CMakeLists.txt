@@ -58,6 +58,14 @@ endif()
 
 project(renodx VERSION 0.1.0 LANGUAGES CXX)
 
+option(RENODX_REPRODUCIBLE_BUILDS "Enable deterministic release/relwithdebinfo linker settings" OFF)
+if(MSVC AND RENODX_REPRODUCIBLE_BUILDS)
+  add_link_options(
+    "$<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/BREPRO>"
+    "$<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/PDBALTPATH:%_PDB%>"
+    "$<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/INCREMENTAL:NO>")
+endif()
+
 option(RENODX_BUILD_TESTS "Build D3D12 regression tests" OFF)
 if(RENODX_BUILD_TESTS)
   enable_testing()
