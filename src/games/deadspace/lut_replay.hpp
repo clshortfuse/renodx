@@ -176,6 +176,7 @@ struct __declspec(uuid("5b2f8c7a-9f1e-4d3b-8a6c-1e4d7f9b2c03")) ReplayDeviceStat
 static bool (*is_dirty_callback)() = nullptr;
 static void (*mark_applied_callback)(const ShaderInjectData&) = nullptr;
 static const ShaderInjectData* shader_injection_ptr = nullptr;
+static std::atomic_bool can_replay = false;
 
 static renodx::utils::data::ParallelFlatHashMap<uint64_t, ComputeShaderBindings, std::shared_mutex> compute_shader_bindings;
 
@@ -724,6 +725,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     state->inner.valid = false;
     state->outer.valid = false;
     state->has_inner_capture.store(false, std::memory_order_release);
+    can_replay.store(false, std::memory_order_release);
     state->tracked_clone_states.clear();
   }
 
@@ -888,9 +890,11 @@ inline void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeli
     state->inner.valid = false;
     state->outer.valid = false;
     state->has_inner_capture.store(false, std::memory_order_release);
+    can_replay.store(false, std::memory_order_release);
   }
   if (state->outer.valid && state->outer.original_pipeline.handle == pipeline.handle) {
     state->outer.valid = false;
+    can_replay.store(false, std::memory_order_release);
   }
 }
 
@@ -919,9 +923,11 @@ inline void OnDestroyPipelineLayout(reshade::api::device* device, reshade::api::
       state->inner.valid = false;
       state->outer.valid = false;
       state->has_inner_capture.store(false, std::memory_order_release);
+      can_replay.store(false, std::memory_order_release);
     }
     if (state->outer.valid && state->outer.layout.handle == layout.handle) {
       state->outer.valid = false;
+      can_replay.store(false, std::memory_order_release);
     }
   }
 
@@ -953,8 +959,10 @@ inline void OnDestroyResource(reshade::api::device* device, reshade::api::resour
       state->inner.valid = false;
       state->outer.valid = false;
       state->has_inner_capture.store(false, std::memory_order_release);
+      can_replay.store(false, std::memory_order_release);
     } else if (StageReferencesResource(state->outer, resource)) {
       state->outer.valid = false;
+      can_replay.store(false, std::memory_order_release);
     }
   }
 
@@ -1099,6 +1107,7 @@ inline bool OnDispatch(
     if (!keep_outer) {
       state->outer.valid = false;
     }
+    can_replay.store(keep_outer, std::memory_order_release);
     return false;
   }
 
@@ -1172,6 +1181,7 @@ inline bool OnDispatch(
     state->inner.valid = false;
     state->outer.valid = false;
     state->has_inner_capture.store(false, std::memory_order_release);
+    can_replay.store(false, std::memory_order_release);
     return false;
   }
 
@@ -1226,6 +1236,7 @@ inline bool OnDispatch(
   }
   captured.capture_generation = state->next_capture_generation++;
   state->outer = std::move(captured);
+  can_replay.store(true, std::memory_order_release);
   return false;
 }
 
@@ -1280,6 +1291,16 @@ inline void OnPresent(
       }
     }
   }
+
+  bool replay_completed = false;
+  struct ReplayFailureGuard {
+    bool* completed;
+    ~ReplayFailureGuard() {
+      if (!*completed) {
+        can_replay.store(false, std::memory_order_release);
+      }
+    }
+  } failure_guard = {.completed = &replay_completed};
 
   auto* cmd_list = queue->get_immediate_command_list();
   if (cmd_list == nullptr) return;
@@ -1452,6 +1473,7 @@ inline void OnPresent(
     }
   }
 
+  replay_completed = true;
   if (mark_applied_callback != nullptr) {
     mark_applied_callback(injection_snapshot);
   }
@@ -1500,6 +1522,11 @@ inline void Unregister() {
   internal::is_dirty_callback = nullptr;
   internal::mark_applied_callback = nullptr;
   internal::shader_injection_ptr = nullptr;
+  internal::can_replay.store(false, std::memory_order_release);
+}
+
+inline bool CanReplay() {
+  return internal::can_replay.load(std::memory_order_acquire);
 }
 
 }  // namespace deadspace::lut_replay

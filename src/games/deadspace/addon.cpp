@@ -50,6 +50,7 @@ struct AppliedLutSettings {
 };
 
 std::atomic_bool tone_map_lut_invalidated = false;
+std::atomic_bool tone_map_lut_drawn = false;
 AppliedLutSettings applied_lut_settings = {};
 
 AppliedLutSettings CaptureLutSettings(const ShaderInjectData& data) {
@@ -86,6 +87,7 @@ void InitializeAppliedValues() {
 }
 
 void OnToneMapLutBuilderDrawn(reshade::api::command_list* /*cmd_list*/) {
+  tone_map_lut_drawn.store(true, std::memory_order_relaxed);
   MarkToneMapLutApplied(shader_injection);
 }
 
@@ -191,7 +193,11 @@ renodx::utils::settings::Settings settings = {
         .label = "Move the in-game brightness slider back and forth to apply settings.",
         .section = "Tone Mapping",
         .tint = 0xFF0000,
-        .is_visible = []() { return tone_map_lut_invalidated.load(std::memory_order_relaxed); },
+        .is_visible = []() {
+          return tone_map_lut_drawn.load(std::memory_order_relaxed)
+                 && tone_map_lut_invalidated.load(std::memory_order_relaxed)
+                 && !deadspace::lut_replay::CanReplay();
+        },
         .is_sticky = true,
     },
     new renodx::utils::settings::Setting{
