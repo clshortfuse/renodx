@@ -70,6 +70,48 @@ add_executable(assemble_shader src/assemble_shader.cpp)
 target_compile_definitions(assemble_shader PRIVATE NOMINMAX)
 # Helper executable that analyzes shader #include dependencies and outputs .d files
 add_executable(analyze_shader_deps src/analyze_shader_deps.cpp)
+
+function(compute_shader_tool_fingerprint OUT_VARIABLE COMPILER)
+  file(SHA256 "${COMPILER}" FINGERPRINT_MATERIAL)
+  cmake_path(GET COMPILER PARENT_PATH COMPILER_DIRECTORY)
+  foreach(SIDECAR_NAME IN LISTS ARGN)
+    set(SIDECAR_PATH "${COMPILER_DIRECTORY}/${SIDECAR_NAME}")
+    if(EXISTS "${SIDECAR_PATH}")
+      file(SHA256 "${SIDECAR_PATH}" SIDECAR_HASH)
+      string(APPEND FINGERPRINT_MATERIAL ":${SIDECAR_NAME}:${SIDECAR_HASH}")
+    endif()
+  endforeach()
+  string(SHA256 TOOL_FINGERPRINT "${FINGERPRINT_MATERIAL}")
+  set(${OUT_VARIABLE} "${TOOL_FINGERPRINT}" PARENT_SCOPE)
+endfunction()
+
+compute_shader_tool_fingerprint(FXC_FINGERPRINT "${FXC_BIN}")
+compute_shader_tool_fingerprint(DXC_FINGERPRINT "${DXC_BIN}" dxcompiler.dll dxil.dll)
+
+function(add_cached_shader_command)
+  cmake_parse_arguments(SHADER "" "OUTPUT;INPUT;DEPFILE;COMPILER;TOOL_FINGERPRINT" "ARGS" ${ARGN})
+  set(DEPENDENCY_MANIFEST "${SHADER_DEPFILE}.inputs")
+  add_custom_command(
+    OUTPUT "${SHADER_OUTPUT}"
+    BYPRODUCTS "${DEPENDENCY_MANIFEST}"
+    COMMAND $<TARGET_FILE:analyze_shader_deps>
+      "${SHADER_INPUT}" "${SHADER_OUTPUT}" "${SHADER_DEPFILE}" "${DEPENDENCY_MANIFEST}"
+    COMMAND ${CMAKE_COMMAND}
+      "-DINPUT=${SHADER_INPUT}"
+      "-DOUTPUT=${SHADER_OUTPUT}"
+      "-DDEPENDENCY_MANIFEST=${DEPENDENCY_MANIFEST}"
+      "-DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+      "-DTOOL_FINGERPRINT=${SHADER_TOOL_FINGERPRINT}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/shader-cache.cmake"
+      -- "${SHADER_COMPILER}" ${SHADER_ARGS}
+    DEPENDS
+      "${SHADER_INPUT}"
+      "${SHADER_COMPILER}"
+      analyze_shader_deps
+      "${CMAKE_CURRENT_SOURCE_DIR}/cmake/shader-cache.cmake"
+    DEPFILE "${SHADER_DEPFILE}"
+    VERBATIM)
+endfunction()
 add_executable(decomp ./src/decompiler/cli.cpp)
 add_executable(mcp_bridge src/apps/mcp_bridge/main.cpp)
 
@@ -212,23 +254,23 @@ function(build_shader_target ADDON ADDON_PATH)
 
         if(SHADER_HASH)
           set(DEPFILE_DX11 ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_HASH}_dx11.d)
-          add_custom_command(
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_HASH}_dx11.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_HASH}_dx11.cso ${DEPFILE_DX11}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET_TYPE}_5_0 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}_dx11.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE_DX11}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${FXC_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET_TYPE}_5_0 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}_dx11.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_HASH}_dx11.cso)
         else()
           set(DEPFILE_DX11 ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_NAME}_dx11.d)
-          add_custom_command(
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_NAME}_dx11.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_NAME}_dx11.cso ${DEPFILE_DX11}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET_TYPE}_5_0 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}_dx11.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE_DX11}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${FXC_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET_TYPE}_5_0 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}_dx11.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_NAME}_dx11.cso)
         endif()
 
@@ -242,23 +284,23 @@ function(build_shader_target ADDON ADDON_PATH)
 
         if(SHADER_HASH)
           set(DEPFILE_DX12 ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_HASH}_dx12.d)
-          add_custom_command(
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_HASH}_dx12.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_HASH}_dx12.cso ${DEPFILE_DX12}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET_TYPE}_5_1 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}_dx12.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE_DX12}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${FXC_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET_TYPE}_5_1 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}_dx12.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_HASH}_dx12.cso)
         else()
           set(DEPFILE_DX12 ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_NAME}_dx12.d)
-          add_custom_command(
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_NAME}_dx12.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_NAME}_dx12.cso ${DEPFILE_DX12}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET_TYPE}_5_1 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}_dx12.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE_DX12}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${FXC_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET_TYPE}_5_1 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}_dx12.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_NAME}_dx12.cso)
         endif()
 
@@ -292,23 +334,33 @@ function(build_shader_target ADDON ADDON_PATH)
         if(SHADER_HASH)
           # message("Registering: " ${FILE} " => " ${EMBED_FOLDER}/${SHADER_HASH}.cso)
           set(DEPFILE ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_HASH}.d)
-          add_custom_command(
+          if(SHADER_TARGET_MAJOR GREATER_EQUAL "6")
+            set(SHADER_TOOL_FINGERPRINT ${DXC_FINGERPRINT})
+          else()
+            set(SHADER_TOOL_FINGERPRINT ${FXC_FINGERPRINT})
+          endif()
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_HASH}.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_HASH}.cso ${DEPFILE}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET} ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${SHADER_TOOL_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET} ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_HASH}.cso)
         else()
           set(DEPFILE ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_NAME}.d)
-          add_custom_command(
+          if(SHADER_TARGET_MAJOR GREATER_EQUAL "6")
+            set(SHADER_TOOL_FINGERPRINT ${DXC_FINGERPRINT})
+          else()
+            set(SHADER_TOOL_FINGERPRINT ${FXC_FINGERPRINT})
+          endif()
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_NAME}.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_NAME}.cso ${DEPFILE}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET} ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${SHADER_TOOL_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET} ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_NAME}.cso)
         endif()
       endif()
