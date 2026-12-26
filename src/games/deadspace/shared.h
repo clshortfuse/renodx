@@ -6,7 +6,7 @@
 #endif
 
 #ifndef DEADSPACE_FORCE_HDR10
-#define DEADSPACE_FORCE_HDR10 0
+#define DEADSPACE_FORCE_HDR10 1
 #endif
 
 #define DEADSPACE_TONE_MAP_TYPE_VANILLA      0.f
