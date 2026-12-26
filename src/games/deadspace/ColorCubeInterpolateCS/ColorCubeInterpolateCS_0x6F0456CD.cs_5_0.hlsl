@@ -86,15 +86,7 @@ void main(uint3 vThreadID: SV_DispatchThreadID) {
   r1.xyz = log2(r1.xyz);
   r0.xyz = r1.xyz * r0.xyz;
   r0.xyz = exp2(r0.xyz);
-  r0.w = -1 + cb0[6].x;
-  r0.xyz = r0.www * cb0[6].zzz + r0.xyz;
-  r0.xyz = max(float3(0, 0, 0), r0.xyz);
-  r0.xyz = log2(r0.xyz);
-  r0.xyz = cb0[6].yyy * r0.xyz;
-  r0.xyz = exp2(r0.xyz);
-  r0.w = cb0[6].x * cb0[6].w;
-  r0.w = min(1, r0.w);
-  r0.xyz = r0.xyz * r0.www;
+  r0.xyz = ApplyUserBrightness(r0.xyz, cb0[6]);
   r0.xyz = log2(r0.xyz);
   r0.xyz = float3(0.0126833133, 0.0126833133, 0.0126833133) * r0.xyz;
   r0.xyz = exp2(r0.xyz);

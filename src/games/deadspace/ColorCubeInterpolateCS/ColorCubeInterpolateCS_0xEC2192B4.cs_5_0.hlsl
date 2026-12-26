@@ -77,38 +77,21 @@ void main(uint3 vThreadID: SV_DispatchThreadID) {
   r1.y = dot(r0.xyzw, cb0[0].xyzw);
   r1.z = dot(r0.xyzw, cb0[1].xyzw);
   r1.w = dot(r0.xyzw, cb0[2].xyzw);
-  float3 brightness_curve_min = cb0[5].xyz;
-  float brightness_curve_reference = cb0[5].w;
-
-  r0.x = cmp(brightness_curve_reference != 0.000000);
+  // LUTGammaR/G/B and LUTGammaCurbOffset
+  r0.x = cmp(cb0[5].w != 0.000000);
   if (r0.x != 0) {
-    r0.xyz = min(brightness_curve_reference.xxx, r1.yzw);
-    r0.xyz = r0.xyz / brightness_curve_reference.xxx;
-    r2.xyz = float3(1, 1, 1) + -brightness_curve_min;
-    r0.xyz = r0.xyz * r2.xyz + brightness_curve_min;
+    r0.xyz = min(cb0[5].www, r1.yzw);
+    r0.xyz = r0.xyz / cb0[5].www;
+    r2.xyz = float3(1, 1, 1) + -cb0[5].xyz;
+    r0.xyz = r0.xyz * r2.xyz + cb0[5].xyz;
   } else {
-    r0.xyz = brightness_curve_min;
+    r0.xyz = cb0[5].xyz;
   }
   r1.xyz = max(float3(0, 0, 0), r1.yzw);
   r1.xyz = log2(r1.xyz);
   r0.xyz = r1.xyz * r0.xyz;
   r0.xyz = exp2(r0.xyz);
-
-#if 1
-  float brightness_offset = cb0[6].x;
-  float brightness_gamma = cb0[6].y;
-  float brightness_offset_scale = cb0[6].z;
-  float brightness_gain = cb0[6].w;
-  r0.w = -1 + brightness_offset;
-  r0.xyz = r0.www * brightness_offset_scale.xxx + r0.xyz;
-  r0.xyz = max(float3(0, 0, 0), r0.xyz);
-  r0.xyz = log2(r0.xyz);
-  r0.xyz = brightness_gamma.xxx * r0.xyz;
-  r0.xyz = exp2(r0.xyz);
-  r0.w = brightness_offset * brightness_gain;
-  r0.w = min(1, r0.w);
-  r0.xyz = r0.xyz * r0.www;
-#endif
+  r0.xyz = ApplyUserBrightness(r0.xyz, cb0[6]);
   r0.xyz = log2(r0.xyz);
   r0.xyz = float3(0.0126833133, 0.0126833133, 0.0126833133) * r0.xyz;
   r0.xyz = exp2(r0.xyz);

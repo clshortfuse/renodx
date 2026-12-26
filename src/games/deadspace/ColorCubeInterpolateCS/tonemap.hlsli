@@ -12,6 +12,19 @@ static const float PHOTOPIC_DRT_SHADOWS = 0.85f;
 static const float PHOTOPIC_DRT_SATURATION = 0.94f;
 static const float PHOTOPIC_DRT_HIGHLIGHT_ROLLOFF = 1.5f;
 
+// Applies Frostbite's GlobalPostProcessSettings user brightness transform in
+// PQ space (cb0[6] = {x, 1/x, UserBrightnessAddScale, UserBrightnessMulScale}).
+// At slider = 50 (UIBrightnessNorm = 0.5), CPU sets x = 1.0 and 1/x = 1.0,
+// reducing the block to `color_pq * min(1.f, UserBrightnessMulScale)`.
+float3 ApplyUserBrightness(float3 color_pq, float4 user_brightness) {
+  if (TONE_MAP_TYPE == DEADSPACE_TONE_MAP_TYPE_VANILLA) {
+    float3 adjusted = max(0.f, color_pq + (user_brightness.x - 1.f) * user_brightness.z);
+    adjusted = exp2(user_brightness.y * log2(adjusted));
+    return adjusted * min(1.f, user_brightness.x * user_brightness.w);
+  }
+  return color_pq * min(1.f, user_brightness.w);
+}
+
 float3 ApplyToneMap(float3 untonemapped_ap1) {
   const float ACES_MIN = deadspace::aces::VANILLA_MIN_Y;
   const float ACES_DIFFUSE = deadspace::aces::VANILLA_MID_Y * 10.f;
