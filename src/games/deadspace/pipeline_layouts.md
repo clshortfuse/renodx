@@ -55,7 +55,7 @@ The injected cbuffer is `b13`.
 - SM5.0: `register(b13)`
 - SM5.1+/SM6: `register(b13, space50)`
 
-Dead Space shaders should read cbuffer values through `shared.h` macros such as `TONE_MAP_TYPE`, `RENODX_PEAK_WHITE_NITS`, and `OVERRIDE_GAME_BRIGHTNESS`.
+Dead Space shaders should read cbuffer values through `shared.h` macros such as `TONE_MAP_TYPE`, `RENODX_PEAK_WHITE_NITS`, and `RENODX_DIFFUSE_WHITE_NITS`.
 
 ## LUT builder note
 

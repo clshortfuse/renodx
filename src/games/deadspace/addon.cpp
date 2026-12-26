@@ -36,7 +36,6 @@ constexpr float DEFAULT_GAME_NITS = 152.18202f;
 struct AppliedLutSettings {
   float tone_map_type = DEADSPACE_TONE_MAP_TYPE_VANILLA_PLUS;
   float peak_white_nits = 1000.f;
-  float override_game_brightness = 0.f;
   float diffuse_white_nits = DEFAULT_GAME_NITS;
   float tone_map_exposure = 1.f;
   float tone_map_highlights = 1.f;
@@ -57,7 +56,6 @@ AppliedLutSettings CaptureLutSettings(const ShaderInjectData& data) {
   return {
       .tone_map_type = data.tone_map_type,
       .peak_white_nits = data.peak_white_nits,
-      .override_game_brightness = data.override_game_brightness,
       .diffuse_white_nits = data.diffuse_white_nits,
       .tone_map_exposure = data.tone_map_exposure,
       .tone_map_highlights = data.tone_map_highlights,
@@ -177,17 +175,6 @@ renodx::utils::settings::Settings settings = {
         .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
     new renodx::utils::settings::Setting{
-        .key = "OverrideGameBrightness",
-        .binding = &shader_injection.override_game_brightness,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Override Game Brightness",
-        .section = "Tone Mapping",
-        .labels = {"Off", "On"},
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-        .on_change_value = &OnToneMapLutControlledSettingChanged,
-    },
-    new renodx::utils::settings::Setting{
         .key = "ToneMapGameNits",
         .binding = &shader_injection.diffuse_white_nits,
         .default_value = DEFAULT_GAME_NITS,
@@ -196,7 +183,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets diffuse white brightness in nits.",
         .min = 48.f,
         .max = 500.f,
-        .is_enabled = []() { return shader_injection.override_game_brightness != 0.f && shader_injection.tone_map_type != 0.f; },
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
         .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
     new renodx::utils::settings::Setting{
@@ -421,7 +408,6 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSettings({
       {"ToneMapType", DEADSPACE_TONE_MAP_TYPE_VANILLA},
       {"ToneMapPeakNits", 10000.f},
-      {"OverrideGameBrightness", 0.f},
       {"ToneMapGameNits", DEFAULT_GAME_NITS},
       {"OverrideUIBrightness", 0.f},
       {"ToneMapUINits", 200.f},

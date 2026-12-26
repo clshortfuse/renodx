@@ -12,11 +12,6 @@ static const float PHOTOPIC_DRT_SHADOWS = 0.85f;
 static const float PHOTOPIC_DRT_SATURATION = 0.94f;
 static const float PHOTOPIC_DRT_HIGHLIGHT_ROLLOFF = 1.5f;
 
-float GetDiffuseWhiteNits() {
-  const float ACES_DIFFUSE = deadspace::aces::VANILLA_MID_Y * 10.f;
-  return (OVERRIDE_GAME_BRIGHTNESS != 0.f) ? RENODX_DIFFUSE_WHITE_NITS : ACES_DIFFUSE;
-}
-
 float3 ApplyToneMap(float3 untonemapped_ap1) {
   const float ACES_MIN = deadspace::aces::VANILLA_MIN_Y;
   const float ACES_DIFFUSE = deadspace::aces::VANILLA_MID_Y * 10.f;
@@ -59,8 +54,7 @@ float3 ApplyToneMap(float3 untonemapped_ap1) {
         pos, exp2(graded_stops) * deadspace::aces::ACES_MID_GRAY_IN, 0.f.xxx);
   }
 
-  float diffuse_white = GetDiffuseWhiteNits();
-  float odt_scale = ACES_DIFFUSE / diffuse_white;
+  float odt_scale = ACES_DIFFUSE / RENODX_DIFFUSE_WHITE_NITS;
 
   deadspace::aces::ODTConfig odt_config =
       deadspace::aces::CreateODTConfig(ACES_MIN * odt_scale, RENODX_PEAK_WHITE_NITS * odt_scale);
@@ -80,17 +74,16 @@ float3 ApplyToneMap(float3 untonemapped_ap1) {
     }
   }
 
-  return tonemapped_ap1 * (diffuse_white / (ACES_DIFFUSE * deadspace::aces::VANILLA_MAX_Y));
+  return tonemapped_ap1 * (RENODX_DIFFUSE_WHITE_NITS / (ACES_DIFFUSE * deadspace::aces::VANILLA_MAX_Y));
 }
 
 float3 ApplyPhotopicDRT(float3 untonemapped_ap0) {
   const float ACES_DIFFUSE = deadspace::aces::VANILLA_MID_Y * 10.f;
-  float diffuse_white = GetDiffuseWhiteNits();
 
   photopic_drt::Config drt = photopic_drt::CreateConfig();
   drt.anchor_in = deadspace::aces::ACES_MID_GRAY_IN;
   drt.anchor_out = deadspace::aces::VANILLA_MID_Y / ACES_DIFFUSE;
-  drt.peak = RENODX_PEAK_WHITE_NITS / diffuse_white;
+  drt.peak = RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS;
   drt.exposure = RENODX_TONE_MAP_EXPOSURE;
   drt.contrast = PHOTOPIC_DRT_CONTRAST * RENODX_TONE_MAP_CONTRAST;
   drt.highlights = RENODX_TONE_MAP_HIGHLIGHTS;
@@ -104,7 +97,7 @@ float3 ApplyPhotopicDRT(float3 untonemapped_ap0) {
 
   float3 untonemapped_ap1 = mul(renodx::color::AP0_TO_AP1_MAT, untonemapped_ap0);
   float3 tonemapped_ap1 = photopic_drt::ApplyAP1(untonemapped_ap1, drt);
-  return tonemapped_ap1 * (diffuse_white / deadspace::aces::VANILLA_MAX_Y);
+  return tonemapped_ap1 * (RENODX_DIFFUSE_WHITE_NITS / deadspace::aces::VANILLA_MAX_Y);
 }
 
 #endif  // SRC_GAMES_DEADSPACE_TONEMAP_TONEMAP_HLSLI_
