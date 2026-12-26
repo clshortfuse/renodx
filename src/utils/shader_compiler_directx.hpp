@@ -20,9 +20,10 @@
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <sstream>
 #include <string>
+#include <variant>
 #include <vector>
-
 
 #include "./cstring.hpp"
 #include "./path.hpp"
@@ -423,13 +424,26 @@ inline std::vector<uint8_t> CompileShaderFromFileFXC(
           reinterpret_cast<uint8_t*>(out_blob->GetBufferPointer()) + out_blob->GetBufferSize()};
 }
 
+inline std::variant<std::shared_lock<std::shared_mutex>, std::unique_lock<std::shared_mutex>>
+LockDXCompilerShared() {
+  std::shared_lock shared(mutex_dxc_compiler);
+  if (dxc_compiler_library != nullptr) {
+    return shared;
+  }
+
+  shared.unlock();
+  std::unique_lock unique(mutex_dxc_compiler);
+  if (dxc_compiler_library == nullptr && LoadDXCompiler() == nullptr) {
+    throw std::exception("Could not load dxcompiler.dll.");
+  }
+  return unique;
+}
+
 inline std::vector<uint8_t> CompileShaderFromFileDXC(
     LPCWSTR file_path,
     LPCSTR shader_target,
     const D3D_SHADER_MACRO* defines = nullptr) {
-  std::unique_lock lock(mutex_dxc_compiler);
-  std::vector<uint8_t> result;
-
+  const auto lock = LockDXCompilerShared();
   ID3DBlobPtr out_blob;
   ID3DBlobPtr error_blob;
   if (FAILED(internal::BridgeD3DCompileFromFile(
@@ -480,7 +494,7 @@ inline std::string DisassembleShaderFXC(std::span<uint8_t> blob) {
 }
 
 inline std::string DisassembleShaderDXC(std::span<uint8_t> blob) {
-  std::unique_lock lock(mutex_dxc_compiler);
+  const auto lock = LockDXCompilerShared();
   IDxcLibraryPtr library;
   IDxcCompilerPtr compiler;
   IDxcBlobEncodingPtr source;
