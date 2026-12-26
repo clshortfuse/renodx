@@ -77,7 +77,7 @@ void main(
       ui_color = renodx::color::correct::GammaSafe(ui_color);
     }
 
-    if (OVERRIDE_UI_BRIGHTNESS == 0.f) {
+    if (TONE_MAP_TYPE == DEADSPACE_TONE_MAP_TYPE_VANILLA) {
       ui_color *= cb0[3].y;
     } else {
       ui_color *= RENODX_GRAPHICS_WHITE_NITS / 100.f;

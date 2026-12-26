@@ -195,15 +195,6 @@ renodx::utils::settings::Settings settings = {
         .is_sticky = true,
     },
     new renodx::utils::settings::Setting{
-        .key = "OverrideUIBrightness",
-        .binding = &shader_injection.override_ui_brightness,
-        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-        .default_value = 0.f,
-        .label = "Override UI Brightness",
-        .section = "UI",
-        .labels = {"Off", "On"},
-    },
-    new renodx::utils::settings::Setting{
         .key = "ToneMapUINits",
         .binding = &shader_injection.graphics_white_nits,
         .default_value = 200.f,
@@ -212,7 +203,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the brightness of UI and HUD elements in nits",
         .min = 48.f,
         .max = 500.f,
-        .is_enabled = []() { return shader_injection.override_ui_brightness != 0.f; },
+        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
     },
     new renodx::utils::settings::Setting{
         .key = "UIEOTFEmulation",
@@ -409,7 +400,6 @@ void OnPresetOff() {
       {"ToneMapType", DEADSPACE_TONE_MAP_TYPE_VANILLA},
       {"ToneMapPeakNits", 10000.f},
       {"ToneMapGameNits", DEFAULT_GAME_NITS},
-      {"OverrideUIBrightness", 0.f},
       {"ToneMapUINits", 200.f},
       {"UIEOTFEmulation", 0.f},
       {"UIVisibility", 1.f},

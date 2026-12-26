@@ -17,7 +17,6 @@ struct ShaderInjectData {
   float tone_map_type;
   float tone_map_exposure;
   float graphics_white_nits;
-  float override_ui_brightness;
   float sdr_eotf_emulation_ui;
   float custom_ui_visibility;
   float peak_white_nits;
@@ -51,7 +50,6 @@ cbuffer shader_injection : register(b13) {
 
 #define RENODX_PEAK_WHITE_NITS    shader_injection.peak_white_nits
 #define RENODX_DIFFUSE_WHITE_NITS shader_injection.diffuse_white_nits
-#define OVERRIDE_UI_BRIGHTNESS    shader_injection.override_ui_brightness
 
 #define RENODX_TONE_MAP_HIGHLIGHTS  shader_injection.tone_map_highlights
 #define RENODX_TONE_MAP_SHADOWS     shader_injection.tone_map_shadows
