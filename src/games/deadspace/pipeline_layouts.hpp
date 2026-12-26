@@ -289,4 +289,19 @@ inline bool ShouldInjectPipelineLayout(std::span<const PipelineLayoutParam> para
   return IsAllowedPipelineLayout(params);
 }
 
+inline bool OnCreatePipelineLayout(
+    reshade::api::device* device,
+    std::span<PipelineLayoutParam> params) {
+  if (device->get_api() != reshade::api::device_api::d3d12) return false;  // So overlays don't kill the game
+  return ShouldInjectPipelineLayout(params, false);
+}
+
+inline bool OnInitPipelineLayout(
+    reshade::api::device* device,
+    reshade::api::pipeline_layout /*layout*/,
+    std::span<const PipelineLayoutParam> params) {
+  if (device->get_api() != reshade::api::device_api::d3d12) return false;  // So overlays don't kill the game
+  return ShouldInjectPipelineLayout(params, false);
+}
+
 }  // namespace deadspace::pipeline_layouts
