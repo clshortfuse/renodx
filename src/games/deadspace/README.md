@@ -27,7 +27,7 @@ According to the developers, Dead Space was authored in HDR on mastering display
 | RenoDX (Vanilla+) | `1` (default) | Preserves ACES RRT and matches vanilla at and below midgray (default `152.18` nits diffuse white), adding exact peak-brightness and diffuse-white scaling without midtone drift. |
 | RenoDX (PhotopicDRT) | `2` | Replaces ACES RRT+ODT with BT.2020-targeted PhotopicDRT calibrated to vanilla midgray, slope, shadow toe, and midtone chroma (`highlight_rolloff = 1.5`), with optional highlight Blowout. |
 
-In ACES SSTS, midgray is fixed at `4.8` nits (moving it breaks the curve), so simply lowering peak brightness raises midtones and raising peak compresses them. `Vanilla+` avoids that by keeping the original curve intact at and below midgray and solving an analytical upper shoulder to land on the requested peak.
+Dead Space shifts ACES SSTS's `4.8`-nit midpoint upward via ACES's exposure shift (`expShift`) so `0.18` midgray lands around `15.22` nits—which the mod defines as `152.18` nits diffuse white (`10×` midgray, matching SDR ACES's `4.8`-nit midgray to `48`-nit peak ratio). With that shifted curve, lowering the SSTS peak raises midtones and raising it compresses them (while recomputing `expShift` via `InvSSTS` shifts shadows instead), and because the game's grading LUTs top out around ~3,750 nits, raw SSTS also undershoots lower peaks. `Vanilla+` keeps the vanilla curve intact at and below midgray and fits an ACES-guided upper spline shoulder so highlights land directly on your configured peak.
 
 ## Future: DLSS Frame Generation
 
