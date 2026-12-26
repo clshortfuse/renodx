@@ -24,6 +24,7 @@
 #include "../../utils/pipeline.hpp"
 #include "../../utils/pipeline_layout.hpp"
 #include "../../utils/resource.hpp"
+#include "../../utils/shader.hpp"
 #include "../../utils/state.hpp"
 #include "shared.h"
 
@@ -109,6 +110,8 @@ struct StageCapture {
   std::vector<CapturedCbv> cbvs;
   std::vector<CapturedResourceBinding> srvs;
   CapturedResourceBinding uav = {};
+  uint64_t applied_replacement_revision = 0u;
+  std::optional<uint64_t> failed_replacement_revision;
 };
 
 struct PersistentCbvBuffer {
@@ -146,6 +149,13 @@ struct CachedDescriptorTableRing {
   uint64_t uploaded_generation = 0u;
 };
 
+struct AcquiredDescriptorTable {
+  CachedDescriptorTableKey key = {};
+  reshade::api::descriptor_table table = {0u};
+  uint32_t slot = 0u;
+  bool needs_upload = false;
+};
+
 struct CbvKey {
   uint32_t stage_id = 0u;
   uint32_t slot = 0u;
@@ -162,6 +172,7 @@ struct CbvKeyHash {
 struct __declspec(uuid("5b2f8c7a-9f1e-4d3b-8a6c-1e4d7f9b2c03")) ReplayDeviceState {
   std::shared_mutex mutex;
   std::atomic_bool has_inner_capture = false;
+  std::atomic_bool has_valid_capture = false;
   uint64_t next_capture_generation = 1u;
   StageCapture inner;
   StageCapture outer;
@@ -259,6 +270,8 @@ inline bool ResolveTableResourceView(
     uint32_t slot,
     reshade::api::resource_view* out_view) {
   if (param_index >= MAX_TRACKED_PARAMS || out_view == nullptr) return false;
+  if (slot < range.dx_register_index) return false;
+  if (range.count != UINT32_MAX && (slot - range.dx_register_index) >= range.count) return false;
   const reshade::api::descriptor_table table = bind_state.tables[param_index];
   if (table.handle == 0u) return false;
 
@@ -389,14 +402,22 @@ inline bool StageReferencesResource(const StageCapture& stage, reshade::api::res
   return false;
 }
 
-inline reshade::api::descriptor_table AcquireDescriptorTableForGeneration(
+inline void SyncReplayAvailability(ReplayDeviceState* state) {
+  const bool ready = state->inner.valid
+                     && state->outer.valid
+                     && StageReferencesResource(state->outer, state->inner.uav.original_resource);
+  state->has_inner_capture.store(state->inner.valid, std::memory_order_release);
+  state->has_valid_capture.store(ready, std::memory_order_release);
+  can_replay.store(ready, std::memory_order_release);
+}
+
+inline AcquiredDescriptorTable AcquireDescriptorTableForGeneration(
     reshade::api::device* device,
     ReplayDeviceState* state,
     uint32_t stage_id,
     reshade::api::pipeline_layout layout,
     uint32_t param_index,
-    uint64_t capture_generation,
-    bool* out_needs_upload) {
+    uint64_t capture_generation) {
   const CachedDescriptorTableKey key = {
       .stage_id = stage_id,
       .layout_handle = layout.handle,
@@ -409,38 +430,53 @@ inline reshade::api::descriptor_table AcquireDescriptorTableForGeneration(
     const std::unique_lock lock(state->mutex);
     auto& ring = state->descriptor_tables[key];
     if (ring.uploaded_generation == capture_generation && ring.tables[ring.active_slot].handle != 0u) {
-      *out_needs_upload = false;
-      return ring.tables[ring.active_slot];
+      return {
+          .key = key,
+          .table = ring.tables[ring.active_slot],
+          .slot = ring.active_slot,
+          .needs_upload = false,
+      };
     }
     target_slot = ((ring.uploaded_generation == 0u)
                        ? ring.active_slot
                        : ((ring.active_slot + 1u) % TABLE_RING_COUNT));
     existing = ring.tables[target_slot];
-    ring.active_slot = target_slot;
-    ring.uploaded_generation = capture_generation;
   }
 
-  *out_needs_upload = true;
-  if (existing.handle != 0u) return existing;
+  if (existing.handle != 0u) {
+    return {
+        .key = key,
+        .table = existing,
+        .slot = target_slot,
+        .needs_upload = true,
+    };
+  }
 
   reshade::api::descriptor_table allocated = {0u};
   if (!device->allocate_descriptor_table(layout, param_index, &allocated) || allocated.handle == 0u) {
-    const std::unique_lock lock(state->mutex);
-    const auto it = state->descriptor_tables.find(key);
-    if (it != state->descriptor_tables.end() && it->second.active_slot == target_slot) {
-      it->second.uploaded_generation = 0u;
-    }
-    return {0u};
+    return {};
   }
 
-  const std::unique_lock lock(state->mutex);
-  auto& ring = state->descriptor_tables[key];
-  if (ring.tables[target_slot].handle != 0u) {
-    device->free_descriptor_tables(1u, &allocated);
-    return ring.tables[target_slot];
+  reshade::api::descriptor_table chosen = allocated;
+  {
+    const std::unique_lock lock(state->mutex);
+    auto& ring = state->descriptor_tables[key];
+    if (ring.tables[target_slot].handle != 0u) {
+      chosen = ring.tables[target_slot];
+    } else {
+      ring.tables[target_slot] = allocated;
+      allocated = {0u};
+    }
   }
-  ring.tables[target_slot] = allocated;
-  return allocated;
+  if (allocated.handle != 0u) {
+    device->free_descriptor_tables(1u, &allocated);
+  }
+  return {
+      .key = key,
+      .table = chosen,
+      .slot = target_slot,
+      .needs_upload = true,
+  };
 }
 
 inline bool CaptureStage(
@@ -454,6 +490,8 @@ inline bool CaptureStage(
     uint32_t dispatch_x,
     uint32_t dispatch_y,
     uint32_t dispatch_z,
+    uint32_t expected_uav_dim,
+    uint64_t replacement_revision,
     StageCapture* out_capture) {
   auto* device = cmd_list->get_device();
 
@@ -464,6 +502,7 @@ inline bool CaptureStage(
       .dispatch_x = dispatch_x,
       .dispatch_y = dispatch_y,
       .dispatch_z = dispatch_z,
+      .applied_replacement_revision = replacement_revision,
   };
 
   uint32_t srv_param = UINT32_MAX;
@@ -527,6 +566,14 @@ inline bool CaptureStage(
     return false;
   }
 
+  const auto uav_res_desc = device->get_resource_desc(uav_orig);
+  if (uav_res_desc.type != reshade::api::resource_type::texture_3d
+      || uav_res_desc.texture.width != expected_uav_dim
+      || uav_res_desc.texture.height != expected_uav_dim
+      || uav_res_desc.texture.depth_or_layers != expected_uav_dim) {
+    return false;
+  }
+
   const reshade::api::resource_view replay_uav = GetOrCreateReplayView(
       device, state, uav_actual, reshade::api::resource_usage::unordered_access, uav_desc);
   if (replay_uav.handle == 0u) return false;
@@ -544,6 +591,8 @@ inline bool CaptureStage(
   capture.srvs.reserve(bindings.srv_count);
   for (uint8_t i = 0u; i < bindings.srv_count; ++i) {
     const uint32_t slot = bindings.srv_slots[i];
+    if (slot < srv_range.dx_register_index) return false;
+    if (srv_range.count != UINT32_MAX && (slot - srv_range.dx_register_index) >= srv_range.count) return false;
     reshade::api::resource_view srv_view = {0u};
     if (!ResolveTableResourceView(device, bind_state, srv_param, srv_range, slot, &srv_view)) return false;
 
@@ -724,8 +773,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     state->linear_clamp_sampler = {0u};
     state->inner.valid = false;
     state->outer.valid = false;
-    state->has_inner_capture.store(false, std::memory_order_release);
-    can_replay.store(false, std::memory_order_release);
+    SyncReplayAvailability(state);
     state->tracked_clone_states.clear();
   }
 
@@ -889,13 +937,11 @@ inline void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeli
   if (state->inner.valid && state->inner.original_pipeline.handle == pipeline.handle) {
     state->inner.valid = false;
     state->outer.valid = false;
-    state->has_inner_capture.store(false, std::memory_order_release);
-    can_replay.store(false, std::memory_order_release);
   }
   if (state->outer.valid && state->outer.original_pipeline.handle == pipeline.handle) {
     state->outer.valid = false;
-    can_replay.store(false, std::memory_order_release);
   }
+  SyncReplayAvailability(state);
 }
 
 inline void OnDestroyPipelineLayout(reshade::api::device* device, reshade::api::pipeline_layout layout) {
@@ -922,13 +968,11 @@ inline void OnDestroyPipelineLayout(reshade::api::device* device, reshade::api::
     if (state->inner.valid && state->inner.layout.handle == layout.handle) {
       state->inner.valid = false;
       state->outer.valid = false;
-      state->has_inner_capture.store(false, std::memory_order_release);
-      can_replay.store(false, std::memory_order_release);
     }
     if (state->outer.valid && state->outer.layout.handle == layout.handle) {
       state->outer.valid = false;
-      can_replay.store(false, std::memory_order_release);
     }
+    SyncReplayAvailability(state);
   }
 
   if (!tables_to_free.empty()) {
@@ -958,12 +1002,10 @@ inline void OnDestroyResource(reshade::api::device* device, reshade::api::resour
     if (StageReferencesResource(state->inner, resource)) {
       state->inner.valid = false;
       state->outer.valid = false;
-      state->has_inner_capture.store(false, std::memory_order_release);
-      can_replay.store(false, std::memory_order_release);
     } else if (StageReferencesResource(state->outer, resource)) {
       state->outer.valid = false;
-      can_replay.store(false, std::memory_order_release);
     }
+    SyncReplayAvailability(state);
   }
 
   for (const auto view : views_to_destroy) {
@@ -1042,7 +1084,11 @@ inline bool OnDispatch(
 
   const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
       cmd_list, reshade::api::pipeline_stage::compute_shader);
-  if (pipeline_info == nullptr || pipeline_info->pipeline.handle == 0u) return false;
+  if (pipeline_info == nullptr
+      || pipeline_info->pipeline.handle == 0u
+      || pipeline_info->details.is_replacement) {
+    return false;
+  }
 
   std::optional<ComputeShaderBindings> bindings;
   compute_shader_bindings.if_contains(pipeline_info->pipeline.handle, [&](const auto& pair) {
@@ -1086,15 +1132,9 @@ inline bool OnDispatch(
             group_count_x,
             group_count_y,
             group_count_z,
+            33u,
+            pipeline_info->details.replacement_revision,
             &captured)) {
-      return false;
-    }
-
-    const auto uav_desc = device->get_resource_desc(captured.uav.original_resource);
-    if (uav_desc.type != reshade::api::resource_type::texture_3d
-        || uav_desc.texture.width != 33u
-        || uav_desc.texture.height != 33u
-        || uav_desc.texture.depth_or_layers != 33u) {
       return false;
     }
 
@@ -1103,11 +1143,10 @@ inline bool OnDispatch(
     const bool keep_outer = state->outer.valid
                             && StageReferencesResource(state->outer, captured.uav.original_resource);
     state->inner = std::move(captured);
-    state->has_inner_capture.store(true, std::memory_order_release);
     if (!keep_outer) {
       state->outer.valid = false;
     }
-    can_replay.store(keep_outer, std::memory_order_release);
+    SyncReplayAvailability(state);
     return false;
   }
 
@@ -1180,8 +1219,7 @@ inline bool OnDispatch(
     const std::unique_lock lock(state->mutex);
     state->inner.valid = false;
     state->outer.valid = false;
-    state->has_inner_capture.store(false, std::memory_order_release);
-    can_replay.store(false, std::memory_order_release);
+    SyncReplayAvailability(state);
     return false;
   }
 
@@ -1226,6 +1264,8 @@ inline bool OnDispatch(
           group_count_x,
           group_count_y,
           group_count_z,
+          32u,
+          pipeline_info->details.replacement_revision,
           &captured)) {
     return false;
   }
@@ -1236,7 +1276,7 @@ inline bool OnDispatch(
   }
   captured.capture_generation = state->next_capture_generation++;
   state->outer = std::move(captured);
-  can_replay.store(true, std::memory_order_release);
+  SyncReplayAvailability(state);
   return false;
 }
 
@@ -1247,7 +1287,6 @@ inline void OnPresent(
     const reshade::api::rect* /*dest_rect*/,
     uint32_t /*dirty_rect_count*/,
     const reshade::api::rect* /*dirty_rects*/) {
-  if (is_dirty_callback == nullptr || !is_dirty_callback()) return;
   if (queue == nullptr || swapchain == nullptr) return;
 
   auto* device = swapchain->get_device();
@@ -1255,7 +1294,48 @@ inline void OnPresent(
   if (queue->get_device() != device) return;
 
   auto* state = renodx::utils::data::Get<ReplayDeviceState>(device);
-  if (state == nullptr) return;
+  if (state == nullptr || !state->has_valid_capture.load(std::memory_order_acquire)) return;
+
+  const bool settings_dirty = (is_dirty_callback != nullptr && is_dirty_callback());
+
+  reshade::api::pipeline inner_pipeline = {0u};
+  reshade::api::pipeline outer_pipeline = {0u};
+  uint64_t inner_applied_rev = 0u;
+  uint64_t outer_applied_rev = 0u;
+  std::optional<uint64_t> inner_failed_rev;
+  std::optional<uint64_t> outer_failed_rev;
+  {
+    const std::shared_lock lock(state->mutex);
+    if (!state->inner.valid || !state->outer.valid) return;
+    if (!StageReferencesResource(state->outer, state->inner.uav.original_resource)) return;
+    inner_pipeline = state->inner.original_pipeline;
+    outer_pipeline = state->outer.original_pipeline;
+    inner_applied_rev = state->inner.applied_replacement_revision;
+    outer_applied_rev = state->outer.applied_replacement_revision;
+    inner_failed_rev = state->inner.failed_replacement_revision;
+    outer_failed_rev = state->outer.failed_replacement_revision;
+  }
+
+  uint64_t live_inner_rev = 0u;
+  uint64_t live_outer_rev = 0u;
+  const bool inner_live = renodx::utils::pipeline::GetPipelineInfo(
+      inner_pipeline,
+      [&](const renodx::utils::pipeline::PipelineInfo& info) {
+        live_inner_rev = info.details.replacement_revision;
+      });
+  const bool outer_live = renodx::utils::pipeline::GetPipelineInfo(
+      outer_pipeline,
+      [&](const renodx::utils::pipeline::PipelineInfo& info) {
+        live_outer_rev = info.details.replacement_revision;
+      });
+  if (!inner_live || !outer_live) return;
+  if ((inner_failed_rev.has_value() && *inner_failed_rev == live_inner_rev)
+      || (outer_failed_rev.has_value() && *outer_failed_rev == live_outer_rev)) {
+    return;
+  }
+
+  const bool revision_changed = (live_inner_rev != inner_applied_rev) || (live_outer_rev != outer_applied_rev);
+  if (!settings_dirty && !revision_changed) return;
 
   StageCapture inner = {};
   StageCapture outer = {};
@@ -1307,31 +1387,54 @@ inline void OnPresent(
 
   const std::array<const StageCapture*, 2> stages = {&inner, &outer};
   std::array<reshade::api::pipeline, 2> replay_pipelines = {};
+  std::array<uint64_t, 2> resolved_revisions = {};
   std::array<reshade::api::descriptor_table, 2> srv_tables = {};
   std::array<reshade::api::descriptor_table, 2> uav_tables = {};
   std::array<reshade::api::descriptor_table, 2> sampler_tables = {};
 
   for (uint32_t stage_id = 0u; stage_id < 2u; ++stage_id) {
     const StageCapture& stage = *stages[stage_id];
-    reshade::api::pipeline replay_pipeline = stage.original_pipeline;
-    renodx::utils::pipeline::GetPipelineInfo(stage.original_pipeline, [&](const renodx::utils::pipeline::PipelineInfo& info) {
-      if (info.details.replacement_pipeline.handle != 0u) {
-        replay_pipeline = info.details.replacement_pipeline;
-      }
-    });
-    if (replay_pipeline.handle == 0u) return;
-    replay_pipelines[stage_id] = replay_pipeline;
+    uint64_t stage_live_rev = 0u;
+    const bool stage_live = renodx::utils::pipeline::GetPipelineInfo(
+        stage.original_pipeline,
+        [&](const renodx::utils::pipeline::PipelineInfo& info) {
+          stage_live_rev = info.details.replacement_revision;
+        });
+    if (!stage_live) return;
 
-    std::vector<reshade::api::descriptor_table_update> updates;
+    reshade::api::pipeline replay_pipeline = stage.original_pipeline;
+    const bool resolved = renodx::utils::shader::WithReplacementPipeline(
+        stage.original_pipeline,
+        [&](reshade::api::pipeline replacement, reshade::api::pipeline_stage replacement_stages) {
+          if (replacement.handle != 0u
+              && renodx::utils::bitwise::HasFlag(replacement_stages, reshade::api::pipeline_stage::compute_shader)) {
+            replay_pipeline = replacement;
+          }
+        });
+    if (!resolved || replay_pipeline.handle == 0u) {
+      const std::unique_lock lock(state->mutex);
+      StageCapture& live_stage = ((stage_id == 0u) ? state->inner : state->outer);
+      if (live_stage.valid && live_stage.capture_generation == stage.capture_generation) {
+        live_stage.failed_replacement_revision = stage_live_rev;
+      }
+      return;
+    }
+    replay_pipelines[stage_id] = replay_pipeline;
+    resolved_revisions[stage_id] = stage_live_rev;
+
+    std::array<reshade::api::descriptor_table_update, MAX_DECLARED_SLOTS + 2u> updates = {};
+    uint32_t update_count = 0u;
+    std::array<AcquiredDescriptorTable, 3u> pending_commits = {};
+    uint32_t pending_commit_count = 0u;
     std::array<reshade::api::sampler, MAX_SAMPLER_SLOTS> samplers = {};
 
     if (stage.sampler_param_index != UINT32_MAX && stage.sampler_count > 0u) {
-      bool needs_upload = false;
-      sampler_tables[stage_id] = AcquireDescriptorTableForGeneration(
-          device, state, stage_id, stage.layout, stage.sampler_param_index, stage.capture_generation, &needs_upload);
-      if (sampler_tables[stage_id].handle == 0u) return;
+      const AcquiredDescriptorTable acquired = AcquireDescriptorTableForGeneration(
+          device, state, stage_id, stage.layout, stage.sampler_param_index, stage.capture_generation);
+      if (acquired.table.handle == 0u) return;
+      sampler_tables[stage_id] = acquired.table;
 
-      if (needs_upload) {
+      if (acquired.needs_upload) {
         if (sampler.handle == 0u) {
           const reshade::api::sampler_desc sampler_desc = {};
           if (!device->create_sampler(sampler_desc, &sampler) || sampler.handle == 0u) return;
@@ -1347,57 +1450,74 @@ inline void OnPresent(
         for (uint32_t i = 0u; i < count; ++i) {
           samplers[i] = sampler;
         }
-        updates.push_back({
-            .table = sampler_tables[stage_id],
+        if (update_count >= updates.size()) return;
+        updates[update_count++] = {
+            .table = acquired.table,
             .binding = 0u,
             .array_offset = 0u,
             .count = count,
             .type = reshade::api::descriptor_type::sampler,
             .descriptors = samplers.data(),
-        });
+        };
+        pending_commits[pending_commit_count++] = acquired;
       }
     }
 
     if (stage.srv_param_index != UINT32_MAX && !stage.srvs.empty()) {
-      bool needs_upload = false;
-      srv_tables[stage_id] = AcquireDescriptorTableForGeneration(
-          device, state, stage_id, stage.layout, stage.srv_param_index, stage.capture_generation, &needs_upload);
-      if (srv_tables[stage_id].handle == 0u) return;
+      const AcquiredDescriptorTable acquired = AcquireDescriptorTableForGeneration(
+          device, state, stage_id, stage.layout, stage.srv_param_index, stage.capture_generation);
+      if (acquired.table.handle == 0u) return;
+      srv_tables[stage_id] = acquired.table;
 
-      if (needs_upload) {
+      if (acquired.needs_upload) {
         for (const auto& srv : stage.srvs) {
-          updates.push_back({
-              .table = srv_tables[stage_id],
+          if (update_count >= updates.size()) return;
+          updates[update_count++] = {
+              .table = acquired.table,
               .binding = srv.binding,
               .array_offset = 0u,
               .count = 1u,
               .type = reshade::api::descriptor_type::shader_resource_view,
               .descriptors = &srv.replay_view,
-          });
+          };
         }
+        pending_commits[pending_commit_count++] = acquired;
       }
     }
 
     {
-      bool needs_upload = false;
-      uav_tables[stage_id] = AcquireDescriptorTableForGeneration(
-          device, state, stage_id, stage.layout, stage.uav_param_index, stage.capture_generation, &needs_upload);
-      if (uav_tables[stage_id].handle == 0u) return;
+      const AcquiredDescriptorTable acquired = AcquireDescriptorTableForGeneration(
+          device, state, stage_id, stage.layout, stage.uav_param_index, stage.capture_generation);
+      if (acquired.table.handle == 0u) return;
+      uav_tables[stage_id] = acquired.table;
 
-      if (needs_upload) {
-        updates.push_back({
-            .table = uav_tables[stage_id],
+      if (acquired.needs_upload) {
+        if (update_count >= updates.size()) return;
+        updates[update_count++] = {
+            .table = acquired.table,
             .binding = stage.uav.binding,
             .array_offset = 0u,
             .count = 1u,
             .type = reshade::api::descriptor_type::unordered_access_view,
             .descriptors = &stage.uav.replay_view,
-        });
+        };
+        pending_commits[pending_commit_count++] = acquired;
       }
     }
 
-    if (!updates.empty()) {
-      device->update_descriptor_tables(static_cast<uint32_t>(updates.size()), updates.data());
+    if (update_count > 0u) {
+      device->update_descriptor_tables(update_count, updates.data());
+    }
+    if (pending_commit_count > 0u) {
+      const std::unique_lock lock(state->mutex);
+      for (uint32_t i = 0u; i < pending_commit_count; ++i) {
+        const auto& committed = pending_commits[i];
+        const auto it = state->descriptor_tables.find(committed.key);
+        if (it != state->descriptor_tables.end() && it->second.tables[committed.slot].handle == committed.table.handle) {
+          it->second.active_slot = committed.slot;
+          it->second.uploaded_generation = stage.capture_generation;
+        }
+      }
     }
   }
 
@@ -1463,7 +1583,7 @@ inline void OnPresent(
 
   queue->flush_immediate_command_list();
 
-  if (inner.uav.is_clone || outer.uav.is_clone) {
+  {
     const std::unique_lock lock(state->mutex);
     if (inner.uav.is_clone) {
       state->tracked_clone_states[inner.uav.actual_resource.handle] = reshade::api::resource_usage::shader_resource;
@@ -1471,6 +1591,15 @@ inline void OnPresent(
     if (outer.uav.is_clone) {
       state->tracked_clone_states[outer.uav.actual_resource.handle] = reshade::api::resource_usage::shader_resource;
     }
+    if (state->inner.valid && state->inner.capture_generation == inner.capture_generation) {
+      state->inner.applied_replacement_revision = resolved_revisions[0];
+      state->inner.failed_replacement_revision.reset();
+    }
+    if (state->outer.valid && state->outer.capture_generation == outer.capture_generation) {
+      state->outer.applied_replacement_revision = resolved_revisions[1];
+      state->outer.failed_replacement_revision.reset();
+    }
+    SyncReplayAvailability(state);
   }
 
   replay_completed = true;
