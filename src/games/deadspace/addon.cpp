@@ -45,6 +45,7 @@ struct AppliedLutSettings {
   float tone_map_saturation = 1.f;
   float tone_map_blowout = 0.f;
   float tone_map_flare = 0.f;
+  float color_grade_strength = 1.f;
 
   bool operator==(const AppliedLutSettings& other) const = default;
 };
@@ -65,6 +66,7 @@ AppliedLutSettings CaptureLutSettings(const ShaderInjectData& data) {
       .tone_map_saturation = data.tone_map_saturation,
       .tone_map_blowout = data.tone_map_blowout,
       .tone_map_flare = data.tone_map_flare,
+      .color_grade_strength = data.color_grade_strength,
   };
 }
 
@@ -323,33 +325,37 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.01f; },
         .on_change_value = &OnToneMapLutControlledSettingChanged,
     },
-// new renodx::utils::settings::Setting{
-//   .key = "FxBloom",
-//   .binding = &shader_injection.custom_bloom,
-//   .default_value = 100.f,
-//   .label = "Bloom",
-//   .section = "Effects",
-//   .max = 100.f,
-//   .parse = [](float value) { return value * 0.01f; },
-// },
-// new renodx::utils::settings::Setting{
-//   .key = "FxGrainType",
-//   .binding = &shader_injection.custom_grain_type,
-//   .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-//   .default_value = 0.f,
-//   .label = "Grain Type",
-//   .section = "Effects",
-//   .labels = {"Vanilla", "None"},
-// },
-// new renodx::utils::settings::Setting{
-//   .key = "FxGrainStrength",
-//   .binding = &shader_injection.custom_grain_strength,
-//   .default_value = 100.f,
-//   .label = "Grain Strength",
-//   .section = "Effects",
-//   .max = 100.f,
-//   .parse = [](float value) { return value * 0.01f; },
-// },
+    new renodx::utils::settings::Setting{
+        .key = "ColorGradeStrength",
+        .binding = &shader_injection.color_grade_strength,
+        .default_value = 100.f,
+        .label = "Color Grade Strength",
+        .section = "Color Grading",
+        .tooltip = "Controls the strength of the game's color grading LUTs.",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.01f; },
+        .on_change_value = &OnToneMapLutControlledSettingChanged,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FxGrainStrength",
+        .binding = &shader_injection.custom_grain_strength,
+        .default_value = 100.f,
+        .label = "Film Grain Strength",
+        .section = "Effects",
+        .tooltip = "Controls the strength of the game's film grain.",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.01f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FxDitherStrength",
+        .binding = &shader_injection.custom_dither_strength,
+        .default_value = 100.f,
+        .label = "Dither Strength",
+        .section = "Effects",
+        .tooltip = "Controls the strength of the composite screen-space dithering.",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.01f; },
+    },
 #if DEADSPACE_ENABLE_RESOURCE_UPGRADES
     deadspace::resource_upgrades::CreateRestartWarningSetting(),
     deadspace::resource_upgrades::CreateSetting(),
@@ -428,6 +434,9 @@ void OnPresetOff() {
       {"ColorGradeSaturation", 50.f},
       {"ColorGradeBlowout", 0.f},
       {"ColorGradeFlare", 0.f},
+      {"ColorGradeStrength", 100.f},
+      {"FxGrainStrength", 100.f},
+      {"FxDitherStrength", 100.f},
   });
 
   RefreshToneMapLutDirtyState();

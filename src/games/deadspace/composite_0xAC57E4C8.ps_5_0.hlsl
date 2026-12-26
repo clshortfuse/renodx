@@ -133,7 +133,7 @@ void main(
   }
 
   // Optional screen-space dither/chroma-noise block.
-  if (r1.z != 0) {
+  if (r1.z != 0 && CUSTOM_DITHER_STRENGTH > 0.f) {
     r1.xy = cb0[2].xy * v1.xy;
 
     r2.rgb = renodx::color::srgb::EncodeSafe(r0.rgb);
@@ -162,6 +162,9 @@ void main(
     r4.z = dot(r3.xy, float2(1, 1.77199996));
     r1.xyz = r4.xyz * r1.xxx;
     r1.xyz = r2.xyz * r0.www + r1.xyz;
+    if (CUSTOM_DITHER_STRENGTH != 1.f) {
+      r1.xyz = lerp(r2.xyz, r1.xyz, CUSTOM_DITHER_STRENGTH);
+    }
 
     r0.rgb = renodx::color::srgb::DecodeSafe(r1.rgb);
   }

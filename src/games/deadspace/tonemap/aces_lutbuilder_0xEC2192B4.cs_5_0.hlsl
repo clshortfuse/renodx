@@ -62,11 +62,15 @@ void main(uint3 vThreadID: SV_DispatchThreadID) {
   r0.xyz = float3(78.84375, 78.84375, 78.84375) * r0.xyz;
   r0.xyz = exp2(r0.xyz);
   r0.xyz = min(float3(1, 1, 1), r0.xyz);
+  float3 ungraded_pq = r0.xyz;
 
   // Sample LUT
   r0.xyz = r0.xyz * float3(0.969696999, 0.969696999, 0.969696999) + float3(0.0151515156, 0.0151515156, 0.0151515156);
   r0.w = 1 + -r0.y;
   r0.xyz = t0.SampleLevel(s0_s, r0.xwz, 0).xyz;
+  if (RENODX_COLOR_GRADE_STRENGTH != 1.f) {
+    r0.xyz = lerp(ungraded_pq, r0.xyz, RENODX_COLOR_GRADE_STRENGTH);
+  }
   r0.w = 1;
 
   // Color conversion
