@@ -18,7 +18,7 @@ static const float LOG2_ACES_MID = log2(ACES_MID_LUM);
 static const float LOG2_ACES_MAX_SDR = log2(ACES_MAX_LUM_SDR);
 static const float LOG2_MID_GRAY_IN = log2(ACES_MID_GRAY_IN);
 
-// Dead Space vanilla 10k ACES c5 parameters (from aces_lutbuilder icb)
+// Dead Space vanilla 10k ACES c5 parameters (from ColorCubeInterpolateCS icb)
 static const float VANILLA_MIN_Y = 0.0001f;
 static const float VANILLA_MAX_Y = 10000.f;
 static const float VANILLA_EFFECTIVE_PEAK = 3750.f;  // Effective upper ceiling of grading LUTs (x_clip ~ 56.7)

@@ -1,4 +1,4 @@
-#include "./common.hlsli"
+#include "../common.hlsli"
 
 #define asfloatbits(value) asfloat((asuint(value) * 3u) * 0xaaaaaaabu)
 

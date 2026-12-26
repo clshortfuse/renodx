@@ -1,4 +1,4 @@
-#include "./common.hlsli"
+#include "../common.hlsli"
 
 // ---- Created with Filoppi HLSLDecompiler (SM5) ----
 Texture2D<float4> t10 : register(t10);  // screen-space dither texture

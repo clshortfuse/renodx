@@ -59,11 +59,11 @@ Dead Space shaders should read cbuffer values through `shared.h` macros such as 
 
 ## LUT builder note
 
-The tone-map LUT builders only redraw when the game rebuilds HDR LUTs. Settings that affect those LUT builders mark the LUT state dirty:
+The tone-map LUT builders (`ColorCubeInterpolateCS`) only redraw when the game rebuilds HDR LUTs. Settings that affect those LUT builders mark the LUT state dirty:
 
-- `0xEC2192B4` / `aces_lutbuilder_0xEC2192B4.cs_5_0.hlsl`
-- `0x6F0456CD` / `aces_lutbuilder_2luts_0x6F0456CD.cs_5_0.hlsl`
-- `0xD97D273F` / `aces_lutbuilder_3luts_0xD97D273F.cs_5_0.hlsl`
-- `0xADB4C074` / `aces_lutbuilder_4luts_0xADB4C074.cs_5_0.hlsl`
+- `0xEC2192B4` / `ColorCubeInterpolateCS_0xEC2192B4.cs_5_0.hlsl`
+- `0x6F0456CD` / `ColorCubeInterpolateCS_0x6F0456CD.cs_5_0.hlsl`
+- `0xD97D273F` / `ColorCubeInterpolateCS_0xD97D273F.cs_5_0.hlsl`
+- `0xADB4C074` / `ColorCubeInterpolateCS_0xADB4C074.cs_5_0.hlsl`
 
-`lut_replay.hpp` automatically captures and replays the inner ACES LUT builder and its dependent outer 3D LUT builder on present whenever LUT-controlled settings change. The warning asking the user to move the in-game brightness slider back and forth remains as a fallback when no LUT build has been captured yet.
+`lut_replay.hpp` automatically captures and replays the inner `ColorCubeInterpolateCS` builder and its dependent outer `ColorCubeResample` 3D LUT builder on present whenever LUT-controlled settings change. The warning asking the user to move the in-game brightness slider back and forth remains as a fallback when no LUT build has been captured yet.

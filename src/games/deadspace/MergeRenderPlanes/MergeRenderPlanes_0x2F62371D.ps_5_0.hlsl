@@ -1,4 +1,4 @@
-#include "./common.hlsli"
+#include "../common.hlsli"
 
 // ---- Created with 3Dmigoto v1.4.1 on Sun Jun 21 01:25:35 2026
 Texture2D<float4> t10 : register(t10);  // 1x1 rgba9_unorm
