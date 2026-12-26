@@ -1,7 +1,7 @@
 #include "../common.hlsli"
 
 // ---- Created with 3Dmigoto v1.4.1 on Sun Jun 21 01:25:35 2026
-Texture2D<float4> t10 : register(t10);  // 1x1 rgba9_unorm
+Texture2D<float4> t10 : register(t10);  // screen-space dither texture
 
 Texture3D<float4> t9 : register(t9);  // 1x1x1 rgba8_unorm
 
@@ -23,8 +23,8 @@ cbuffer cb0 : register(b0) {
 // - Samples scene color from t0 and treats 1.0 as 100 nits.
 // - Optionally composites UI from t1 over the scene.
 // - Optional post blocks are selected by bits in cb0[4].y.
-// - Final output is linear scRGB, where 1.0 represents 80 nits,
-//   so 100 nit scene white becomes 1.25.
+// - Final output is linear scRGB (1.0 = 80 nits, so 100-nit scene white
+//   becomes 1.25), or PQ HDR10 when DEADSPACE_FORCE_HDR10 is enabled.
 
 // 3Dmigoto declarations
 #define cmp -
@@ -42,12 +42,6 @@ void main(
   // Scene input. Clamp away negative values, then convert from normalized scene
   // scale to absolute luminance-ish units where 1.0 == 100 nits.
   r0.xyz = t0.SampleLevel(s0_s, v1.xy, 0).xyz;
-
-#if 0
-  o0.rgb = r0.rgb;
-  o0.rgb *= 10000.f / 80.f;
-  return;
-#endif
 
   // r0.xyz = max(float3(0, 0, 0), r0.xyz);
   r0.xyz = float3(100, 100, 100) * r0.xyz;
@@ -206,73 +200,6 @@ void main(
   o0.xyz = float3(1.25, 1.25, 1.25) * r0.xyz;
 
   o0.rgb = renodx::color::bt709::clamp::BT2020(o0.rgb);
-
-#if 0
-  // normalize and print cbuffers
-  o0.rgb *= 80.f;
-  {
-    int4 debug_flags = asint(cb0[4].yyyy) & int4(8, 1, 16, 2);
-
-    renodx::canvas::Context debug_canvas = renodx::canvas::CreateContext(
-        v0.xy,                  // current pixel position in screen space
-        float2(24.f, 24.f),     // text origin, top-left offset in pixels
-        float2(20.f, 30.f),     // glyph size in pixels
-        o0.rgb,                 // existing output color to draw over
-        1.f,                    // existing output alpha
-        float3(1.f, 1.f, 1.f),  // text color
-        1.f,                    // text alpha scale
-        1.f);                   // text intensity scale
-
-    renodx::canvas::DrawText(debug_canvas, 'U', 'I', ' ', 'b', 'r', 'i', ':', ' ');
-    renodx::canvas::DrawFloat(debug_canvas, cb0[3].y, 1.f, 6.f, false, false);
-
-    renodx::canvas::NewLine(debug_canvas);
-    renodx::canvas::DrawText(debug_canvas, 'H', 'D', 'R', ' ', 's', 'a', 't', ':', ' ');
-    renodx::canvas::DrawFloat(debug_canvas, cb0[6].w, 1.f, 6.f, false, false);
-
-    renodx::canvas::NewLine(debug_canvas);
-    renodx::canvas::DrawText(debug_canvas, 'b', 'r', 'i', ' ', 'o', 'f', 'f', ':', ' ');
-    renodx::canvas::DrawFloat(debug_canvas, cb0[7].x, 1.f, 6.f, false, false);
-
-    renodx::canvas::NewLine(debug_canvas);
-    renodx::canvas::DrawText(debug_canvas, 'c', 'o', 'n', 't', 'r', 'a', 's', 't', ':', ' ');
-    renodx::canvas::DrawFloat(debug_canvas, cb0[7].y, 1.f, 6.f, false, false);
-
-    renodx::canvas::NewLine(debug_canvas);
-    renodx::canvas::DrawText(debug_canvas, 's', 'c', 'a', 'l', 'e', ' ', 'p', 'i', 'v', ':', ' ');
-    renodx::canvas::DrawFloat(debug_canvas, cb0[7].z, 1.f, 6.f, false, false);
-
-    renodx::canvas::NewLine(debug_canvas);
-    renodx::canvas::DrawText(debug_canvas, 'b', 'l', 'a', 'c', 'k', ' ', 'o', 'f', 'f', ':', ' ');
-    renodx::canvas::DrawFloat(debug_canvas, cb0[7].w, 1.f, 6.f, false, false);
-
-    renodx::canvas::NewLine(debug_canvas);
-    renodx::canvas::DrawText(debug_canvas, 'a', 'd', 'd', ' ', 'o', 'f', 'f', ':', ' ');
-    renodx::canvas::DrawFloat(debug_canvas, cb0[8].x, 1.f, 6.f, false, false);
-
-    renodx::canvas::NewLine(debug_canvas, 2.f);
-    renodx::canvas::DrawText(debug_canvas, 'b', 'i', 't', ' ', 'm', 'a', 's', 'k', ' ', 'r', 'e', 'g', ' ', 'v', 'a', 'l');
-
-    renodx::canvas::NewLine(debug_canvas);
-    renodx::canvas::DrawText(debug_canvas, 'b', '3', ' ', '8', ' ', 'r', '1', '.', 'x', ' ', 'U', 'I', ':', ' ');
-    renodx::canvas::DrawInteger(debug_canvas, debug_flags.x);
-
-    renodx::canvas::NewLine(debug_canvas);
-    renodx::canvas::DrawText(debug_canvas, 'b', '0', ' ', '1', ' ', 'r', '1', '.', 'y', ' ', 'H', 'D', 'R', ':', ' ');
-    renodx::canvas::DrawInteger(debug_canvas, debug_flags.y);
-
-    renodx::canvas::NewLine(debug_canvas);
-    renodx::canvas::DrawText(debug_canvas, 'b', '4', ' ', '1', '6', ' ', 'r', '1', '.', 'z', ' ', 'D', 'T', 'H', ':', ' ');
-    renodx::canvas::DrawInteger(debug_canvas, debug_flags.z);
-
-    renodx::canvas::NewLine(debug_canvas);
-    renodx::canvas::DrawText(debug_canvas, 'b', '1', ' ', '2', ' ', 'r', '1', '.', 'w', ' ', 'L', 'U', 'T', ':', ' ');
-    renodx::canvas::DrawInteger(debug_canvas, debug_flags.w);
-
-    o0.rgb = renodx::canvas::GetOutput(debug_canvas).rgb;
-  }
-  o0.rgb /= 80.f;
-#endif
 
 #if DEADSPACE_FORCE_HDR10
   o0.rgb = renodx::color::bt2020::from::BT709(o0.rgb);
