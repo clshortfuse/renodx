@@ -1,0 +1,30 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "norestforthewicked",
+  "title": "No Rest for the Wicked",
+  "maintainers": ["Zima Blue"],
+  "category": "game",
+  "status": "experimental",
+  "compatibility": "in-progress",
+  "support": "bespoke",
+  "summary": "Scene-linear RenoDRT with eight color grading controls and separate game and UI white levels for build 37081.",
+  "tags": [
+    "HDR10",
+    "Unity"
+  ],
+  "notes": [
+    "Enable Windows HDR and in-game HDR. Direct3D 12 only.",
+    "Use RenoDRT for scene and UI controls. Vanilla bypasses all replacements.",
+    "UI white includes the main menu backdrop and the 3D player portrait. Do not combine with other RenoDX addons."
+  ],
+  "deploy": {
+    "steam_appid": 1371980,
+    "game_exe": "NoRestForTheWicked.exe",
+    "process_name": "NoRestForTheWicked.exe",
+    "architecture": [
+      "x64"
+    ],
+    "api": "d3d12",
+    "reshade_preferred_name": "dxgi.dll"
+  }
+}
