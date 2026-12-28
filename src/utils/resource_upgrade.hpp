@@ -2264,30 +2264,6 @@ inline bool OnCreateResourceView(
   reshade::api::resource_view_desc new_desc = current_desc;
   const auto typeless_resource_format = utils::resource::FormatToTypeless(resource_desc.texture.format);
   const auto typeless_view_format = utils::resource::FormatToTypeless(current_desc.format);
-  bool forced_native_format = false;
-
-  const auto log_unexpected_create_resource_view = [&](const char* reason, bool will_assert) {
-    std::stringstream s;
-    s << "utils::resource::upgrade::OnCreateResourceView(";
-    s << "unexpected";
-    s << ", reason: " << reason;
-    s << ", will_assert: " << (will_assert ? "true" : "false");
-    s << ", forced_native_format: " << (forced_native_format ? "true" : "false");
-    s << ", view type: " << desc.type << " => " << current_desc.type << " => " << new_desc.type;
-    s << ", view format: " << desc.format << " => " << current_desc.format << " => " << new_desc.format;
-    s << ", typeless view/resource: " << typeless_view_format << " => " << typeless_resource_format;
-    s << ", resource: " << PRINT_PTR(resource.handle);
-    s << ", resource width: " << resource_desc.texture.width;
-    s << ", resource height: " << resource_desc.texture.height;
-    s << ", resource format: " << resource_desc.texture.format;
-    s << ", resource usage: " << usage_type;
-    s << ", tracked resource: " << (resource_info_found ? "true" : "false");
-    s << ", is_back_buffer: " << (is_back_buffer ? "true" : "false");
-    s << ", has_upgrade_target: " << (upgrade_target != nullptr ? "true" : "false");
-    s << ", has_clone_target: " << (clone_target != nullptr ? "true" : "false");
-    s << ")";
-    reshade::log::message(reshade::log::level::warning, s.str().c_str());
-  };
 
   if (is_back_buffer) {
     // Back buffers should have their upgrade_target set already
@@ -2304,42 +2280,62 @@ inline bool OnCreateResourceView(
   }
   if (upgrade_target != nullptr) {
     if (!found_upgrade) {
-      log_unexpected_create_resource_view("missing upgrade-target view format remap", false);
+      std::stringstream s;
+      s << "utils::resource::upgrade::OnCreateResourceView(";
+      s << "unexpected";
+      s << ", reason: missing upgrade-target view format remap";
+      s << ", view type: " << desc.type << " => " << current_desc.type << " => " << new_desc.type;
+      s << ", view format: " << desc.format << " => " << current_desc.format << " => " << new_desc.format;
+      s << ", typeless view/resource: " << typeless_view_format << " => " << typeless_resource_format;
+      s << ", resource: " << PRINT_PTR(resource.handle);
+      s << ", resource width: " << resource_desc.texture.width;
+      s << ", resource height: " << resource_desc.texture.height;
+      s << ", resource format: " << resource_desc.texture.format;
+      s << ", resource usage: " << usage_type;
+      s << ", tracked resource: " << (resource_info_found ? "true" : "false");
+      s << ", is_back_buffer: " << (is_back_buffer ? "true" : "false");
+      s << ", has_upgrade_target: true";
+      s << ", has_clone_target: " << (clone_target != nullptr ? "true" : "false");
+      s << ")";
+      reshade::log::message(reshade::log::level::warning, s.str().c_str());
     }
-  } else {
-    // Resource upgrades in general may cause format mismatches
-    // ReShade encodes these Vulkan component mappings as distinct view formats.
-    const bool is_vulkan_component_mapped_view = is_vulkan
-      && ((current_desc.format == reshade::api::format::a8_unorm
-         && resource_desc.texture.format == reshade::api::format::r8_unorm)
-        || (current_desc.format == reshade::api::format::b8g8r8x8_unorm
-          && resource_desc.texture.format == reshade::api::format::b8g8r8a8_unorm)
-        || (current_desc.format == reshade::api::format::b8g8r8x8_unorm_srgb
-          && resource_desc.texture.format == reshade::api::format::b8g8r8a8_unorm_srgb));
-    if (typeless_resource_format != typeless_view_format && !is_vulkan_component_mapped_view) {
-      if (resource_desc.texture.format != typeless_resource_format) {
-        switch (resource_desc.texture.format) {
-          case reshade::api::format::r8g8b8a8_unorm:
-          case reshade::api::format::b8g8r8a8_unorm:
-          case reshade::api::format::r8g8b8a8_unorm_srgb:
-          case reshade::api::format::b8g8r8a8_unorm_srgb:
-          case reshade::api::format::r10g10b10a2_unorm:
-          case reshade::api::format::b10g10r10a2_unorm:
-          case reshade::api::format::r16g16b16a16_float:
-            new_desc.format = resource_desc.texture.format;
-            expected = false;
-            found_upgrade = true;
-            break;
-          default:
-            if (renodx::utils::resource::IsCompressible(current_desc.format, resource_desc.texture.format)) {
-              break;
-            }
-            new_desc.format = resource_desc.texture.format;
-            forced_native_format = true;
-            log_unexpected_create_resource_view("invalid typed view/resource format mismatch", true);
-            assert(false && "utils::resource::upgrade::OnCreateResourceView(invalid typed view/resource format mismatch; coerced to native resource format for post-assert continuation)");
+  } else if (typeless_resource_format != typeless_view_format
+             && resource_desc.texture.format != typeless_resource_format) {
+    // Resource upgrades in general may cause format mismatches.
+    switch (resource_desc.texture.format) {
+      case reshade::api::format::r8g8b8a8_unorm:
+      case reshade::api::format::b8g8r8a8_unorm:
+      case reshade::api::format::r8g8b8a8_unorm_srgb:
+      case reshade::api::format::b8g8r8a8_unorm_srgb:
+      case reshade::api::format::r10g10b10a2_unorm:
+      case reshade::api::format::b10g10r10a2_unorm:
+      case reshade::api::format::r16g16b16a16_float:
+        // ReShade encodes these Vulkan component mappings as distinct view formats.
+        if (is_vulkan
+            && ((current_desc.format == reshade::api::format::b8g8r8x8_unorm
+                 && resource_desc.texture.format == reshade::api::format::b8g8r8a8_unorm)
+                || (current_desc.format == reshade::api::format::b8g8r8x8_unorm_srgb
+                    && resource_desc.texture.format == reshade::api::format::b8g8r8a8_unorm_srgb))) {
+          break;
         }
-      }
+        // D3D12 Relaxed Format Casting (pCastableFormats) and Vulkan mutable-format
+        // views legally cast across legacy typeless families when texel byte widths
+        // match (ReShade does not expose pCastableFormats / VkImageFormatListCreateInfo).
+        if (resource_info_found
+            && !is_back_buffer
+            && (is_vulkan || device->get_api() == reshade::api::device_api::d3d12)) {
+          const auto view_texel_bytes = reshade::api::format_row_pitch(current_desc.format, 1u);
+          if (view_texel_bytes != 0u
+              && view_texel_bytes == reshade::api::format_row_pitch(resource_desc.texture.format, 1u)) {
+            break;
+          }
+        }
+        new_desc.format = resource_desc.texture.format;
+        expected = false;
+        found_upgrade = true;
+        break;
+      default:
+        break;
     }
   }
 
@@ -2358,7 +2354,6 @@ inline bool OnCreateResourceView(
       s << ", back buffer view";
     }
     s << ", expected: " << (expected ? "true" : "false");
-    s << ", forced_native_format: " << (forced_native_format ? "true" : "false");
     s << ", view type: " << desc.type << " => " << current_desc.type;
     s << ", view format: " << desc.format << " => " << current_desc.format << " => " << new_desc.format;
     s << ", typeless view/resource: " << typeless_view_format << " => " << typeless_resource_format;
