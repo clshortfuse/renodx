@@ -36,14 +36,17 @@
 #include <include/reshade.hpp>
 
 #include "../utils/bitwise.hpp"
+#include "../utils/cross_addon.hpp"
 #include "../utils/custom_command_list.hpp"
-#include "../utils/dlss/streamline.hpp"
-#include "../utils/gpu_fence.hpp"
 #include "../utils/data.hpp"
 #include "../utils/device_proxy.hpp"
 #include "../utils/device_upgrade.hpp"
+#include "../utils/display_ownership.hpp"
+#include "../utils/dlss/streamline.hpp"
 #include "../utils/draw.hpp"
 #include "../utils/format.hpp"
+#include "../utils/gpu_fence.hpp"
+#include "../utils/log.hpp"
 #include "../utils/mutex.hpp"
 #include "../utils/pipeline.hpp"
 #include "../utils/resource.hpp"
@@ -57,6 +60,7 @@ namespace renodx::mods::swapchain::v2 {
 
 // Only one addon per process may call v2::Use. DeviceData belongs to that addon.
 
+static bool enable_upgrade = true;
 static bool uses_bridge_output = false;
 static utils::swapchain::Handler swapchain_handler;
 // The output callback and reset are serialized with device_proxy recordings.
@@ -130,7 +134,11 @@ inline void RequireOutputDevice(reshade::api::device_api source_api,
 }
 
 static void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
-  PrepareBridgeSwapchainSource(swapchain, queue);
+  if (uses_bridge_output) {
+    PrepareBridgeSwapchainSource(swapchain, queue);
+  } else {
+    swapchain_handler.AfterPresent();
+  }
 }
 
 using ResourceUpgradeInfo = utils::resource::ResourceUpgradeInfo;
@@ -260,11 +268,13 @@ static bool& device_proxy_wait_idle_destination = utils::device_proxy::device_pr
 static bool upgrade_resource_views = true;
 static bool prevent_full_screen = true;
 static bool block_focus_loss = false;
+static utils::windowing::WindowMessageCallback on_window_message = nullptr;
 static bool force_borderless = true;
 static bool force_screen_tearing = true;
 static bool swapchain_proxy_compatibility_mode = true;
 static bool swapchain_proxy_revert_state = false;
 static bool& use_device_proxy = utils::device_proxy::use_device_proxy;
+static reshade::api::device_api& proxy_device_target = utils::device_proxy::proxy_device_target;
 static bool& use_auto_cloning = utils::resource::upgrade::use_auto_cloning;
 static bool prevent_multiple_flip_swapchains_per_window = true;
 
@@ -293,6 +303,13 @@ static thread_local std::optional<reshade::api::resource_view_desc> local_origin
 static thread_local bool local_swapchain_resize = false;
 static utils::data::ParallelNodeHashMap<HWND, std::unordered_set<reshade::api::swapchain*>, std::shared_mutex> flip_swapchains_by_window;
 static utils::data::ParallelNodeHashMap<HWND, std::unordered_set<reshade::api::swapchain*>, std::shared_mutex> hooked_swapchains_by_window;
+
+static DXGI_FORMAT OnStreamlineCreateSwapchainFormat(DXGI_FORMAT format) {
+  if (enable_upgrade && target_format == reshade::api::format::r10g10b10a2_unorm) {
+    return DXGI_FORMAT_R10G10B10A2_UNORM;
+  }
+  return format;
+}
 
 // Methods
 
@@ -366,7 +383,9 @@ static void CheckSwapchainSize(
   if (!prevent_full_screen && !force_borderless) return;
   HWND output_window = static_cast<HWND>(swapchain->get_hwnd());
   if (output_window == nullptr) {
+#ifdef DEBUG_LEVEL_2
     reshade::log::message(reshade::log::level::debug, "No HWND?");
+#endif
     return;
   }
 
@@ -377,7 +396,9 @@ static void CheckSwapchainSize(
       IDXGIFactory2* factory;
       if (SUCCEEDED(native_swapchain->GetParent(IID_PPV_ARGS(&factory)))) {
         factory->MakeWindowAssociation(output_window, DXGI_MWA_NO_WINDOW_CHANGES);
+#ifdef DEBUG_LEVEL_2
         reshade::log::message(reshade::log::level::debug, "mods::swapchain::CheckSwapchainSize(set DXGI_MWA_NO_WINDOW_CHANGES)");
+#endif
         factory->Release();
         factory = nullptr;
       } else {
@@ -402,6 +423,7 @@ static void CheckSwapchainSize(
     const int screen_width = monitor_info.rcMonitor.right - monitor_info.rcMonitor.left;
     const int screen_height = monitor_info.rcMonitor.bottom - monitor_info.rcMonitor.top;
 
+#ifdef DEBUG_LEVEL_2
     std::stringstream s;
     s << "mods::swapchain::CheckSwapchainSize(";
     s << "screen_width: " << screen_width;
@@ -412,6 +434,7 @@ static void CheckSwapchainSize(
     s << ", target_format: " << target_format;
     s << ")";
     reshade::log::message(reshade::log::level::debug, s.str().c_str());
+#endif
 
     if (screen_width != buffer_desc.texture.width) return;
     if (screen_height != buffer_desc.texture.height) return;
@@ -444,6 +467,10 @@ static bool OnSwapchainWindowMessage(
       *out_result = 0;
       return true;
     }
+  }
+  if (on_window_message != nullptr
+      && on_window_message(hwnd, msg, wparam, lparam, out_result, callback_context)) {
+    return true;
   }
   if (msg == WM_ACTIVATEAPP && (wparam != FALSE)) {
     utils::windowing::RestoreWindowIfMinimized(hwnd, true);
@@ -568,19 +595,38 @@ inline void SetUpgradeResourceViews(const bool& value = true) {
 
 static void OnInitDevice(reshade::api::device* device) {
   if (ignored_device_apis.contains(device->get_api())) {
+#ifdef DEBUG_LEVEL_0
     std::stringstream s;
     s << "mods::swapchain::OnInitDevice(Abort from ignored device api: ";
     s << static_cast<uint32_t>(device->get_api());
     s << ")";
     reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
     return;
   }
+#ifdef DEBUG_LEVEL_0
   std::stringstream s;
   s << "mods::swapchain::OnInitDevice(";
   s << PRINT_PTR((uintptr_t)(device));
   s << ", native: " << PRINT_PTR((uintptr_t)(device->get_native()));
   s << ")";
   reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+  if (device->get_api() == reshade::api::device_api::opengl
+      && utils::device_proxy::UseProxyRequested()) {
+    static std::once_flag ownership_once;
+    std::call_once(ownership_once, []() {
+      if (!utils::display_ownership::EnableExclusiveFallback([]() {
+            auto* const proxy = utils::device_proxy::shared.data;
+            return proxy != nullptr
+                   && proxy->proxy_reshade_device.load(std::memory_order_acquire) != nullptr
+                   && utils::device_proxy::IsProxyRuntimeAccessible();
+          })) {
+        utils::log::e("swapchain v2: display ownership protection unavailable; device proxy disabled");
+        utils::device_proxy::SetProxyEnabled(false);
+      }
+    });
+  }
   auto* data = renodx::utils::data::Create<DeviceData>(device);
 
   const bool upgrade_infos_set = renodx::utils::resource::upgrade::SetUpgradeInfos(device, resource_upgrade_infos);
@@ -589,7 +635,7 @@ static void OnInitDevice(reshade::api::device* device) {
     reshade::log::message(reshade::log::level::error, "mods::swapchain::OnInitDevice(SetUpgradeInfos failed)");
   }
 
-  const bool prevent_exclusive = utils::device_proxy::UseProxyRequested() || prevent_full_screen;
+  const bool prevent_exclusive = utils::device_proxy::UseProxyRequested() || (enable_upgrade && prevent_full_screen);
   data->prevent_full_screen = prevent_exclusive;
 
   if (prevent_exclusive && device->get_api() == reshade::api::device_api::d3d9) {
@@ -806,6 +852,20 @@ static bool OnCreateSwapchain(reshade::api::device_api device_api, reshade::api:
 static bool OnCreateSwapchain(reshade::api::swapchain_desc& desc, void* hwnd) {
   reshade::api::device_api device_api = reshade::api::device_api::d3d11;
 #endif
+  // When explicitly managing Streamline, leave downstream creation to that
+  // integration without overwriting pending outer creation/resize bookkeeping.
+  if (use_streamline && utils::dlss::streamline::IsCreatingSwapchain()) return false;
+  if (!ShouldModifySwapchain(static_cast<HWND>(hwnd), device_api)) {
+#ifdef DEBUG_LEVEL_0
+    std::stringstream s;
+    s << "mods::swapchain::OnCreateSwapchain(Abort from ShouldModifySwapchain: ";
+    s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
+    s << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+    return false;
+  }
+
   bool changed_color_space = false;
   bool resize = local_swapchain_resize;
   if (resize) {
@@ -816,6 +876,7 @@ static bool OnCreateSwapchain(reshade::api::swapchain_desc& desc, void* hwnd) {
 #endif
   original_swapchain_desc = desc;
   upgraded_swapchain_desc.reset();
+  if (!enable_upgrade) return false;
 
   if (!renodx::utils::bitwise::HasFlag(desc.back_buffer.usage, reshade::api::resource_usage::render_target)) {
     return false;
@@ -838,17 +899,6 @@ static bool OnCreateSwapchain(reshade::api::swapchain_desc& desc, void* hwnd) {
     default:
       assert(false);
       break;
-  }
-
-  if (!ShouldModifySwapchain(static_cast<HWND>(hwnd), device_api)) {
-#ifdef DEBUG_LEVEL_0
-    std::stringstream s;
-    s << "mods::swapchain::OnCreateSwapchain(Abort from ShouldModifySwapchain: ";
-    s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
-    s << ")";
-    reshade::log::message(reshade::log::level::info, s.str().c_str());
-#endif
-    return false;
   }
 
   auto old_fullscreen_state = desc.fullscreen_state;
@@ -1074,7 +1124,9 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
 
   if (utils::device_proxy::IsProxyDevice(device)) {
     // Don't modify proxy device swapchains
+#ifdef DEBUG_LEVEL_0
     reshade::log::message(reshade::log::level::info, "mods::swapchain::OnInitSwapchain(Abort for proxy device swapchain.)");
+#endif
     return;
   }
 
@@ -1082,11 +1134,13 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   if (data == nullptr) return;
 
   if (!ShouldModifySwapchain(hwnd, device->get_api())) {
+#ifdef DEBUG_LEVEL_0
     std::stringstream s;
     s << "mods::swapchain::OnInitSwapchain(Abort from ShouldModifySwapchain: ";
     s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
     s << ")";
     reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
     const std::unique_lock lock(data->mutex);
     data->upgraded_swapchains.erase(swapchain);
     return;
@@ -1097,7 +1151,7 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   {
     const std::unique_lock lock(data->mutex);
     if (!resize) {
-      bool hook_window = block_focus_loss;
+      bool hook_window = block_focus_loss || on_window_message != nullptr;
       // OpenGL may not have fired create_swapchain
       if (swapchain_desc_optional.has_value()) {
         data->swapchain_desc = swapchain_desc_optional.value();
@@ -1110,11 +1164,13 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
           if (original_swapchain_desc->fullscreen_state && !upgraded_swapchain_desc->fullscreen_state) {
             data->fake_fullscreen_pending = true;
             hook_window = true;
+#ifdef DEBUG_LEVEL_0
             std::stringstream s;
             s << "mods::swapchain::OnInitSwapchain(fake_fullscreen_pending=1, hwnd="
               << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd))
               << ", reason=virtualize_initial_fullscreen)";
             reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
           }
 
           if (original_swapchain_desc->back_buffer.texture.format != upgraded_swapchain_desc->back_buffer.texture.format) {
@@ -1136,6 +1192,7 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
     }
     data->primary_swapchain_resource_desc = primary_swapchain_resource_desc;
     data->primary_swapchain_window = hwnd;
+#ifdef DEBUG_LEVEL_0
     {
       std::stringstream s;
       s << "mods::swapchain::OnInitSwapchain(Primary swapchain desc: ";
@@ -1146,11 +1203,10 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
       s << ")";
       reshade::log::message(reshade::log::level::info, s.str().c_str());
     }
+#endif
 
-    if (utils::device_proxy::UseProxyRequested()) {
-      if (uses_bridge_output) {
-        PrepareBridgeSwapchainSource(swapchain);
-      }
+    if (utils::device_proxy::UseProxyRequested() && uses_bridge_output) {
+      PrepareBridgeSwapchainSource(swapchain);
       return;
     }
   }
@@ -1187,7 +1243,7 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
 
   CheckSwapchainSize(swapchain, primary_swapchain_resource_desc);
 
-  if (use_resize_buffer && primary_swapchain_resource_desc.texture.format != target_format) {
+  if (enable_upgrade && use_resize_buffer && primary_swapchain_resource_desc.texture.format != target_format) {
     if (use_resize_buffer_on_demand || use_resize_buffer_on_present) {
       reshade::register_event<reshade::addon_event::present>(OnPresentForResizeBuffer);
     } else if (!use_resize_buffer_on_set_full_screen) {
@@ -1224,6 +1280,9 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   if (swapchain == bridge_source_swapchain) {
     bridge_source_swapchain = nullptr;
   }
+  if (!uses_bridge_output) {
+    swapchain_handler.BeforeReset();
+  }
   if (resize) {
     // Next CreateSwapchain/InitSwapchain will be from resize (not new swapchain)
     local_swapchain_resize = true;
@@ -1258,9 +1317,10 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   }
 
   if (should_unhook_wndproc) {
-    utils::windowing::UnhookSwapchainWindowProc(hwnd);
+    utils::windowing::UnhookSwapchainWindowProc(hwnd, OnSwapchainWindowMessage, nullptr);
   }
 
+#ifdef DEBUG_LEVEL_2
   std::stringstream s;
   s << "mods::swapchain::OnDestroySwapchain(";
   s << PRINT_PTR(reinterpret_cast<uintptr_t>(swapchain));
@@ -1270,6 +1330,7 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   }
   s << ")";
   reshade::log::message(reshade::log::level::debug, s.str().c_str());
+#endif
 }
 
 static bool IsUpgraded(reshade::api::swapchain* swapchain) {
@@ -1435,6 +1496,7 @@ inline bool OnCopyTextureRegion(
 }
 
 static bool OnSetFullscreenState(reshade::api::swapchain* swapchain, bool fullscreen, void* hmonitor) {
+  if (!enable_upgrade) return false;
   auto* device = swapchain->get_device();
   if (utils::device_proxy::IsProxyDevice(device)) return false;
 
@@ -1453,6 +1515,7 @@ static bool OnSetFullscreenState(reshade::api::swapchain* swapchain, bool fullsc
   // window is in a foreground/visible present path.
   if (fullscreen) {
     private_data->fake_fullscreen_pending = true;
+#ifdef DEBUG_LEVEL_0
     {
       std::stringstream s;
       s << "mods::swapchain::OnSetFullscreenState(fake_fullscreen_pending=1, hwnd="
@@ -1460,10 +1523,12 @@ static bool OnSetFullscreenState(reshade::api::swapchain* swapchain, bool fullsc
         << ")";
       reshade::log::message(reshade::log::level::info, s.str().c_str());
     }
+#endif
     return true;
   }
 
   private_data->fake_fullscreen_pending = false;
+#ifdef DEBUG_LEVEL_0
   {
     std::stringstream s;
     s << "mods::swapchain::OnSetFullscreenState(fake_fullscreen_pending=0, hwnd="
@@ -1471,6 +1536,7 @@ static bool OnSetFullscreenState(reshade::api::swapchain* swapchain, bool fullsc
       << ")";
     reshade::log::message(reshade::log::level::info, s.str().c_str());
   }
+#endif
   return false;
 }
 
@@ -1490,41 +1556,45 @@ inline void OnPresent(
     const bool can_apply = utils::windowing::CanApplyFakeFullscreen(hwnd);
     if (can_apply && utils::windowing::ApplyFakeFullscreen(swapchain, data->primary_swapchain_resource_desc)) {
       data->fake_fullscreen_pending = false;
+#ifdef DEBUG_LEVEL_0
       std::stringstream s;
       s << "mods::swapchain::OnPresent(fake_fullscreen_pending=0, hwnd="
         << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd))
         << ", reason=applied_fake_fullscreen)";
       reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
     }
   }
 
-  if (utils::device_proxy::UseProxyRequested()) {
+  if (uses_bridge_output) {
     return;
   }
 
   if (auto* outer = utils::data::Get<OuterComposition>(swapchain);
       outer != nullptr && outer->conversions->load(std::memory_order_acquire) != 0u) return;
-  auto* composition = utils::data::Get<NativeComposition>(swapchain);
-  if (composition == nullptr) return;
-  const auto back_buffer_handle = swapchain->get_current_back_buffer().handle;
-  auto& proxy_pass = composition->passes_by_back_buffer[back_buffer_handle];
-  if (!proxy_pass) {
-    proxy_pass = std::make_unique<utils::draw::SwapchainProxyPass>(utils::draw::SwapchainProxyPass{
-        .vertex_shader = data->swap_chain_proxy_vertex_shader,
-        .pixel_shader = data->swap_chain_proxy_pixel_shader,
-        .expected_constant_buffer_index = data->expected_constant_buffer_index,
-        .expected_constant_buffer_space = data->expected_constant_buffer_space,
-        .revert_state = data->swapchain_proxy_revert_state,
-        .proxy_format = swap_chain_proxy_format,
-        .shader_injection = shader_injection,
-        .shader_injection_size = shader_injection_size,
-    });
-  }
+  const auto back_buffer = swapchain->get_current_back_buffer();
+  swapchain_handler.BeforeRender(queue, swapchain, back_buffer);
+  if (auto* composition = utils::data::Get<NativeComposition>(swapchain); composition != nullptr) {
+    auto& proxy_pass = composition->passes_by_back_buffer[back_buffer.handle];
+    if (!proxy_pass) {
+      proxy_pass = std::make_unique<utils::draw::SwapchainProxyPass>(utils::draw::SwapchainProxyPass{
+          .vertex_shader = data->swap_chain_proxy_vertex_shader,
+          .pixel_shader = data->swap_chain_proxy_pixel_shader,
+          .expected_constant_buffer_index = data->expected_constant_buffer_index,
+          .expected_constant_buffer_space = data->expected_constant_buffer_space,
+          .revert_state = data->swapchain_proxy_revert_state,
+          .proxy_format = swap_chain_proxy_format,
+          .shader_injection = shader_injection,
+          .shader_injection_size = shader_injection_size,
+      });
+    }
 
-  if (!proxy_pass->Render(swapchain, queue)) {
-    proxy_pass->Destroy(device);
-    composition->passes_by_back_buffer.erase(back_buffer_handle);
+    if (!proxy_pass->Render(swapchain, queue)) {
+      proxy_pass->Destroy(device);
+      composition->passes_by_back_buffer.erase(back_buffer.handle);
+    }
   }
+  swapchain_handler.BeforePresent(queue, swapchain, back_buffer);
 }
 
 static void OnPresentOutputColor(reshade::api::command_queue*, reshade::api::swapchain* swapchain,
@@ -1560,6 +1630,10 @@ static void OnDestroyOutputRuntime(reshade::api::effect_runtime* runtime) {
 template <typename T = float*>
 static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
   if (fdw_reason == DLL_PROCESS_ATTACH) {
+    if (new_injections != nullptr) {
+      shader_injection_size = sizeof(T) / sizeof(uint32_t);
+      shader_injection = reinterpret_cast<float*>(new_injections);
+    }
     renodx::utils::device_upgrade::use_dx9ex_upgrade = renodx::utils::device_proxy::use_device_proxy;
     renodx::utils::resource::Use(fdw_reason);
     renodx::utils::swapchain::Use(fdw_reason);
@@ -1571,10 +1645,6 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
           static_cast<uint32_t>(utils::device_proxy::DEVICE_PROXY_FEATURE_OUTPUT));
       if (uses_bridge_output) {
         utils::resource::upgrade::use_resource_cloning = true;
-        if (new_injections != nullptr) {
-          shader_injection_size = sizeof(T) / sizeof(uint32_t);
-          shader_injection = reinterpret_cast<float*>(new_injections);
-        }
         swapchain_handler.reset_renderers = ResetBridgeRenderers;
         swapchain_handler.release = ReleaseBridgeSource;
         swapchain_handler.source = utils::swapchain::Handler::TryGetSource;
@@ -1583,6 +1653,7 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
           utils::log::e("swapchain v2: bridge output handler registration rejected");
         }
       }
+      renodx::utils::device_proxy::SetProxyDeviceTarget(proxy_device_target);
       renodx::utils::device_upgrade::Use(fdw_reason);
     }
     if (swapchain_proxy_revert_state) {
@@ -1599,14 +1670,19 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
     case DLL_PROCESS_ATTACH:
       if (attached) return;
       attached = true;
+      utils::display_ownership::Use(fdw_reason);
       if (use_streamline && use_resource_cloning) {
+        utils::dlss::streamline::rewrite_resource_tags_to_clones = true;
         utils::custom_command_list::Use(fdw_reason);
+        utils::dlss::streamline::internal::SetSwapchainCreateFormatCallback(&OnStreamlineCreateSwapchainFormat);
         utils::dlss::streamline::RegisterOnSwapchainGetBufferOverrideCallback(OnOuterGetBuffer);
         utils::dlss::streamline::RegisterOnSwapchainBeforeResizeCallback(OnOuterBeforeResize);
         utils::dlss::streamline::RegisterOnGameFacingSwapchainPresentCallback(OnOuterPresent);
         utils::dlss::streamline::Use(fdw_reason);
       }
+#ifdef DEBUG_LEVEL_0
       reshade::log::message(reshade::log::level::info, "mods::swapchain attached.");
+#endif
 #if RESHADE_API_VERSION >= 17
       // create_device handled by utils::device_proxy
 #endif
@@ -1624,30 +1700,20 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
       // renodx::utils::resource::store->on_init_resource_info_callbacks.emplace_back(&OnInitResourceInfo);
       // renodx::utils::resource::store->on_destroy_resource_info_callbacks.emplace_back(&OnDestroyResourceInfo);
 
-      if (use_resource_cloning) {
-        if ((!swap_chain_proxy_pixel_shader.empty() || !swap_chain_proxy_shaders.empty())) {
-          // Create swapchain proxy
-          reshade::register_event<reshade::addon_event::present>(OnPresent);
-          if (new_injections != nullptr) {
-            shader_injection_size = sizeof(T) / sizeof(uint32_t);
-            shader_injection = reinterpret_cast<float*>(new_injections);
-          }
-        }
-      }
-
-      if (uses_bridge_output) {
-        reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
-      }
+      reshade::register_event<reshade::addon_event::present>(OnPresent);
+      reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
       reshade::register_event<reshade::addon_event::set_fullscreen_state>(OnSetFullscreenState);
 
       break;
     case DLL_PROCESS_DETACH:
       if (!attached) return;
       attached = false;
+      utils::display_ownership::Use(fdw_reason);
       if (use_streamline && use_resource_cloning) {
         utils::dlss::streamline::UnregisterOnGameFacingSwapchainPresentCallback(OnOuterPresent);
         utils::dlss::streamline::UnregisterOnSwapchainBeforeResizeCallback(OnOuterBeforeResize);
         utils::dlss::streamline::UnregisterOnSwapchainGetBufferOverrideCallback(OnOuterGetBuffer);
+        utils::dlss::streamline::internal::SetSwapchainCreateFormatCallback(nullptr);
         utils::dlss::streamline::Use(fdw_reason);
         utils::custom_command_list::Use(fdw_reason);
       }
@@ -1674,9 +1740,7 @@ static void Use(DWORD fdw_reason, T* new_injections = nullptr) {
 
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
 
-      if (uses_bridge_output) {
-        reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishPresent);
-      }
+      reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishPresent);
       reshade::unregister_event<reshade::addon_event::set_fullscreen_state>(OnSetFullscreenState);
 
       break;
