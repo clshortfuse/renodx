@@ -17,9 +17,9 @@
 #include <sl.h>
 #include <include/reshade.hpp>
 
+#include "../cross_addon.hpp"
 #include "../detour.hpp"
 #include "../directx.hpp"
-#include "./streamline_callback_registry.hpp"
 #include "./streamline_constants.hpp"
 #include "./streamline_evaluation.hpp"
 #include "./streamline_resource_tag_replacement.hpp"
@@ -52,11 +52,11 @@ using FeatureEvaluateCallback = FunctionPointerCallbacks<decltype(Real_slEvaluat
 using FeatureEvaluatedCallback = FunctionPointerCallbacks<decltype(Real_slEvaluateFeature)>::After;
 
 struct __declspec(uuid("dd1a2dae-1a80-485e-9efb-2468580bd103")) CallbackSharedData {
-  CallbackRegistry<SetTagCallback> set_tag_callbacks;
-  CallbackRegistry<SetConstantsCallback> set_constants_callbacks;
-  CallbackRegistry<SetFeatureEnabledCallback> set_feature_enabled_callbacks;
-  CallbackRegistry<FeatureEvaluateCallback> feature_evaluate_callbacks;
-  CallbackRegistry<FeatureEvaluatedCallback> feature_evaluated_callbacks;
+  cross_addon::CallbackRegistry<SetTagCallback> set_tag_callbacks;
+  cross_addon::CallbackRegistry<SetConstantsCallback> set_constants_callbacks;
+  cross_addon::CallbackRegistry<SetFeatureEnabledCallback> set_feature_enabled_callbacks;
+  cross_addon::CallbackRegistry<FeatureEvaluateCallback> feature_evaluate_callbacks;
+  cross_addon::CallbackRegistry<FeatureEvaluatedCallback> feature_evaluated_callbacks;
 };
 static cross_addon::Shared<CallbackSharedData> callback_shared;
 
@@ -64,13 +64,13 @@ static cross_addon::Shared<CallbackSharedData> callback_shared;
 // calls return success; post-call observers only receive actual vendor calls.
 using SetTagBlockCallback = bool (*)(const sl1::Resource*, sl1::BufferType, uint32_t, const sl1::Extent*);
 struct __declspec(uuid("ebca78cd-df8f-4953-9e45-3aef79dd5015")) TagBlockCallbackSharedData {
-  CallbackRegistry<SetTagBlockCallback> callbacks;
+  cross_addon::CallbackRegistry<SetTagBlockCallback> callbacks;
 };
 static cross_addon::Shared<TagBlockCallbackSharedData> tag_block_callback_shared;
 
 using TagSubmissionCallback = void (*)(const sl1::Resource*, sl1::BufferType, uint32_t, const sl1::Extent*);
 struct __declspec(uuid("9a7189be-fdbb-43a8-b71c-e43475289c2d")) TagSubmissionSharedData {
-  CallbackRegistry<TagSubmissionCallback> callbacks;
+  cross_addon::CallbackRegistry<TagSubmissionCallback> callbacks;
 };
 static cross_addon::Shared<TagSubmissionSharedData> tag_submission_shared;
 

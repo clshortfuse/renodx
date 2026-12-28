@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <ranges>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -243,6 +244,39 @@ inline void InvokeModuleCallback(auto&& callback, Data& data) {
 }
 
 }  // namespace internal
+
+// Quiescent module-owned callback list for cross-addon shared state.
+// Registration, unregistration, and module withdrawal require quiescence.
+template <typename Callback>
+class CallbackRegistry {
+ public:
+  bool Register(Callback callback) {
+    if (callback == nullptr) return false;
+    const Entry entry{&internal::MODULE_TOKEN, callback};
+    if (std::ranges::find(entries, entry) != entries.end()) return false;
+    entries.push_back(entry);
+    return true;
+  }
+
+  bool Unregister(Callback callback) {
+    return std::erase(entries, Entry{&internal::MODULE_TOKEN, callback}) != 0u;
+  }
+
+  void WithdrawModule() {
+    const void* const owner = &internal::MODULE_TOKEN;
+    std::erase_if(entries, [owner](const Entry& entry) { return entry.first == owner; });
+  }
+
+  [[nodiscard]] bool empty() const { return entries.empty(); }
+
+  [[nodiscard]] auto Callbacks() const {
+    return std::views::values(entries);
+  }
+
+ private:
+  using Entry = std::pair<const void*, Callback>;
+  vector<Entry> entries;
+};
 
 template <typename Data>
 class Shared {

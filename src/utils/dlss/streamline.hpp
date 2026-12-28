@@ -39,7 +39,6 @@
 #include "../log.hpp"
 #include "../platform.hpp"
 #include "../resource.hpp"
-#include "./streamline_callback_registry.hpp"
 #include "./streamline_constants.hpp"
 #include "./streamline_evaluation.hpp"
 #include "./streamline_outer_swapchain.hpp"
@@ -1646,26 +1645,26 @@ namespace internal {
 
 struct __declspec(uuid("5ab6612c-46b2-4be9-b96b-f8ccc9aabb17")) SharedData {
   std::atomic<InterposerApi> interposer_api = InterposerApi::UNKNOWN;
-  CallbackRegistry<swapchain::PresentCallback> swapchain_present_callbacks;
-  CallbackRegistry<SwapchainGetBufferCallback> swapchain_get_buffer_callbacks;
-  CallbackRegistry<SwapchainGetBufferOverrideCallback> swapchain_get_buffer_override_callbacks;
-  CallbackRegistry<swapchain::BeforeResizeCallback> swapchain_before_resize_callbacks;
+  cross_addon::CallbackRegistry<swapchain::PresentCallback> swapchain_present_callbacks;
+  cross_addon::CallbackRegistry<SwapchainGetBufferCallback> swapchain_get_buffer_callbacks;
+  cross_addon::CallbackRegistry<SwapchainGetBufferOverrideCallback> swapchain_get_buffer_override_callbacks;
+  cross_addon::CallbackRegistry<swapchain::BeforeResizeCallback> swapchain_before_resize_callbacks;
   cross_addon::vector<const Config*> requested_configs;
   swapchain::InfrastructureState infrastructure_state;
-  CallbackRegistry<SwapchainCreateFormatCallback> swapchain_create_format_callbacks;
+  cross_addon::CallbackRegistry<SwapchainCreateFormatCallback> swapchain_create_format_callbacks;
   swapchain::SwapchainPairs swapchain_pairs;
   swapchain::VulkanSwapchainPairs vulkan_swapchain_pairs;
   cross_addon::vector<bool (*)(bool)> swapchain_owner_refresh_callbacks;
-  CallbackRegistry<ResourceTagReplacementCallback> resource_tag_replacement_callbacks;
-  CallbackRegistry<ResourceTagObservationCallback> resource_tag_observation_callbacks;
-  CallbackRegistry<ResourceTagMutationCallback> resource_tag_mutation_callbacks;
-  CallbackRegistry<FeatureEvaluationStartedCallback> feature_evaluation_started_callbacks;
-  CallbackRegistry<FeatureEvaluationCompletedCallback> feature_evaluation_completed_callbacks;
-  CallbackRegistry<ConstantsObservationCallback> constants_observation_callbacks;
+  cross_addon::CallbackRegistry<ResourceTagReplacementCallback> resource_tag_replacement_callbacks;
+  cross_addon::CallbackRegistry<ResourceTagObservationCallback> resource_tag_observation_callbacks;
+  cross_addon::CallbackRegistry<ResourceTagMutationCallback> resource_tag_mutation_callbacks;
+  cross_addon::CallbackRegistry<FeatureEvaluationStartedCallback> feature_evaluation_started_callbacks;
+  cross_addon::CallbackRegistry<FeatureEvaluationCompletedCallback> feature_evaluation_completed_callbacks;
+  cross_addon::CallbackRegistry<ConstantsObservationCallback> constants_observation_callbacks;
   swapchain::OuterSwapchainDispatch outer_swapchain_dispatch;
   cross_addon::parallel_flat_hash_map<IDXGISwapChain*, swapchain::NativePresentAssociation, std::shared_mutex>
       native_present_associations;
-  CallbackRegistry<swapchain::GameFacingPresentCallback> game_facing_present_callbacks;
+  cross_addon::CallbackRegistry<swapchain::GameFacingPresentCallback> game_facing_present_callbacks;
 };
 
 static cross_addon::Shared<SharedData> shared;

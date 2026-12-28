@@ -50,7 +50,6 @@
 #include "../platform.hpp"
 #include "../resource.hpp"
 #include "./streamline_buffer_types.hpp"
-#include "./streamline_callback_registry.hpp"
 #include "./streamline_constants.hpp"
 #include "./streamline_evaluation.hpp"
 #include "./streamline_resource_tag_replacement.hpp"
@@ -79,12 +78,12 @@ using DLSSGSetOptionsResultCallback = void (*)(const sl::ViewportHandle& viewpor
 static DLSSGSetOptionsOverrideCallback override_dlssg_set_options = nullptr;
 static DLSSGSetOptionsResultCallback observe_dlssg_set_options_result = nullptr;
 struct __declspec(uuid("35ccb8d2-2f5b-4ae4-9640-ba4750db4e4b")) DLSSGCallbackSharedData {
-  CallbackRegistry<DLSSGSetOptionsResultCallback> result_callbacks;
+  cross_addon::CallbackRegistry<DLSSGSetOptionsResultCallback> result_callbacks;
 };
 static cross_addon::Shared<DLSSGCallbackSharedData> dlssg_callback_shared;
 using MarkerObserverCallback = void (*)(sl::PCLMarker, const sl::FrameToken&, sl::Result);
 struct __declspec(uuid("4dc5fa1f-f938-4fd3-8a1d-6e1d08f86c21")) MarkerCallbackSharedData {
-  CallbackRegistry<MarkerObserverCallback> callbacks;
+  cross_addon::CallbackRegistry<MarkerObserverCallback> callbacks;
 };
 static cross_addon::Shared<MarkerCallbackSharedData> marker_callback_shared;
 enum class ResourceTagAction : std::uint8_t {
@@ -122,7 +121,7 @@ using ResourceTagOverrideCallback = ResourceTagAction (*)(const sl::ViewportHand
                                                           ResourceTagReplacement* replacement);
 static ResourceTagOverrideCallback override_tag = nullptr;
 struct __declspec(uuid("a7e3d4c1-2b89-4f56-9a14-6c8f3e2d5b71")) ResourceTagOverrideCallbackSharedData {
-  CallbackRegistry<ResourceTagOverrideCallback> callbacks;
+  cross_addon::CallbackRegistry<ResourceTagOverrideCallback> callbacks;
 };
 static cross_addon::Shared<ResourceTagOverrideCallbackSharedData> resource_tag_override_callback_shared;
 // Invoked once per tagging call, before resource overrides or observers. A
@@ -145,11 +144,11 @@ using FeatureEvaluationObserverCallback = void (*)(sl::Feature feature, const sl
                                                    sl::CommandBuffer* evaluation_command_buffer, sl::Result result);
 using FeatureEvaluatedCallback = void (*)(sl::Feature feature, uint32_t frame_index, sl::Result result);
 struct __declspec(uuid("18d1b68d-a6a8-4fbc-86f7-80c0cc1aa857")) EvaluationCallbackSharedData {
-  CallbackRegistry<FeatureEvaluatedCallback> evaluated_callbacks;
-  CallbackRegistry<ResourceTagsObserverCallback> resource_tags_callbacks;
-  CallbackRegistry<ConstantsObserverCallback> constants_callbacks;
-  CallbackRegistry<FeatureEvaluationPrepareCallback> prepare_callbacks;
-  CallbackRegistry<FeatureEvaluationObserverCallback> observer_callbacks;
+  cross_addon::CallbackRegistry<FeatureEvaluatedCallback> evaluated_callbacks;
+  cross_addon::CallbackRegistry<ResourceTagsObserverCallback> resource_tags_callbacks;
+  cross_addon::CallbackRegistry<ConstantsObserverCallback> constants_callbacks;
+  cross_addon::CallbackRegistry<FeatureEvaluationPrepareCallback> prepare_callbacks;
+  cross_addon::CallbackRegistry<FeatureEvaluationObserverCallback> observer_callbacks;
 };
 static cross_addon::Shared<EvaluationCallbackSharedData> evaluation_callback_shared;
 
@@ -158,7 +157,7 @@ static cross_addon::Shared<EvaluationCallbackSharedData> evaluation_callback_sha
 using TagSubmissionCallback = void (*)(const sl::ViewportHandle&, uint32_t,
                                        const sl::ResourceTag*, uint32_t, sl::CommandBuffer*);
 struct __declspec(uuid("32f6202d-7f3f-4566-8a1e-6194abd9b8e3")) TagSubmissionSharedData {
-  CallbackRegistry<TagSubmissionCallback> callbacks;
+  cross_addon::CallbackRegistry<TagSubmissionCallback> callbacks;
 };
 static cross_addon::Shared<TagSubmissionSharedData> tag_submission_shared;
 
@@ -177,7 +176,7 @@ static cross_addon::Shared<FeatureFunctionSharedData> feature_function_shared;
 using DLSSGGetStateResultCallback = void (*)(const sl::ViewportHandle&, const sl::DLSSGState&,
                                              const sl::DLSSGOptions*, sl::Result);
 struct __declspec(uuid("4ea1185e-86c8-4121-9648-9d849fd01973")) DLSSGStateCallbackSharedData {
-  CallbackRegistry<DLSSGGetStateResultCallback> callbacks;
+  cross_addon::CallbackRegistry<DLSSGGetStateResultCallback> callbacks;
 };
 static cross_addon::Shared<DLSSGStateCallbackSharedData> dlssg_state_callback_shared;
 
@@ -290,12 +289,12 @@ static auto GetSlotCallbacks(Callback* CallbackSlots::* member) {
 }
 
 template <typename Callback>
-static void RegisterCallback(CallbackRegistry<Callback>* callbacks, Callback callback) {
+static void RegisterCallback(cross_addon::CallbackRegistry<Callback>* callbacks, Callback callback) {
   if (callbacks->Register(callback)) NotifyCallbackDemandChanged();
 }
 
 template <typename Callback>
-static void UnregisterCallback(CallbackRegistry<Callback>* callbacks, Callback callback) {
+static void UnregisterCallback(cross_addon::CallbackRegistry<Callback>* callbacks, Callback callback) {
   if (callbacks->Unregister(callback)) NotifyCallbackDemandChanged();
 }
 
