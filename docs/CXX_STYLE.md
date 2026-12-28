@@ -127,6 +127,10 @@ and keep evidence in a repository Markdown review record:
   Use explicit `if`/`else` when preferred and fallback branches do different
   work, initializer statements in `if`/`switch`/range-for, and named
   intermediates when nested calls obscure execution order.
+- Do not compute values before the conditional that guards their use (defer
+  queries, lookups, and derived predicates inside the branch or short-circuit
+  expression). The only exception is an intentionally targeted hot path tuned
+  for CPU cache or branchless execution (comment why).
 - Construct values directly at call/return sites unless mutated, reused, or
   materially clarifying.
 
