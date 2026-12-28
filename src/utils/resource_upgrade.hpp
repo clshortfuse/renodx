@@ -400,6 +400,27 @@ inline reshade::api::resource CloneResource(
     std::stringstream s;
     s << "utils::resource::cloning::CloneResource(Failed to clone: ";
     s << PRINT_PTR(resource.handle);
+    s << ", api: " << resource_info->device->get_api();
+    s << ", type: " << resource_info->desc.type;
+    if (new_desc.type != resource_info->desc.type) {
+      s << " => " << new_desc.type;
+    }
+    s << ", flags: 0x" << std::hex << static_cast<uint32_t>(resource_info->desc.flags) << std::dec;
+    s << ", heap: " << std::hex << static_cast<uint32_t>(resource_info->desc.heap)
+      << " => " << static_cast<uint32_t>(new_desc.heap) << std::dec;
+    s << ", usage: 0x" << std::hex << static_cast<uint32_t>(resource_info->desc.usage)
+      << " => 0x" << static_cast<uint32_t>(new_desc.usage) << std::dec;
+    if (is_buffer) {
+      s << ", size: " << resource_info->desc.buffer.size << " => " << new_desc.buffer.size;
+    } else {
+      s << ", format: " << resource_info->desc.texture.format << " => " << new_desc.texture.format;
+      s << ", dimensions: " << resource_info->desc.texture.width
+        << "x" << resource_info->desc.texture.height
+        << "x" << resource_info->desc.texture.depth_or_layers;
+      s << ", levels: " << resource_info->desc.texture.levels;
+      s << ", samples: " << resource_info->desc.texture.samples;
+    }
+    s << ", initial_state: " << resource_info->initial_state;
     s << ")";
     reshade::log::message(reshade::log::level::error, s.str().c_str());
     return {0u};
@@ -1035,6 +1056,12 @@ inline CloneUpgradeTargetMatch FindCloneUpgradeTarget(
     const reshade::api::resource_desc& desc,
     const reshade::api::resource_usage initial_state) {
   CloneUpgradeTargetMatch match = {.all_completed = true};
+  constexpr auto shared_flags = reshade::api::resource_flags::shared
+                                | reshade::api::resource_flags::shared_nt_handle;
+  if (renodx::utils::bitwise::HasAnyFlag(desc.flags, shared_flags)) {
+    match.all_completed = false;
+    return match;
+  }
   auto& upgrade_infos = data->upgrade_infos;
   auto& upgrade_counts = data->upgrade_counts;
   auto& upgrade_completed = data->upgrade_completed;
