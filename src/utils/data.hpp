@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <shared_mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -18,6 +19,28 @@
 #include <include/reshade.hpp>
 
 #include "./platform.hpp"
+
+namespace gtl {
+
+template <>
+class LockableImpl<renodx::utils::platform::SharedMutex> : public renodx::utils::platform::SharedMutex {
+ public:
+  using mutex_type = renodx::utils::platform::SharedMutex;
+  using Base = LockableBaseImpl<mutex_type>;
+  using SharedLock = typename Base::ReadLock;
+  using ReadWriteLock = typename Base::ReadWriteLock;
+  using UniqueLock = typename Base::WriteLock;
+  using SharedLocks = typename Base::ReadLocks;
+  using UniqueLocks = typename Base::WriteLocks;
+};
+
+static_assert(std::is_same_v<
+              LockableImpl<renodx::utils::platform::SharedMutex>::SharedLock,
+              LockableBaseImpl<renodx::utils::platform::SharedMutex>::ReadLock>);
+static_assert(sizeof(LockableImpl<renodx::utils::platform::SharedMutex>)
+              == sizeof(renodx::utils::platform::SharedMutex));
+
+}  // namespace gtl
 
 namespace renodx::utils::data {
 
