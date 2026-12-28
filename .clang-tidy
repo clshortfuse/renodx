@@ -8,6 +8,7 @@ Checks:
   - misc-*
   - modernize-*
   - performance-*
+  - -performance-no-int-to-ptr
   - portability-*
   - readability-*
   - -llvm-header-guard
@@ -25,7 +26,6 @@ CheckOptions:
   readability-identifier-naming.ClassCase: CamelCase
   readability-identifier-naming.ClassConstantCase: UPPER_CASE
   readability-identifier-naming.ClassMemberCase: lower_case
-  readability-identifier-naming.ClassMemberSuffix: _
   readability-identifier-naming.ClassMethodCase: CamelCase
   readability-identifier-naming.ConstantCase: UPPER_CASE
   readability-identifier-naming.ConstantMemberCase: UPPER_CASE
@@ -39,6 +39,9 @@ CheckOptions:
   readability-identifier-naming.MemberCase: lower_case
   readability-identifier-naming.NamespaceCase: lower_case
   readability-identifier-naming.ParameterCase: lower_case
+  readability-identifier-naming.PrivateMemberCase: lower_case
+  readability-identifier-naming.ProtectedMemberCase: lower_case
+  readability-identifier-naming.PublicMemberCase: lower_case
   readability-identifier-naming.StaticConstantCase: UPPER_CASE
   readability-identifier-naming.StructCase: CamelCase
   readability-identifier-naming.VariableCase: lower_case
