@@ -2579,42 +2579,70 @@ inline void OnDestroyResourceViewInfo(utils::resource::ResourceViewInfo* resourc
 }
 
 inline void OnAfterDestroy() {
-  std::vector<uint64_t> resource_view_clone_states;
-  std::set<PendingResourceDestroyKey> resource_destroys;
-  std::set<PendingResourceViewDestroyKey> resource_view_destroys;
-  resource_view_clone_states.swap(pending_resource_view_clone_states);
-  for (const auto view : resource_view_clone_states) {
-    utils::resource::UpdateResourceViewInfo({view}, [](auto* info) {
-      ReleaseResourceViewClone(info);
-    });
+  static thread_local bool draining = false;
+  if (draining) return;
+  if (pending_resource_view_clone_states.empty()
+      && pending_resource_view_destroys.empty()
+      && pending_resource_destroys.empty()) {
+    return;
   }
-  resource_destroys.swap(pending_resource_destroys);
-  resource_view_destroys.swap(pending_resource_view_destroys);
 
-  for (const auto& value : resource_view_destroys) {
-    auto* device = value.device;
-    const auto view = value.view;
-    if (device == nullptr || view.handle == 0u) continue;
-    const bool can_destroy_device_resources = CanDestroyResourcesForDevice(device);
+  draining = true;
 
-    const auto result = utils::resource::TransitionResourceViewToDestroyed(device, view);
-    if ((result == utils::resource::DestroyTrackingResult::UNTRACKED ||
-         result == utils::resource::DestroyTrackingResult::DESTROYED) && can_destroy_device_resources) {
-      device->destroy_resource_view(view);
+  static thread_local std::vector<uint64_t> resource_view_clone_states;
+  static thread_local std::set<PendingResourceViewDestroyKey> resource_view_destroys;
+  static thread_local std::set<PendingResourceDestroyKey> resource_destroys;
+
+  while (!pending_resource_view_clone_states.empty()
+         || !pending_resource_view_destroys.empty()
+         || !pending_resource_destroys.empty()) {
+    if (!pending_resource_view_clone_states.empty()) {
+      resource_view_clone_states.swap(pending_resource_view_clone_states);
+      for (const auto view : resource_view_clone_states) {
+        utils::resource::UpdateResourceViewInfo({view}, [](auto* info) {
+          ReleaseResourceViewClone(info);
+        });
+      }
+      resource_view_clone_states.clear();
+    }
+
+    if (!pending_resource_view_destroys.empty()) {
+      resource_view_destroys.swap(pending_resource_view_destroys);
+      for (const auto& value : resource_view_destroys) {
+        auto* device = value.device;
+        const auto view = value.view;
+        if (device == nullptr || view.handle == 0u) continue;
+        const auto result = utils::resource::TransitionResourceViewToDestroyed(device, view);
+        if ((result == utils::resource::DestroyTrackingResult::UNTRACKED
+             || result == utils::resource::DestroyTrackingResult::DESTROYED)
+            && CanDestroyResourcesForDevice(device)) {
+          device->destroy_resource_view(view);
+        }
+      }
+      resource_view_destroys.clear();
+    }
+
+    if (!pending_resource_view_clone_states.empty() || !pending_resource_view_destroys.empty()) {
+      continue;
+    }
+
+    if (!pending_resource_destroys.empty()) {
+      resource_destroys.swap(pending_resource_destroys);
+      for (const auto& value : resource_destroys) {
+        auto* device = value.device;
+        const auto resource = value.resource;
+        if (device == nullptr || resource.handle == 0u) continue;
+        const auto result = utils::resource::TransitionResourceToDestroyed(device, resource);
+        if ((result == utils::resource::DestroyTrackingResult::UNTRACKED
+             || result == utils::resource::DestroyTrackingResult::DESTROYED)
+            && CanDestroyResourcesForDevice(device)) {
+          device->destroy_resource(resource);
+        }
+      }
+      resource_destroys.clear();
     }
   }
-  for (const auto& value : resource_destroys) {
-    auto* device = value.device;
-    const auto resource = value.resource;
-    if (device == nullptr || resource.handle == 0u) continue;
-    const bool can_destroy_device_resources = CanDestroyResourcesForDevice(device);
-
-    const auto result = utils::resource::TransitionResourceToDestroyed(device, resource);
-    if ((result == utils::resource::DestroyTrackingResult::UNTRACKED ||
-         result == utils::resource::DestroyTrackingResult::DESTROYED) && can_destroy_device_resources) {
-      device->destroy_resource(resource);
-    }
-  }
+  draining = false;
 }
 
 // Disable redirection without releasing clone allocations or policy associations.
