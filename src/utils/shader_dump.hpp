@@ -15,9 +15,9 @@
 #include <span>
 #include <sstream>
 #include <string>
-#include <unordered_set>
 #include <utility>
 
+#include <gtl/phmap.hpp>
 #include <include/reshade.hpp>
 
 #include "./cross_addon.hpp"
@@ -76,7 +76,7 @@ static void CheckShadersOnDisk(const reshade::api::device_api device_api = resha
   if (!std::filesystem::exists(dump_path)) return;
   dump_path /= "dump";
   if (!std::filesystem::exists(dump_path)) return;
-  std::unordered_set<uint32_t> shader_hashes_found = {};
+  gtl::flat_hash_set<uint32_t> shader_hashes_found = {};
 
   auto extension = GetFileExtensionFromDeviceApi(device_api);
   for (const auto& entry : std::filesystem::directory_iterator(dump_path)) {

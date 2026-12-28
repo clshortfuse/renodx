@@ -29,10 +29,10 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include <gtl/phmap.hpp>
 #include <include/reshade.hpp>
 
 #include "../utils/bitwise.hpp"
@@ -281,8 +281,8 @@ static bool prevent_multiple_flip_swapchains_per_window = true;
 static bool& bypass_dummy_windows = utils::swapchain::bypass_dummy_windows;
 [[deprecated("Use use_auto_cloning instead")]]
 static bool& use_auto_upgrade = utils::resource::upgrade::use_auto_cloning;
-static std::unordered_set<std::string>& ignored_window_class_names = utils::swapchain::ignored_window_class_names;
-static std::unordered_set<reshade::api::device_api>& ignored_device_apis = utils::swapchain::ignored_device_apis;
+static gtl::flat_hash_set<std::string>& ignored_window_class_names = utils::swapchain::ignored_window_class_names;
+static gtl::flat_hash_set<reshade::api::device_api>& ignored_device_apis = utils::swapchain::ignored_device_apis;
 static reshade::api::format swap_chain_proxy_format = reshade::api::format::r16g16b16a16_float;
 static std::span<const std::uint8_t> swap_chain_proxy_vertex_shader = {};
 static std::span<const std::uint8_t> swap_chain_proxy_pixel_shader = {};
@@ -301,8 +301,8 @@ static thread_local std::optional<reshade::api::resource> local_original_resourc
 static thread_local std::optional<reshade::api::resource_desc> local_original_resource_desc;
 static thread_local std::optional<reshade::api::resource_view_desc> local_original_resource_view_desc;
 static thread_local bool local_swapchain_resize = false;
-static utils::data::ParallelNodeHashMap<HWND, std::unordered_set<reshade::api::swapchain*>, std::shared_mutex> flip_swapchains_by_window;
-static utils::data::ParallelNodeHashMap<HWND, std::unordered_set<reshade::api::swapchain*>, std::shared_mutex> hooked_swapchains_by_window;
+static utils::data::ParallelNodeHashMap<HWND, gtl::flat_hash_set<reshade::api::swapchain*>, std::shared_mutex> flip_swapchains_by_window;
+static utils::data::ParallelNodeHashMap<HWND, gtl::flat_hash_set<reshade::api::swapchain*>, std::shared_mutex> hooked_swapchains_by_window;
 
 static DXGI_FORMAT OnStreamlineCreateSwapchainFormat(DXGI_FORMAT format) {
   if (enable_upgrade && target_format == reshade::api::format::r10g10b10a2_unorm) {
@@ -1119,7 +1119,7 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
     flip_swapchains_by_window.lazy_emplace_l(
         hwnd,
         [&](auto& entry) { entry.second.insert(swapchain); },
-        [&](const auto& ctor) { ctor(hwnd, std::unordered_set<reshade::api::swapchain*>{swapchain}); });
+        [&](const auto& ctor) { ctor(hwnd, gtl::flat_hash_set<reshade::api::swapchain*>{swapchain}); });
   }
 
   if (utils::device_proxy::IsProxyDevice(device)) {
@@ -1187,7 +1187,7 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
       if (hook_window && hwnd != nullptr && utils::windowing::HookSwapchainWindowProc(hwnd, OnSwapchainWindowMessage, nullptr)) {
         hooked_swapchains_by_window.lazy_emplace_l(
             hwnd, [&](auto& entry) { entry.second.insert(swapchain); },
-            [&](const auto& ctor) { ctor(hwnd, std::unordered_set<reshade::api::swapchain*>{swapchain}); });
+            [&](const auto& ctor) { ctor(hwnd, gtl::flat_hash_set<reshade::api::swapchain*>{swapchain}); });
       }
     }
     data->primary_swapchain_resource_desc = primary_swapchain_resource_desc;

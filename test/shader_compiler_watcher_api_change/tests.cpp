@@ -7,6 +7,7 @@ inline std::ostream& operator<<(std::ostream& stream, D3D_INCLUDE_TYPE type) {
   return stream << static_cast<int>(type);
 }
 
+#include <gtl/phmap.hpp>
 #include "src/utils/shader_compiler_watcher.hpp"
 
 extern "C" __declspec(dllexport) bool ReShadeRegisterAddon([[maybe_unused]] void* module, [[maybe_unused]] uint32_t api_version) {
@@ -41,22 +42,22 @@ int main() {
     file << "test bytecode";
   }
   watcher::SetLivePath(directory.string());
-  watcher::SetShaderHashFilter(std::unordered_set<uint32_t>{});
+  watcher::SetShaderHashFilter(gtl::flat_hash_set<uint32_t>{});
   watcher::CompileSync();
   passed = passed && watcher::GetCompiledShaders().empty();
-  watcher::SetShaderHashFilter(std::unordered_set<uint32_t>{1u});
+  watcher::SetShaderHashFilter(gtl::flat_hash_set<uint32_t>{1u});
   watcher::CompileSync();
   auto shaders = watcher::GetCompiledShaders();
   passed = passed && shaders.size() == 1u && shaders.contains(1u);
   // Excluded files must not enter dependency tracking, even when discovered on disk.
   passed = passed && !watcher::internal::build_metadata_cache.contains(2u);
   watcher::internal::shared_compile_pending.store(false);
-  watcher::SetShaderHashFilter(std::unordered_set<uint32_t>{1u});
+  watcher::SetShaderHashFilter(gtl::flat_hash_set<uint32_t>{1u});
   passed = passed && !watcher::internal::shared_compile_pending.load();
   watcher::SetShaderHashFilter(std::nullopt);
   watcher::CompileSync();
   passed = passed && watcher::GetCompiledShaders().size() == 2u;
-  watcher::SetShaderHashFilter(std::unordered_set<uint32_t>{});
+  watcher::SetShaderHashFilter(gtl::flat_hash_set<uint32_t>{});
   watcher::CompileSync();
   passed = passed && watcher::GetCompiledShaders().size() == 2u;
   std::filesystem::remove_all(directory);

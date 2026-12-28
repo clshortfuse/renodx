@@ -7,6 +7,7 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <gtl/phmap.hpp>
 #include <include/reshade.hpp>
 
 #include <Windows.h>
@@ -20,7 +21,6 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <variant>
 #include <vector>
 #include "./format.hpp"
@@ -150,7 +150,7 @@ static std::vector<std::pair<std::string, std::string>> shared_shader_defines;
 static std::size_t shared_shader_defines_revision = 0u;
 static std::string live_path;
 static std::filesystem::path watched_directory;
-static std::optional<std::unordered_set<uint32_t>> shader_hash_filter;
+static std::optional<gtl::flat_hash_set<uint32_t>> shader_hash_filter;
 
 static CompileRequestId QueueCompile() {
   const auto request_id = []() {
@@ -496,7 +496,7 @@ static bool CompileCustomShaders() {
     std::filesystem::path directory;
     std::vector<std::pair<std::string, std::string>> shader_defines;
     std::size_t shader_defines_revision = 0u;
-    std::optional<std::unordered_set<uint32_t>> shader_hash_filter = std::nullopt;
+    std::optional<gtl::flat_hash_set<uint32_t>> shader_hash_filter = std::nullopt;
   };
   const auto config = []() {
     const std::shared_lock state_lock(mutex);
@@ -520,7 +520,7 @@ static bool CompileCustomShaders() {
   reshade::log::message(
       reshade::log::level::debug,
       std::format("loadCustomShaders(Scanning directory: {})", config.directory.string()).c_str());
-  std::unordered_set<uint32_t> shader_hashes_processed = {};
+  gtl::flat_hash_set<uint32_t> shader_hashes_processed = {};
   std::vector<PendingShaderCompile> pending_compiles = {};
   bool has_updates = false;
 
@@ -1097,7 +1097,7 @@ static bool HasChanged() {
 }
 
 // nullopt includes all files; an empty set includes none. Existing cached replacements are retained.
-static void SetShaderHashFilter(const std::optional<std::unordered_set<uint32_t>>& shader_hashes) {
+static void SetShaderHashFilter(const std::optional<gtl::flat_hash_set<uint32_t>>& shader_hashes) {
   {
     const std::scoped_lock lock(internal::mutex);
     if (internal::shader_hash_filter == shader_hashes) return;

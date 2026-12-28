@@ -25,10 +25,10 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include <gtl/phmap.hpp>
 #include <include/reshade.hpp>
 
 #include "../utils/bitwise.hpp"
@@ -167,8 +167,8 @@ static reshade::api::swapchain* proxy_swapchain_reshade = nullptr;
 static void* swap_chain_device_proxy = nullptr;
 static bool bypass_dummy_windows = true;
 static bool use_auto_upgrade = false;
-static std::unordered_set<std::string> ignored_window_class_names = {};
-static std::unordered_set<reshade::api::device_api> ignored_device_apis = {};
+static gtl::flat_hash_set<std::string> ignored_window_class_names = {};
+static gtl::flat_hash_set<reshade::api::device_api> ignored_device_apis = {};
 static reshade::api::format swap_chain_proxy_format = reshade::api::format::r16g16b16a16_float;
 static std::span<const std::uint8_t> swap_chain_proxy_vertex_shader = {};
 static std::span<const std::uint8_t> swap_chain_proxy_pixel_shader = {};
@@ -3310,7 +3310,7 @@ inline void OnBarrier(
     const reshade::api::resource_usage* new_states) {
   if (count == 0u) return;
 
-  std::unordered_set<uint64_t> checked_resources;
+  gtl::flat_hash_set<uint64_t> checked_resources;
   std::vector<std::pair<int, utils::resource::ResourceInfo*>> infos;
 
   for (uint32_t i = 0; i < count; ++i) {

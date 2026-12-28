@@ -322,7 +322,7 @@ struct ResourceInfo {
   ResourceUpgradeInfo* clone_target = nullptr;
   ResourceUpgradeInfo* upgrade_target = nullptr;
   reshade::api::resource_usage initial_state = reshade::api::resource_usage::undefined;
-  cross_addon::unordered_set<uint64_t> resource_view_handles;
+  cross_addon::flat_hash_set<uint64_t> resource_view_handles;
   float resource_tag = -1;
   reshade::api::resource_view swap_chain_proxy_clone_srv = {0u};
   reshade::api::resource_view swap_chain_proxy_rtv = {0u};
@@ -370,7 +370,7 @@ using CallbackList = cross_addon::vector<TypedCallback<T>>;
 using VoidCallback = void (*)();
 using VoidCallbackList = cross_addon::vector<VoidCallback>;
 
-struct __declspec(uuid("9628c493-64cd-4073-92d5-a345da6accf7")) SharedData {
+struct __declspec(uuid("e7b4c912-3f68-4a5d-8e21-9c0b6f4a1d83")) SharedData {
   ResourceInfoMap resource_infos;
   ResourceViewInfoMap resource_view_infos;
 

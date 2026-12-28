@@ -58,6 +58,13 @@ using unordered_set = std::unordered_set<
     Equal,
     platform::ProcessAllocator<Key>>;
 
+template <typename Key, typename Hash = gtl::Hash<Key>, typename Equal = gtl::EqualTo<Key>>
+using flat_hash_set = gtl::flat_hash_set<
+    Key,
+    Hash,
+    Equal,
+    platform::ProcessAllocator<Key>>;
+
 template <typename Key, typename Value, typename Mutex = gtl::NullMutex>
 using parallel_node_hash_map = gtl::parallel_node_hash_map<
     Key,

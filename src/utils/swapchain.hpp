@@ -22,8 +22,8 @@
 #include <ranges>
 #include <sstream>
 #include <string>
-#include <unordered_set>
 
+#include <gtl/phmap.hpp>
 #include <include/reshade.hpp>
 
 #include "./cross_addon.hpp"
@@ -38,13 +38,13 @@
 namespace renodx::utils::swapchain {
 
 static float fps_limit = 0.f;
-static std::unordered_set<std::string> ignored_window_class_names = {};
-static std::unordered_set<reshade::api::device_api> ignored_device_apis = {};
+static gtl::flat_hash_set<std::string> ignored_window_class_names = {};
+static gtl::flat_hash_set<reshade::api::device_api> ignored_device_apis = {};
 static bool bypass_dummy_windows = true;
 
-struct __declspec(uuid("a3f82c1d-5b94-4e67-8a12-7c0e3d9b54f1")) DeviceData {
+struct __declspec(uuid("d8a4e219-6c53-4b81-9f27-4e1a8d3c6b90")) DeviceData {
   std::shared_mutex mutex;
-  std::unordered_set<reshade::api::effect_runtime*> effect_runtimes;
+  cross_addon::flat_hash_set<reshade::api::effect_runtime*> effect_runtimes;
   reshade::api::swapchain* primary_swapchain = nullptr;
   reshade::api::resource_desc back_buffer_desc;
   reshade::api::color_space current_color_space = reshade::api::color_space::unknown;
@@ -492,7 +492,7 @@ static bool ChangeColorSpace(reshade::api::swapchain* swapchain, reshade::api::c
 
   auto* device = swapchain->get_device();
 
-  std::unordered_set<reshade::api::effect_runtime*> runtimes;
+  cross_addon::flat_hash_set<reshade::api::effect_runtime*> runtimes;
   auto* data = renodx::utils::data::Get<DeviceData>(device);
 
   if (data != nullptr) {
@@ -611,10 +611,10 @@ static void ResizeBuffer(
 namespace internal {
 static bool attached = false;
 
-struct __declspec(uuid("6d4c9a12-7e31-4b88-a52f-91c0d4e8b73a")) SharedData {
+struct __declspec(uuid("b3e5d7a1-84c2-4f90-9d16-2a7c8e51f409")) SharedData {
   std::shared_mutex mutex;
-  cross_addon::unordered_set<cross_addon::string> ignored_window_class_names;
-  cross_addon::unordered_set<reshade::api::device_api> ignored_device_apis;
+  cross_addon::flat_hash_set<cross_addon::string> ignored_window_class_names;
+  cross_addon::flat_hash_set<reshade::api::device_api> ignored_device_apis;
   bool bypass_dummy_windows = true;
 };
 

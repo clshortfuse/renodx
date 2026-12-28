@@ -22,9 +22,9 @@
 #include <span>
 #include <sstream>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
+#include <gtl/phmap.hpp>
 #include <include/reshade.hpp>
 
 #include "./bitwise.hpp"
@@ -92,11 +92,11 @@ static void AddShaderReplacement(
 
 using DeviceShaderKey = std::pair<reshade::api::device*, uint32_t>;
 using ShaderBytecodeMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, std::span<const uint8_t>, platform::SharedMutex>;
-using ShaderPipelineHandleSet = cross_addon::unordered_set<uint64_t>;
+using ShaderPipelineHandleSet = cross_addon::flat_hash_set<uint64_t>;
 using ShaderPipelineHandlesMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, ShaderPipelineHandleSet, platform::SharedMutex>;
 
 namespace internal {
-struct __declspec(uuid("c20aaba7-f060-4dcc-950d-ed31105bdcd1")) SharedData {
+struct __declspec(uuid("4a8f1c7e-92d3-4b65-a108-7e3d5c92b41f")) SharedData {
   ShaderBytecodeMap compile_time_replacements;
   ShaderBytecodeMap runtime_replacements;
   bool use_replace_on_create = true;
@@ -601,7 +601,7 @@ static void UpdateReplacements(
     const std::unordered_map<uint32_t, std::span<const uint8_t>> replacements,
     bool compile_time = true,
     bool initial_runtime = true,
-    const std::unordered_set<reshade::api::device_api>& devices = {}) {
+    const gtl::flat_hash_set<reshade::api::device_api>& devices = {}) {
   if (!compile_time && !initial_runtime) return;
 
   auto update = [&](auto& compile_list, auto& runtime_list) {
@@ -673,7 +673,7 @@ static void AddRuntimeReplacement(
   }
 }
 
-static void RemoveRuntimeReplacements(reshade::api::device* device, const std::unordered_set<uint32_t>& filter = {}) {
+static void RemoveRuntimeReplacements(reshade::api::device* device, const gtl::flat_hash_set<uint32_t>& filter = {}) {
   std::vector<uint32_t> hashes_to_remove;
   std::vector<reshade::api::pipeline> replacements_to_destroy;
   ForEachRuntimeReplacement(device, [&](uint32_t shader_hash, std::span<const uint8_t> bytecode) {
