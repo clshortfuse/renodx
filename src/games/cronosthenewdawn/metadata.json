@@ -2,7 +2,7 @@
   "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
   "id": "cronosthenewdawn",
   "title": "Cronos: The New Dawn",
-  "maintainers": ["Ersh"],
+  "maintainers": ["TheCloud"],
   "compatibility": "working",
   "urls": [{"kind": "nexus", "url": "https://www.nexusmods.com/cronosthenewdawn/mods/13"}],
   "deploy": {
