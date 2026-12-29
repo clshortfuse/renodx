@@ -12,7 +12,8 @@
 
 namespace {
 ShaderInjectData shader_injection = {
-    .hue_correction_mode = 0.f,
+    .prism_attenuation = 0.5f,
+    .prism_output_gamut = 2.f,
     .psycho_compression = 0.f,
     .psycho_cone_response = 1.f,
     .psycho_purity = 1.f,
@@ -20,10 +21,15 @@ ShaderInjectData shader_injection = {
     .psycho_gamut_mode = 1.f,
     .psycho_vanilla_midgray = 1.f,
     .psycho_vanilla_slope = 1.f,
+    .prism_input_gamut = 2.f,
 };
 
 bool IsPsychoEnabled() {
   return shader_injection.tone_map_type == DOOM_TM_PSYCHOV35;
+}
+
+bool IsPrismEnabled() {
+  return shader_injection.tone_map_type == DOOM_TM_PRISM;
 }
 
 #define OutputShaderEntry(value)                     \
@@ -71,17 +77,6 @@ renodx::utils::settings::Settings settings = renodx::templates::settings::JoinSe
                 .labels = {"Off (sRGB)", "2.2", "2.4"},
             },
         },
-        {
-            "SceneGradeHueShift",
-            {
-                .binding = &shader_injection.color_grade_hue_shift,
-                .default_value = 100.f,
-                .label = "SDR Hue Preservation",
-                .tooltip = "Preserves DOOM Eternal's vanilla SDR Hable hues in bright highlights (fire, lava, explosions).",
-                .is_enabled = []() { return shader_injection.tone_map_type != DOOM_TM_VANILLA && shader_injection.hue_correction_mode >= 0.5f; },
-                .is_visible = []() { return shader_injection.tone_map_type != DOOM_TM_VANILLA && shader_injection.hue_correction_mode >= 0.5f; },
-            },
-        },
         {"ColorGradeExposure", {.binding = &shader_injection.tone_map_exposure}},
         {"ColorGradeHighlights", {.binding = &shader_injection.tone_map_highlights}},
         {"ColorGradeShadows", {.binding = &shader_injection.tone_map_shadows}},
@@ -93,17 +88,40 @@ renodx::utils::settings::Settings settings = renodx::templates::settings::JoinSe
     }),
     {
         new renodx::utils::settings::Setting{
-            .key = "HighlightHueMode",
-            .binding = &shader_injection.hue_correction_mode,
-            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-            .default_value = 0.f,
-            .label = "Highlight Hue Mode",
+            .key = "PrismAttenuation",
+            .binding = &shader_injection.prism_attenuation,
+            .default_value = 50.f,
+            .label = "Prism Attenuation",
             .section = "Tone Mapping",
-            .tooltip = "Tonemap Extension extends the original tonemapper directly into HDR without forcing SDR hues.\n"
-                       "SDR Hue Correction aligns HDR highlights toward vanilla SDR Hable hues.",
-            .labels = {"Tonemap Extension", "SDR Hue Correction"},
-            .is_enabled = []() { return shader_injection.tone_map_type != DOOM_TM_VANILLA; },
-            .is_visible = []() { return shader_injection.tone_map_type != DOOM_TM_VANILLA; },
+            .tooltip = "Controls Prism v1.1.1 highlight blowout / primary inset attenuation (50% = Prism Default).",
+            .min = 0.f,
+            .max = 100.f,
+            .format = "%.0f%%",
+            .is_enabled = []() { return IsPrismEnabled(); },
+            .parse = [](float value) { return value * 0.01f; },
+            .is_visible = []() { return IsPrismEnabled(); },
+        },
+        new renodx::utils::settings::Setting{
+            .key = "PrismInputGamut",
+            .binding = &shader_injection.prism_input_gamut,
+            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+            .default_value = 2.f,
+            .label = "Prism Input Gamut",
+            .section = "Tone Mapping",
+            .labels = {"Off", "CIE Locus", "BT.709", "Display P3", "BT.2020"},
+            .is_enabled = []() { return IsPrismEnabled(); },
+            .is_visible = []() { return IsPrismEnabled(); },
+        },
+        new renodx::utils::settings::Setting{
+            .key = "PrismOutputGamut",
+            .binding = &shader_injection.prism_output_gamut,
+            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+            .default_value = 2.f,
+            .label = "Prism Output Gamut",
+            .section = "Tone Mapping",
+            .labels = {"Off", "BT.709", "Display P3", "BT.2020"},
+            .is_enabled = []() { return IsPrismEnabled(); },
+            .is_visible = []() { return IsPrismEnabled(); },
         },
         new renodx::utils::settings::Setting{
             .key = "PsychoVanillaMidgray",
@@ -235,8 +253,6 @@ void OnPresetOff() {
       {"ToneMapGameNits", 203.f},
       {"ToneMapUINits", 203.f},
       {"ToneMapGammaCorrection", 1.f},
-      {"HighlightHueMode", 0.f},
-      {"SceneGradeHueShift", 100.f},
       {"ColorGradeExposure", 1.f},
       {"ColorGradeHighlights", 50.f},
       {"ColorGradeShadows", 50.f},
@@ -245,6 +261,9 @@ void OnPresetOff() {
       {"ColorGradeHighlightSaturation", 50.f},
       {"ColorGradeBlowout", 0.f},
       {"ColorGradeFlare", 0.f},
+      {"PrismAttenuation", 50.f},
+      {"PrismInputGamut", 2.f},
+      {"PrismOutputGamut", 2.f},
       {"PsychoVanillaMidgray", 1.f},
       {"PsychoVanillaSlope", 1.f},
       {"PsychoCompression", 0.f},

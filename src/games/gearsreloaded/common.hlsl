@@ -158,15 +158,20 @@ float3 GearsReloadedToneMapPass(float3 untonemapped, float4 overlay,
     // Limit SDR matching to low luminance. The native HDR reference and
     // selected mapper keep their existing midtone and highlight behavior.
     // Alpha uses the native SDR address and sRGB encoding; RGB retains HDR PQ.
-    float sdr_luminance = renodx::color::srgb::Decode(max(GearsReloadedSampleStripLUT(grade_lut, lut_sampler,
-        pow(saturate(hable), 1.f / 2.2f), 32.f).a, 0.f));
-    float reference_level = max(sdr_luminance, max(hable.r, max(hable.g, hable.b)));
-    float weight = saturate(GEARSRELOADED_SDR_BLACK_MATCH)
-        * (1.f - smoothstep(0.01f, 0.05f, reference_level));
-    float3 graded_sdr_luminance = renodx::color::grade::config::ApplyUserColorGrading(
-        sdr_luminance.xxx, grade_config);
-    float mapped_luminance = max(renodx::color::y::from::BT709(mapped), 0.f);
-    mapped *= lerp(1.f, max(graded_sdr_luminance.x, 0.f) / max(mapped_luminance, 1.e-6f), weight);
+    // Guard against unpatched LUT shaders that leave alpha at 0.
+    float lut_alpha_white = grade_lut.SampleLevel(
+        lut_sampler, float2(1.f - 0.5f / 1024.f, 1.f - 0.5f / 32.f), 0).a;
+    if (lut_alpha_white > 0.01f) {
+      float sdr_luminance = renodx::color::srgb::Decode(max(GearsReloadedSampleStripLUT(grade_lut, lut_sampler,
+          pow(saturate(hable), 1.f / 2.2f), 32.f).a, 0.f));
+      float reference_level = max(sdr_luminance, max(hable.r, max(hable.g, hable.b)));
+      float weight = saturate(GEARSRELOADED_SDR_BLACK_MATCH)
+          * (1.f - smoothstep(0.01f, 0.05f, reference_level));
+      float3 graded_sdr_luminance = renodx::color::grade::config::ApplyUserColorGrading(
+          sdr_luminance.xxx, grade_config);
+      float mapped_luminance = max(renodx::color::y::from::BT709(mapped), 0.f);
+      mapped *= lerp(1.f, max(graded_sdr_luminance.x, 0.f) / max(mapped_luminance, 1.e-6f), weight);
+    }
   }
   mapped = lerp(mapped, max(overlay.rgb, 0.f), saturate(overlay.a));
   float3 bt2020 = max(renodx::color::bt2020::from::BT709(mapped), 0.f);

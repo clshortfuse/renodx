@@ -31,10 +31,16 @@ ShaderInjectData shader_injection = {
     .psycho_gamut_mode = 1.f,
     .psycho_vanilla_midgray = 1.f,
     .psycho_vanilla_slope = 1.f,
+    .prism_attenuation = 0.5f,
+    .prism_output_gamut = 2.f,
 };
 
 bool IsPsychoEnabled() {
   return shader_injection.tone_map_type == DOOM_TDA_TM_PSYCHOV35;
+}
+
+bool IsPrismEnabled() {
+  return shader_injection.tone_map_type == DOOM_TDA_TM_PRISM;
 }
 
 renodx::mods::shader::CustomShaders custom_shaders = {
@@ -71,6 +77,31 @@ renodx::utils::settings::Settings settings = renodx::templates::settings::JoinSe
         {"ColorGradeFlare", {.binding = &shader_injection.tone_map_flare}},
     }),
     {
+        new renodx::utils::settings::Setting{
+            .key = "PrismAttenuation",
+            .binding = &shader_injection.prism_attenuation,
+            .default_value = 50.f,
+            .label = "Prism Attenuation",
+            .section = "Tone Mapping",
+            .tooltip = "Controls Prism v1.1.1 highlight blowout / primary inset attenuation (50% = Prism Default).",
+            .min = 0.f,
+            .max = 100.f,
+            .format = "%.0f%%",
+            .is_enabled = []() { return IsPrismEnabled(); },
+            .parse = [](float value) { return value * 0.01f; },
+            .is_visible = []() { return IsPrismEnabled(); },
+        },
+        new renodx::utils::settings::Setting{
+            .key = "PrismOutputGamut",
+            .binding = &shader_injection.prism_output_gamut,
+            .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+            .default_value = 2.f,
+            .label = "Prism Output Gamut",
+            .section = "Tone Mapping",
+            .labels = {"Off", "BT.709", "Display P3", "BT.2020"},
+            .is_enabled = []() { return IsPrismEnabled(); },
+            .is_visible = []() { return IsPrismEnabled(); },
+        },
         new renodx::utils::settings::Setting{
             .key = "PsychoVanillaMidgray",
             .binding = &shader_injection.psycho_vanilla_midgray,
@@ -258,6 +289,8 @@ void OnPresetOff() {
       {"ColorGradeHighlightSaturation", 50.f},
       {"ColorGradeBlowout", 0.f},
       {"ColorGradeFlare", 0.f},
+      {"PrismAttenuation", 50.f},
+      {"PrismOutputGamut", 2.f},
       {"PsychoVanillaMidgray", 1.f},
       {"PsychoVanillaSlope", 1.f},
       {"PsychoCompression", 0.f},

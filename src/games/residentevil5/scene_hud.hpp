@@ -82,6 +82,15 @@ inline void OnResetCommandList(api::command_list* cmd) {
   }
 }
 
+inline void OnDestroySwapchain(api::swapchain* swapchain, bool) {
+  if (swapchain == nullptr) return;
+  auto* device = swapchain->get_device();
+  if (device == nullptr || device->get_api() != api::device_api::d3d9) return;
+  if (auto* layers = device->get_private_data<FrameLayers>()) {
+    *layers = {};
+  }
+}
+
 inline void OnPresent(
     api::command_queue* queue,
     api::swapchain*,
@@ -93,6 +102,12 @@ inline void OnPresent(
     layers->scene_graded_this_frame = false;
     layers->awaiting_scene_copy = false;
     layers->capturing = false;
+  }
+}
+
+inline void MarkSceneRendered(api::command_list* cmd) {
+  if (auto* layers = cmd->get_device()->get_private_data<FrameLayers>()) {
+    layers->scene_graded_this_frame = true;
   }
 }
 

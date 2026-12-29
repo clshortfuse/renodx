@@ -12,6 +12,7 @@
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 #include <Windows.h>
+#include <objbase.h>
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -251,6 +252,45 @@ void RestoreIATHook(IATHook& hook) {
   }
 
   hook = {};
+}
+
+// Call of Duty: World at War initializes XAudio 2.0 (March 2008 DirectX SDK),
+// which degrades into muffled/low-quality audio when Windows' default playback
+// device is configured above 16-bit / 44.1-48 kHz (e.g. 24-bit 96/192 kHz).
+// Redirecting CLSID_XAudio2 (2.0) to XAudio 2.3 preserves the exact IXAudio2
+// vtable/ABI while fixing high sample-rate / bit-depth resampling.
+constexpr CLSID CLSID_XAUDIO2_0 = {
+    0xfac23f48, 0x31f5, 0x45a8, {0xb4, 0x9b, 0x52, 0x25, 0xd6, 0x14, 0x01, 0xaa}};
+constexpr CLSID CLSID_XAUDIO2_3 = {
+    0x4c5e637a, 0x16c7, 0x4de3, {0x9c, 0x46, 0x5e, 0xd2, 0x21, 0x81, 0x96, 0x2d}};
+
+using CoCreateInstanceFn = HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
+float codwaw_fix_xaudio = 1.f;
+std::atomic_bool codwaw_fix_xaudio_enabled{true};
+CoCreateInstanceFn original_co_create_instance = nullptr;
+IATHook co_create_instance_hook = {};
+
+HRESULT WINAPI HookCoCreateInstance(
+    REFCLSID rclsid,
+    LPUNKNOWN p_unk_outer,
+    DWORD dw_cls_context,
+    REFIID riid,
+    LPVOID* ppv) {
+  if (codwaw_fix_xaudio_enabled.load(std::memory_order_acquire)
+      && IsEqualCLSID(rclsid, CLSID_XAUDIO2_0)) {
+    const HRESULT hr = original_co_create_instance(
+        CLSID_XAUDIO2_3, p_unk_outer, dw_cls_context, riid, ppv);
+    if (SUCCEEDED(hr)) {
+      reshade::log::message(
+          reshade::log::level::info,
+          "CODWAW: Upgraded XAudio 2.0 -> XAudio 2.3 (high sample-rate/bit-depth audio fix).");
+      return hr;
+    }
+    reshade::log::message(
+        reshade::log::level::warning,
+        "CODWAW: XAudio 2.3 unavailable; falling back to stock XAudio 2.0.");
+  }
+  return original_co_create_instance(rclsid, p_unk_outer, dw_cls_context, riid, ppv);
 }
 
 HWND GameWindow() {
@@ -6618,6 +6658,49 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
         {
           auto* setting = new renodx::utils::settings::Setting{
+              .key = "CoDWaWFixXAudio",
+              .binding = &cod_high_polling_mouse::codwaw_fix_xaudio,
+              .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+              .default_value = 1.f,
+              .label = "High Sample-Rate Audio Fix (XAudio 2.3)",
+              .section = "Audio",
+              .tooltip = "Upgrades World at War's XAudio 2.0 initialization to ABI-compatible XAudio 2.3 so Windows playback formats above 16-bit / 48 kHz do not sound muffled or low quality. Requires game restart to take effect.",
+              .labels = {
+                  "Disabled",
+                  "Enabled",
+              },
+              .on_change_value = [](float previous, float current) {
+                (void)previous;
+                cod_high_polling_mouse::codwaw_fix_xaudio = current;
+                cod_high_polling_mouse::codwaw_fix_xaudio_enabled.store(
+                    current >= 0.5f,
+                    std::memory_order_release);
+              },
+              .is_global = true,
+              .is_visible = []() { return true; },
+          };
+          renodx::utils::settings::LoadSetting(
+              renodx::utils::settings::global_name,
+              setting);
+          cod_high_polling_mouse::codwaw_fix_xaudio = setting->GetValue();
+          cod_high_polling_mouse::codwaw_fix_xaudio_enabled.store(
+              cod_high_polling_mouse::codwaw_fix_xaudio >= 0.5f,
+              std::memory_order_release);
+          settings.push_back(setting);
+        }
+
+        if (cod_high_polling_mouse::FindAndPatchMainExeIAT(
+                "ole32.dll",
+                "CoCreateInstance",
+                reinterpret_cast<void*>(&cod_high_polling_mouse::HookCoCreateInstance),
+                cod_high_polling_mouse::co_create_instance_hook)) {
+          cod_high_polling_mouse::original_co_create_instance =
+              reinterpret_cast<cod_high_polling_mouse::CoCreateInstanceFn>(
+                  cod_high_polling_mouse::co_create_instance_hook.original);
+        }
+
+        {
+          auto* setting = new renodx::utils::settings::Setting{
               .key = "CoDWaWRendererSyncFix",
               .binding = &codwaw_renderer_sync_fix,
               .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -6946,6 +7029,9 @@ for (const auto old_format : scene_intermediate_formats) {
       borderless_window_thread = 0u;
       borderless_update_pending.store(false, std::memory_order_relaxed);
       g_reshade_overlay_open.store(false, std::memory_order_release);
+      cod_high_polling_mouse::RestoreIATHook(
+          cod_high_polling_mouse::co_create_instance_hook);
+      cod_high_polling_mouse::original_co_create_instance = nullptr;
       codwaw_plutonium_mouse_fix::Shutdown();
       cod_high_polling_mouse::Shutdown();
       ShutdownCoDWaWSyncFix();

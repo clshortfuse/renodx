@@ -9,6 +9,15 @@ bool UseSceneHDR() {
          && RENODX_PEAK_WHITE_NITS > 0.f;
 }
 
+float GameHDRExposureRatio(float native_exposure) {
+  if (!UseSceneHDR() || native_exposure <= 1.e-4f || !isfinite(native_exposure)) return 1.f;
+  if (RENODX_CAMERA_EXPOSURE_READY == 1.f
+      && RENODX_CAMERA_EXPOSURE > 0.f && isfinite(RENODX_CAMERA_EXPOSURE)) {
+    return RENODX_CAMERA_EXPOSURE / max(native_exposure, 1.e-20f);
+  }
+  return 1.f;
+}
+
 float3 DecodeGameSRGB(float3 encoded) {
   return lerp(
       pow(max((encoded + 0.055f) * 0.947867274f, 0.f), 2.4f),
@@ -102,33 +111,21 @@ float3 GameLutWhiteCoordinates(sampler2D table) {
       GameLutChannelWhiteCoordinate(table, float3(0.f, 0.f, 1.f)));
 }
 
-float3 ApplyGameMidtoneSeparation(float3 graded) {
-  float setting = RENODX_MIDTONE_SEPARATION;
-  float separation = (setting == 0.f) ? 0.f : clamp((setting - 1.25f) * 2.f, -0.5f, 0.5f);
-  float y = renodx::color::y::from::BT709(graded);
-  float taper = smoothstep(0.f, 0.15f, y) * (1.f - smoothstep(0.85f, 1.f, y));
-  float delta = (0.12f * separation) * (y - 0.18f) * taper;
-  return graded * (1.f + delta / max(y, 1.e-6f));
-}
-
 float3 SampleGameHDRGrade(sampler2D table, float3 address_encoded, float3 white_coordinates) {
-  // RE5's pipeline and 256x1 LUT operate in gamma-encoded space. Decode to linear
-  // so CInfinityRollOff keeps <= 0.45 linear exact 1:1 with vanilla LUT addressing,
-  // smoothly rolls highlights into [0.45, peak_linear) before re-encoding to sample
-  // the 256x1 LUT, and reconstructs full HDR range in linear light.
+  // RE5's pipeline and 256x1 LUT operate in gamma-encoded space. Decode to linear,
+  // compress into the LUT's non-plateau range with a single max-channel
+  // CInfinityRollOff scale anchored at 0.45 linear, sample the LUT, and undo
+  // that exact scale directly to reconstruct linear HDR highlights.
   float3 untonemapped = CompressGameGamut(DecodeGameSRGBSafe(address_encoded));
   float3 peak_linear = max(DecodeGameSRGB(white_coordinates), 1.e-6f);
-  float3 anchor = min(0.45f.xxx, peak_linear * 0.5f);
-  float3 rolled = renodx::tonemap::CInfinityRollOff(
-      max(untonemapped, anchor + 1.e-6f), peak_linear, anchor);
-  float3 neutral_sdr = (untonemapped > anchor) ? rolled : untonemapped;
-  float3 graded_sdr = SampleGameLutLinear256(table, EncodeGameSRGB(neutral_sdr));
-
-  renodx::draw::Config config = renodx::draw::BuildConfig();
-  config.color_grade_strength = 1.f;
-  float3 graded = max(renodx::draw::ComputeUntonemappedGraded(
-      untonemapped, graded_sdr, neutral_sdr, config), 0.f);
-  return ApplyGameMidtoneSeparation(graded);
+  float peak = min(peak_linear.r, min(peak_linear.g, peak_linear.b));
+  float anchor = min(0.45f, peak * 0.5f);
+  float max_channel = max(untonemapped.r, max(untonemapped.g, untonemapped.b));
+  float scale = (max_channel > anchor)
+      ? renodx::tonemap::CInfinityRollOff(max_channel, peak, anchor) / max_channel
+      : 1.f;
+  float3 graded_sdr = SampleGameLutLinear256(table, EncodeGameSRGB(untonemapped * scale));
+  return max(renodx::math::DivideSafe(graded_sdr, scale, graded_sdr), 0.f);
 }
 
 float3 ApplyGameColorGrade(float3 base_encoded, float3 address_encoded, sampler2D table, bool hdr) {
@@ -144,6 +141,21 @@ float3 ApplyGameColorGrade(float3 base_encoded, float3 address_encoded, sampler2
 
   float3 white_coordinates = GameLutWhiteCoordinates(table);
   float3 graded_linear = SampleGameHDRGrade(table, address_encoded, white_coordinates);
+  return EncodeGameSRGB(CompressGameGamut(lerp(base_linear, graded_linear, strength)));
+}
+
+float3 ApplyGameDirectColorGrade(float3 base_encoded, float3 graded_encoded, bool hdr) {
+  if (!hdr) {
+    return saturate(graded_encoded);
+  }
+
+  float3 base_linear = CompressGameGamut(DecodeGameSRGBSafe(base_encoded));
+  float strength = saturate(RENODX_COLOR_GRADE_STRENGTH);
+  if (strength <= 0.f) {
+    return EncodeGameSRGB(base_linear);
+  }
+
+  float3 graded_linear = CompressGameGamut(DecodeGameSRGBSafe(graded_encoded));
   return EncodeGameSRGB(CompressGameGamut(lerp(base_linear, graded_linear, strength)));
 }
 

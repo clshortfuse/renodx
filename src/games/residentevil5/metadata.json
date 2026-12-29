@@ -3,13 +3,15 @@
   "id": "residentevil5",
   "title": "Resident Evil 5",
   "status": "wip",
-  "summary": "HDR mod for Resident Evil 5 (Direct3D 9 / MT Framework 1.4) with scRGB display proxy, FP16 post-process targets, 1D LUT HDR bridge, scene/HUD separation, RenoDRT, and PsychoV35.",
+  "summary": "HDR mod for Resident Evil 5 (Direct3D 9 / MT Framework 1.4) with scRGB D3D12 display proxy, FP16 post-process targets, 1D LUT HDR bridge, scene/HUD separation, RenoDRT, PsychoV35, and PrismTM.",
   "deploy": {
     "steam_appid": 21690,
     "game_exe": "re5dx9.exe",
     "process_name": "re5dx9.exe",
     "api": "d3d9",
-    "architecture": "x86",
+    "architecture": [
+      "x86"
+    ],
     "reshade_preferred_name": "d3d9.dll"
   }
 }

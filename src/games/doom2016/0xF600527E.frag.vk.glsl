@@ -729,15 +729,21 @@ void main()
 
         if (settings.tone_mapper == 1.0 && peak > 1.0 && gamma > 0.0)
         {
-            // Extend DOOM's dynamic Hable curve from its analytic inflection point f''(x) = 0
-            // (handling edge-case env decls where ShoStren == 0 or whitePoint is very small).
+            // Musa's harmonic SDR/tangent Hable extension:
+            // Keeps exact vanilla Hable+gamma below the inflection point f''(x) = 0,
+            // then blends V(x) and its tangent E(x) harmonically so x = whiteClip hits peak.
             float split = findDoomHableInflection(ShoStren, LinStren, cb, de, df);
+            float hPivot = 0.0;
+            float dhPivot = 0.0;
             float yPivot = 0.0;
             if (split > 1e-4)
             {
                 float num = split * (split * ShoStren + cb) + de;
                 float den = split * (split * ShoStren + LinStren) + df;
-                float hPivot = max(num / max(den, 1e-6) - ef, 1e-6);
+                hPivot = max(num / max(den, 1e-6) - ef, 1e-6);
+                float dnum = 2.0 * ShoStren * split + cb;
+                float dden = 2.0 * ShoStren * split + LinStren;
+                dhPivot = max((dnum * den - num * dden) / max(den * den, 1e-12), 1e-6);
                 yPivot = pow(hPivot, gamma) * scale;
             }
             if (split <= 1e-4 || yPivot >= min(peak * 0.85, 0.85))
@@ -761,63 +767,39 @@ void main()
                 }
                 float num = split * (split * ShoStren + cb) + de;
                 float den = split * (split * ShoStren + LinStren) + df;
-                float hPivot = max(num / max(den, 1e-6) - ef, 1e-6);
+                hPivot = max(num / max(den, 1e-6) - ef, 1e-6);
+                float dnum = 2.0 * ShoStren * split + cb;
+                float dden = 2.0 * ShoStren * split + LinStren;
+                dhPivot = max((dnum * den - num * dden) / max(den * den, 1e-12), 1e-6);
                 yPivot = pow(hPivot, gamma) * scale;
             }
-            // Unified Hable extension + display mapping: keep exact vanilla Hable+gamma
-            // below the inflection point, then scale DOOM's own Hable shoulder proportionally
-            // from its SDR asymptote vInf to display peak (C2-smooth at the inflection point):
-            //   V_hdr(x) = yPivot + alpha * (V(split + (x - split) / alpha) - yPivot)
-            float hInf = (ShoStren > 1e-6) ? max(1.0 - ef, 1e-4)
-                                           : max(cb / max(LinStren, 1e-6) - ef, 1e-4);
-            float vInf = pow(hInf, gamma) * scale;
-            float alpha = max((peak - yPivot) / max(vInf - yPivot, 1e-4), 1e-4);
-            vec3 xScaled = vec3(split) + max(c - vec3(split), vec3(0.0)) / alpha;
-            vec3 hScaled = max((((xScaled * ((xScaled * ShoStren) + vec3(cb))) + vec3(de))
-                                / ((xScaled * ((xScaled * ShoStren) + vec3(LinStren))) + vec3(df)))
-                               - vec3(ef), vec3(0.0));
-            vec3 vScaled = pow(hScaled, vec3(gamma)) * scale;
+            float slope = yPivot * gamma * dhPivot / hPivot;
+
+            const float whiteClip = 100.0;
+            float clipNum = whiteClip * (whiteClip * ShoStren + cb) + de;
+            float clipDen = whiteClip * (whiteClip * ShoStren + LinStren) + df;
+            float clipH = max(clipNum / max(clipDen, 1e-6) - ef, 1e-6);
+            float clipV = pow(clipH, gamma) * scale;
+            float clipE = yPivot + slope * max(whiteClip - split, 0.0);
+            float sdrWeight = saturate((clipV * (clipE - peak)) / max(peak * (clipE - clipV), 1e-6));
+
             vec3 safeSdr = vec3(
                 (!isnan(param_65.r) && !isinf(param_65.r)) ? max(param_65.r, 0.0) : 0.0,
                 (!isnan(param_65.g) && !isinf(param_65.g)) ? max(param_65.g, 0.0) : 0.0,
                 (!isnan(param_65.b) && !isinf(param_65.b)) ? max(param_65.b, 0.0) : 0.0);
-            vec3 mapped = mix(
-                safeSdr,
-                vec3(yPivot) + alpha * max(vScaled - vec3(yPivot), vec3(0.0)),
-                greaterThan(c, vec3(split)));
+            vec3 extended = vec3(yPivot) + slope * max(c - vec3(split), vec3(0.0));
+            vec3 mapped = (safeSdr * extended)
+                          / max(mix(max(safeSdr, vec3(yPivot)), extended, sdrWeight), vec3(1e-6));
 
-            // Optionally align hue toward unclamped SDR Hable in the isoluminant plane while
-            // preserving HDR luminance and unclipped fire/particle chroma magnitude.
-            if (settings.hue_correction_mode >= 0.5 && settings.hue_preservation > 0.0)
+            // HDR Blowout: blend hue and chroma toward the SDR Hable curve while keeping HDR luminance.
+            if (settings.hue_preservation > 0.0)
             {
                 float hdrY = GetLuma(mapped);
-                float refY = GetLuma(safeSdr);
-                vec3 hdrC = mapped - vec3(hdrY);
-                vec3 refC = safeSdr - vec3(refY);
-                float hdrLen = length(hdrC);
-                float refLen = length(refC);
-                if (hdrLen > 1e-6 && refLen > 1e-6)
-                {
-                    float w = saturate(settings.hue_preservation) * smoothstep(0.005, 0.05, refLen);
-                    vec3 blendedDir = mix(hdrC / hdrLen, refC / refLen, w);
-                    float blendedLen = length(blendedDir);
-                    if (blendedLen > 1e-6)
-                    {
-                        mapped = vec3(hdrY) + (blendedDir / blendedLen) * hdrLen;
-                        float minCh = min(mapped.r, min(mapped.g, mapped.b));
-                        if (minCh < 0.0 && hdrY > 1e-6)
-                        {
-                            mapped = mix(vec3(hdrY), mapped, hdrY / (hdrY - minCh));
-                        }
-                        mapped = max(mapped, vec3(0.0));
-                        float maxCh = max(mapped.r, max(mapped.g, mapped.b));
-                        if (maxCh > peak)
-                        {
-                            mapped *= peak / maxCh;
-                        }
-                    }
-                }
+                vec3 blended = mix(mapped, safeSdr, saturate(settings.hue_preservation));
+                float blendedY = GetLuma(blended);
+                mapped = blended * ((blendedY > 1e-6) ? (hdrY / blendedY) : 1.0);
             }
+            mapped = min(max(mapped, vec3(0.0)), vec3(peak));
             outputColor = linearSRGB(mapped);
         }
         else if (settings.tone_mapper >= 2.0)
@@ -899,7 +881,13 @@ void main()
             }
             else
             {
-                mapped = prismToneMap(c * (0.18 / solvedMidgray), targetPeak);
+                mapped = prismToneMap(
+                    c,
+                    targetPeak,
+                    solvedMidgray,
+                    0.18,
+                    settings.prism_attenuation,
+                    int(settings.prism_output_gamut + 0.5));
             }
             outputColor = linearSRGB(max(mapped, vec3(0.0)));
         }

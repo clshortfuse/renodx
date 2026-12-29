@@ -1,56 +1,39 @@
-//MIT License
+// MIT License
+//
+// Copyright (c) 2026 OopyDoopy
+// Prism v1.1.1 wrapper forwarding to shared src/shaders/tonemap/prism.hlsl.
 
-//Copyright (c) 2026 Musa Haji
-//Copyright (c) 2026 OopyDoopy / KickFister / Jon
+#ifndef RENODX_LOCAL_PRISM_TM_HLSL_
+#define RENODX_LOCAL_PRISM_TM_HLSL_
 
-//Permission is hereby granted, free of charge, to any person obtaining a copy
-//of this software and associated documentation files (the "Software"), to deal
-//in the Software without restriction, including without limitation the rights
-//to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-//copies of the Software, and to permit persons to whom the Software is
-//furnished to do so, subject to the following conditions:
-
-//The above copyright notice and this permission notice shall be included in all
-//copies or substantial portions of the Software.
-
-//THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-//IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-//FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-//AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-//LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-//OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-//SOFTWARE.
-
-#ifndef SRC_GAMES_CODGHOSTS_PRISMTM_HLSL_
-#define SRC_GAMES_CODGHOSTS_PRISMTM_HLSL_
-
-#include "./shared.h"
-
-// Imported from the supplied prismTM.hlsl. common.hlsl provides the shared
-// NaN-safe reinhardPiecewiseSmooth overloads before including this file.
-
-static const float prismAnchor = 0.18f;
-
-// ----------------------------------------------------------------- matrices
-
-static const float3x3 prismInset = float3x3(
-    0.726346493f, 0.166654825f, 0.106998682f,
-    0.134236977f, 0.700138867f, 0.165624142f,
-    0.072639547f, 0.060120508f, 0.867239952f);
-
-static const float3x3 prismOutset = float3x3(
-    1.450212359f, -0.335329264f, -0.114883065f,
-    -0.253468722f, 1.510707617f, -0.257238865f,
-    -0.103896290f, -0.076639965f, 1.180536270f);
-
-// --------------------------------------------------------------------- main
+#include "../../shaders/tonemap/prism.hlsl"
 
 float3 prism(float3 color, float peak) {
-  color = mul(prismInset, color);
-  color = reinhardPiecewiseSmooth(color, peak, prismAnchor);
-  color = mul(prismOutset, color);
-
-  return color;
+  float safe_peak = max(peak, 1e-6f);
+  renodx::tonemap::prism::Config cfg = renodx::tonemap::prism::config::CreateResolved(
+      safe_peak,
+      0.18f.xxx,
+      0.18f.xxx,
+      PRISM_DEFAULT_INSET_LOW,
+      PRISM_DEFAULT_INSET_MID,
+      PRISM_DEFAULT_INSET_HIGH,
+      1.5f,
+      renodx::tonemap::prism::CONTRAST_FUNCTION_POW,
+      1.f,
+      1.f,
+      1.f,
+      1.f,
+      1.f,
+      0.5f,
+      0.f,
+      1.f,
+      1.f,
+      max(100.f, safe_peak * 10.f),
+      renodx::tonemap::prism::SHOULDER_CINFINITY_REINHARD,
+      renodx::tonemap::prism::GAMUT_TARGET_P3,
+      true,
+      renodx::tonemap::prism::INPUT_GAMUT_BT709);
+  return max(renodx::tonemap::prism::BT709(max(color, 0.f), cfg), 0.f);
 }
 
-#endif  // SRC_GAMES_CODGHOSTS_PRISMTM_HLSL_
+#endif  // RENODX_LOCAL_PRISM_TM_HLSL_

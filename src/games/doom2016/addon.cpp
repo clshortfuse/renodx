@@ -18,7 +18,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
+#include <string_view>
 
 #include "../../mods/swapchain.hpp"
 #include "../../templates/settings.hpp"
@@ -29,30 +31,95 @@
 namespace {
 namespace doom = renodx::games::doom2016;
 
-using PeekMessageAFn = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT, UINT);
-using PeekMessageWFn = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT, UINT);
 using DirectInput8CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
 using CreateDeviceAFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInput8A*, REFGUID, LPDIRECTINPUTDEVICE8A*, LPUNKNOWN);
 using GetDeviceDataAFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8A*, DWORD, LPDIDEVICEOBJECTDATA, LPDWORD, DWORD);
+using CursorUpdateTraceResultsFn = void(__fastcall*)(void*, void*);
+using LocalTraceFn = void*(__fastcall*)(const void*, void*, const void*, const void*, const void*);
+using MenuShellIsActiveFn = bool(__fastcall*)(void*);
 
 constexpr GUID kIidDirectInput8A = {
     0xBF798030, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
 constexpr GUID kGuidSysMouse = {
     0x6F1D2B60, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 
-std::atomic<HWND> doom_window = nullptr;
-std::atomic_uint64_t present_generation = 0;
 float doom_batch_mouse_moves = 1.f;
-PeekMessageAFn original_peek_message_a = nullptr;
-PeekMessageWFn original_peek_message_w = nullptr;
 DirectInput8CreateFn original_direct_input_8_create = nullptr;
 CreateDeviceAFn original_create_device_a = nullptr;
 GetDeviceDataAFn original_get_device_data_a = nullptr;
+CursorUpdateTraceResultsFn original_cursor_update_trace_results = nullptr;
+LocalTraceFn original_local_trace = nullptr;
+void* const* menu_shell_global = nullptr;
 std::atomic<IDirectInputDevice8A*> dinput_mouse_device = nullptr;
 std::once_flag hook_create_device_once;
 std::once_flag hook_get_device_data_once;
-std::atomic_bool logged_wm_batch = false;
 std::atomic_bool logged_dinput_batch = false;
+std::atomic_bool logged_cursor_trace_skip = false;
+std::atomic_bool logged_compressed_mesh_skip = false;
+thread_local bool in_cursor_trace = false;
+
+void __fastcall HookCursorUpdateTraceResults(void* cursor, void* render_world) {
+  if (doom_batch_mouse_moves >= 0.5f && cursor != nullptr) {
+    // 2D fullscreen shell menus (pause, main, settings) never read idCursor's
+    // 3D world trace results; skip the trace completely while a shell menu is active.
+    if (menu_shell_global != nullptr) {
+      void* const menu_shell = *menu_shell_global;
+      if (menu_shell != nullptr) {
+        auto* const* vtable = *reinterpret_cast<void* const* const*>(menu_shell);
+        const auto is_active = reinterpret_cast<MenuShellIsActiveFn>(vtable[0x68 / sizeof(void*)]);
+        if (is_active != nullptr && is_active(menu_shell)) {
+          static_cast<std::uint8_t*>(cursor)[1] = 0u;
+          if (!logged_cursor_trace_skip.exchange(true, std::memory_order_relaxed)) {
+            reshade::log::message(reshade::log::level::info, "DOOM: skipped 3D cursor world raytrace while shell menu is active.");
+          }
+          return;
+        }
+      }
+    }
+
+    struct CursorTraceScope {
+      bool previous;
+      CursorTraceScope() : previous(in_cursor_trace) { in_cursor_trace = true; }
+      ~CursorTraceScope() { in_cursor_trace = previous; }
+    } scope;
+    original_cursor_update_trace_results(cursor, render_world);
+    return;
+  }
+
+  original_cursor_update_trace_results(cursor, render_world);
+}
+
+void* __fastcall HookLocalTrace(
+    const void* tri,
+    void* out,
+    const void* start,
+    const void* end,
+    const void* parms) {
+  if (in_cursor_trace && doom_batch_mouse_moves >= 0.5f && tri != nullptr && out != nullptr) {
+    // During cursor raycasts (e.g. non-shell menus), avoid CPU-decompressing
+    // compressed GPU static world meshes via idTriangles::CreateStandardTriangles.
+    // idRenderModelGui surfaces already carry standard uncompressed CPU vertices (0x1801f).
+    const auto* tri_bytes = static_cast<const std::uint8_t*>(tri);
+    std::uint32_t num_indexes = 0u;
+    std::uint32_t vertex_mask = 0u;
+    const void* verts = nullptr;
+    const void* indexes = nullptr;
+    std::memcpy(&num_indexes, tri_bytes + 0x20, sizeof(num_indexes));
+    std::memcpy(&verts, tri_bytes + 0x70, sizeof(verts));
+    std::memcpy(&indexes, tri_bytes + 0x78, sizeof(indexes));
+    std::memcpy(&vertex_mask, tri_bytes + 0x80, sizeof(vertex_mask));
+    if (num_indexes != 0u && (vertex_mask != 0x1801fu || verts == nullptr || indexes == nullptr)) {
+      std::memset(out, 0, 0x2c);
+      constexpr float kMissFraction = 1.f;
+      std::memcpy(out, &kMissFraction, sizeof(kMissFraction));
+      if (!logged_compressed_mesh_skip.exchange(true, std::memory_order_relaxed)) {
+        reshade::log::message(reshade::log::level::info, "DOOM: skipped compressed static mesh decompression during cursor raytrace.");
+      }
+      return out;
+    }
+  }
+  return original_local_trace(tri, out, start, end, parms);
+}
 
 HRESULT STDMETHODCALLTYPE HookGetDeviceDataA(
     IDirectInputDevice8A* self,
@@ -167,155 +234,6 @@ HRESULT WINAPI HookDirectInput8Create(
   return hr;
 }
 
-template <typename PeekFn>
-BOOL HandlePeekMessage(
-    PeekFn original_peek,
-    LPMSG msg,
-    HWND hwnd,
-    UINT filter_min,
-    UINT filter_max,
-    UINT remove_msg) {
-  thread_local MSG pending_mouse_move = {};
-  thread_local bool has_pending_mouse_move = false;
-  thread_local std::uint64_t last_mouse_move_generation = 0;
-  thread_local DWORD last_mouse_move_tick = 0;
-  thread_local WPARAM last_mouse_move_wparam = 0;
-
-  const HWND game_hwnd = doom_window.load(std::memory_order_relaxed);
-  const bool batching = (doom_batch_mouse_moves >= 0.5f) && (game_hwnd != nullptr);
-  const bool removing = ((remove_msg & PM_REMOVE) != 0u);
-  const bool filter_allows_mouse_move =
-      (filter_min == 0u && filter_max == 0u)
-      || (WM_MOUSEMOVE >= filter_min && WM_MOUSEMOVE <= filter_max);
-  const bool hwnd_matches = (hwnd == nullptr || hwnd == game_hwnd);
-
-  const auto drain_consecutive_mouse_moves = [&](MSG* target) {
-    constexpr int MAX_COALESCED = 64;
-    for (int i = 0; i < MAX_COALESCED; ++i) {
-      MSG next_msg = {};
-      if (original_peek(&next_msg, hwnd, filter_min, filter_max, PM_NOREMOVE) == FALSE) {
-        break;
-      }
-      if (next_msg.message != WM_MOUSEMOVE
-          || next_msg.hwnd != target->hwnd
-          || next_msg.wParam != target->wParam) {
-        break;
-      }
-      if (original_peek(&next_msg, hwnd, filter_min, filter_max, remove_msg) == FALSE) {
-        break;
-      }
-      *target = next_msg;
-    }
-  };
-
-  const auto requires_cursor_flush = [](UINT message) {
-    if (message == WM_MOUSEMOVE) return false;
-    return (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST)
-           || (message >= WM_KEYFIRST && message <= WM_KEYLAST)
-           || message == WM_CLOSE
-           || message == WM_QUIT
-           || message == WM_ACTIVATE
-           || message == WM_SETFOCUS
-           || message == WM_KILLFOCUS;
-  };
-
-  if (has_pending_mouse_move && msg != nullptr && filter_allows_mouse_move && hwnd_matches) {
-    const std::uint64_t current_generation = present_generation.load(std::memory_order_relaxed);
-    const DWORD now = GetTickCount();
-    const bool frame_advanced =
-        !batching
-        || (current_generation != last_mouse_move_generation)
-        || ((now - last_mouse_move_tick) >= 100u);
-    if (removing) {
-      drain_consecutive_mouse_moves(&pending_mouse_move);
-    }
-    if (frame_advanced) {
-      *msg = pending_mouse_move;
-      if (removing) {
-        has_pending_mouse_move = false;
-        last_mouse_move_generation = current_generation;
-        last_mouse_move_tick = now;
-        last_mouse_move_wparam = msg->wParam;
-      }
-      return TRUE;
-    }
-
-    MSG peek_next = {};
-    if (original_peek(&peek_next, hwnd, filter_min, filter_max, PM_NOREMOVE) == FALSE) {
-      return FALSE;
-    }
-    if (requires_cursor_flush(peek_next.message)) {
-      // Flush the latest cursor position before clicks, keys, or focus/close events.
-      *msg = pending_mouse_move;
-      if (removing) {
-        has_pending_mouse_move = false;
-        last_mouse_move_generation = current_generation;
-        last_mouse_move_tick = now;
-        last_mouse_move_wparam = msg->wParam;
-      }
-      return TRUE;
-    }
-    // Let non-click messages (WM_TIMER, WM_SETCURSOR, etc.) pass through without
-    // breaking per-frame WM_MOUSEMOVE batching.
-    return original_peek(msg, hwnd, filter_min, filter_max, remove_msg);
-  }
-
-  for (int skipped = 0; skipped < 64; ++skipped) {
-    const BOOL has_msg = original_peek(msg, hwnd, filter_min, filter_max, remove_msg);
-    if (has_msg == FALSE
-        || !batching
-        || msg == nullptr
-        || !removing
-        || msg->message != WM_MOUSEMOVE
-        || msg->hwnd != game_hwnd) {
-      return has_msg;
-    }
-
-    drain_consecutive_mouse_moves(msg);
-
-    const std::uint64_t current_generation = present_generation.load(std::memory_order_relaxed);
-    const DWORD now = GetTickCount();
-    const bool same_frame_duplicate =
-        (current_generation != 0u)
-        && (current_generation == last_mouse_move_generation)
-        && ((now - last_mouse_move_tick) < 100u)
-        && (msg->wParam == last_mouse_move_wparam);
-    if (!same_frame_duplicate) {
-      last_mouse_move_generation = current_generation;
-      last_mouse_move_tick = now;
-      last_mouse_move_wparam = msg->wParam;
-      return TRUE;
-    }
-
-    if (!logged_wm_batch.exchange(true, std::memory_order_relaxed)) {
-      reshade::log::message(reshade::log::level::info, "DOOM: WM_MOUSEMOVE batching active.");
-    }
-
-    pending_mouse_move = *msg;
-    has_pending_mouse_move = true;
-    MSG peek_next = {};
-    if (original_peek(&peek_next, hwnd, filter_min, filter_max, PM_NOREMOVE) == FALSE) {
-      return FALSE;
-    }
-    if (requires_cursor_flush(peek_next.message)) {
-      has_pending_mouse_move = false;
-      last_mouse_move_generation = current_generation;
-      last_mouse_move_tick = now;
-      last_mouse_move_wparam = msg->wParam;
-      return TRUE;
-    }
-  }
-  return FALSE;
-}
-
-BOOL WINAPI HookPeekMessageA(LPMSG msg, HWND hwnd, UINT filter_min, UINT filter_max, UINT remove_msg) {
-  return HandlePeekMessage(original_peek_message_a, msg, hwnd, filter_min, filter_max, remove_msg);
-}
-
-BOOL WINAPI HookPeekMessageW(LPMSG msg, HWND hwnd, UINT filter_min, UINT filter_max, UINT remove_msg) {
-  return HandlePeekMessage(original_peek_message_w, msg, hwnd, filter_min, filter_max, remove_msg);
-}
-
 ShaderInjectData shader_injection = {
     .peak_nits = 1000.f,
     .paper_white = 203.f,
@@ -325,13 +243,18 @@ ShaderInjectData shader_injection = {
     .psycho_purity = 1.f,
     .psycho_gamut_compression = 1.f,
     .psycho_gamut_mode = 0.f,
-    .hue_correction_mode = 0.f,
+    .prism_attenuation = 0.5f,
     .psycho_vanilla_midgray = 1.f,
     .psycho_vanilla_slope = 1.f,
+    .prism_output_gamut = 2.f,
 };
 
 bool IsPsychoEnabled() {
   return shader_injection.tone_mapper == 2.f;
+}
+
+bool IsPrismEnabled() {
+  return shader_injection.tone_mapper == 3.f;
 }
 
 renodx::utils::settings::Settings settings = []() {
@@ -340,7 +263,6 @@ renodx::utils::settings::Settings settings = []() {
       {"ToneMapPeakNits", {.binding = &shader_injection.peak_nits, .can_reset = true}},
       {"ToneMapGameNits", {.binding = &shader_injection.paper_white}},
       {"ToneMapUINits", {.binding = &shader_injection.ui_white}},
-      {"SceneGradeHueShift", {.binding = &shader_injection.hue_preservation, .default_value = 100.f, .label = "SDR Hue Preservation", .tooltip = "Blend from scene color to the original SDR highlight hue.", .is_enabled = []() { return shader_injection.tone_mapper == 1.f && shader_injection.hue_correction_mode >= 0.5f; }, .is_visible = []() { return shader_injection.tone_mapper == 1.f && shader_injection.hue_correction_mode >= 0.5f; }}},
       {"ColorGradeExposure", {.binding = &shader_injection.exposure}},
       {"ColorGradeHighlights", {.binding = &shader_injection.highlights}},
       {"ColorGradeShadows", {.binding = &shader_injection.shadows}},
@@ -349,17 +271,43 @@ renodx::utils::settings::Settings settings = []() {
   });
   created.insert(created.end(), {
       new renodx::utils::settings::Setting{
-          .key = "HighlightHueMode",
-          .binding = &shader_injection.hue_correction_mode,
-          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .key = "ColorGradeBlowout",
+          .binding = &shader_injection.hue_preservation,
           .default_value = 0.f,
-          .label = "Vanilla+ Highlight Mode",
+          .label = "HDR Blowout",
           .section = "Tone Mapping",
-          .tooltip = "Tonemap Extension extends the original BT.709 Hable curve directly into HDR without hue correction.\n"
-                     "SDR Hue Correction aligns HDR highlights toward SDR Hable hues.",
-          .labels = {"Tonemap Extension", "SDR Hue Correction"},
+          .tooltip = "Blends highlight saturation and hues toward the SDR Hable curve while preserving HDR luminance. 0% = pure extended Hable.",
+          .min = 0.f,
+          .max = 100.f,
+          .format = "%.0f%%",
           .is_enabled = []() { return shader_injection.tone_mapper == 1.f; },
+          .parse = [](float value) { return value * 0.01f; },
           .is_visible = []() { return shader_injection.tone_mapper == 1.f; },
+      },
+      new renodx::utils::settings::Setting{
+          .key = "PrismAttenuation",
+          .binding = &shader_injection.prism_attenuation,
+          .default_value = 50.f,
+          .label = "Prism Attenuation",
+          .section = "Tone Mapping",
+          .tooltip = "Controls Prism v1.1.1 highlight blowout / primary inset attenuation (50% = Prism Default).",
+          .min = 0.f,
+          .max = 100.f,
+          .format = "%.0f%%",
+          .is_enabled = []() { return IsPrismEnabled(); },
+          .parse = [](float value) { return value * 0.01f; },
+          .is_visible = []() { return IsPrismEnabled(); },
+      },
+      new renodx::utils::settings::Setting{
+          .key = "PrismOutputGamut",
+          .binding = &shader_injection.prism_output_gamut,
+          .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+          .default_value = 2.f,
+          .label = "Prism Output Gamut",
+          .section = "Tone Mapping",
+          .labels = {"Off", "BT.709", "Display P3", "BT.2020"},
+          .is_enabled = []() { return IsPrismEnabled(); },
+          .is_visible = []() { return IsPrismEnabled(); },
       },
       new renodx::utils::settings::Setting{
           .key = "PsychoVanillaMidgray",
@@ -457,9 +405,9 @@ renodx::utils::settings::Settings settings = []() {
           .binding = &doom_batch_mouse_moves,
           .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
           .default_value = 1.f,
-          .label = "Batch Pause Menu Mouse Moves",
+          .label = "Fix Pause Menu Mouse Lag",
           .section = "Advanced",
-          .tooltip = "Coalesce high-polling-rate WM_MOUSEMOVE events to one per frame to prevent pause-menu FPS drops.",
+          .tooltip = "Fixes pause-menu FPS drops during mouse movement.",
           .is_global = true,
       },
   });
@@ -472,13 +420,14 @@ void OnPresetOff() {
       {"ToneMapPeakNits", 203.f},
       {"ToneMapGameNits", 203.f},
       {"ToneMapUINits", 203.f},
-      {"HighlightHueMode", 0.f},
-      {"SceneGradeHueShift", 100.f},
+      {"ColorGradeBlowout", 0.f},
       {"ColorGradeExposure", 1.f},
       {"ColorGradeHighlights", 50.f},
       {"ColorGradeShadows", 50.f},
       {"ColorGradeContrast", 50.f},
       {"ColorGradeSaturation", 50.f},
+      {"PrismAttenuation", 50.f},
+      {"PrismOutputGamut", 2.f},
       {"PsychoVanillaMidgray", 1.f},
       {"PsychoVanillaSlope", 1.f},
       {"PsychoCompression", 0.f},
@@ -490,7 +439,6 @@ void OnPresetOff() {
 }
 
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool) {
-  doom_window.store(static_cast<HWND>(swapchain->get_hwnd()), std::memory_order_relaxed);
   const auto format = swapchain->get_device()->get_resource_desc(swapchain->get_back_buffer(0)).texture.format;
   shader_injection.scrgb = (reshade::api::format_to_default_typed(format) == reshade::api::format::r16g16b16a16_float
                             && swapchain->get_color_space() == reshade::api::color_space::extended_srgb_linear)
@@ -500,16 +448,6 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool) {
   if (shader_injection.scrgb == 0.f) {
     reshade::log::message(reshade::log::level::warning, "DOOM 2016: scRGB unavailable, retaining SDR shaders.");
   }
-}
-
-void OnPresent(
-    reshade::api::command_queue*,
-    reshade::api::swapchain*,
-    const reshade::api::rect*,
-    const reshade::api::rect*,
-    std::uint32_t,
-    const reshade::api::rect*) {
-  present_generation.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace
@@ -526,14 +464,154 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
   if (!doom::reshade_get_instance_proc_addr || !doom::reshade_get_device_proc_addr) return FALSE;
   if (!reshade::register_addon(module)) return FALSE;
 
-  const HMODULE user32 = GetModuleHandleW(L"user32.dll");
-  if (user32 != nullptr) {
-    original_peek_message_a = reinterpret_cast<PeekMessageAFn>(GetProcAddress(user32, "PeekMessageA"));
-    original_peek_message_w = reinterpret_cast<PeekMessageWFn>(GetProcAddress(user32, "PeekMessageW"));
-  }
   const HMODULE dinput8 = GetModuleHandleW(L"dinput8.dll");
   if (dinput8 != nullptr) {
     original_direct_input_8_create = reinterpret_cast<DirectInput8CreateFn>(GetProcAddress(dinput8, "DirectInput8Create"));
+  }
+
+  // Locate idCursor::UpdateTraceResults, idMenuShellLocal*, and R_LocalTrace in the game exe.
+  if (const HMODULE exe_module = GetModuleHandleW(nullptr); exe_module != nullptr) {
+    const auto* base = reinterpret_cast<const std::uint8_t*>(exe_module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0) {
+      const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+      if (nt->Signature == IMAGE_NT_SIGNATURE
+          && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        const auto* sec = IMAGE_FIRST_SECTION(nt);
+        const std::uint8_t* text_begin = nullptr;
+        std::size_t text_size = 0;
+        const std::uint8_t* rdata_begin = nullptr;
+        std::size_t rdata_size = 0;
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+          if (std::memcmp(sec[i].Name, ".text\0\0\0", 8) == 0) {
+            text_begin = base + sec[i].VirtualAddress;
+            text_size = sec[i].Misc.VirtualSize;
+          } else if (std::memcmp(sec[i].Name, ".rdata\0\0", 8) == 0) {
+            rdata_begin = base + sec[i].VirtualAddress;
+            rdata_size = sec[i].Misc.VirtualSize;
+          }
+        }
+
+        const auto& exc_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        const auto* pdata_begin = (exc_dir.VirtualAddress != 0u && exc_dir.Size >= sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY))
+                                      ? reinterpret_cast<const IMAGE_RUNTIME_FUNCTION_ENTRY*>(base + exc_dir.VirtualAddress)
+                                      : nullptr;
+        const std::size_t pdata_count = (pdata_begin != nullptr) ? (exc_dir.Size / sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY)) : 0u;
+
+        const auto find_function_start = [&](const std::uint8_t* code_addr) -> const std::uint8_t* {
+          if (pdata_begin == nullptr || code_addr < base) return nullptr;
+          const auto rva = static_cast<DWORD>(code_addr - base);
+          std::size_t lo = 0;
+          std::size_t hi = pdata_count;
+          while (lo < hi) {
+            const std::size_t mid = lo + (hi - lo) / 2u;
+            if (pdata_begin[mid].BeginAddress <= rva) {
+              lo = mid + 1u;
+            } else {
+              hi = mid;
+            }
+          }
+          if (lo == 0u) return nullptr;
+          const auto& entry = pdata_begin[lo - 1u];
+          if (rva < entry.BeginAddress || rva >= entry.EndAddress) return nullptr;
+          return base + entry.BeginAddress;
+        };
+
+        const auto find_unique_bytes = [](const std::uint8_t* haystack, std::size_t haystack_size,
+                                          const void* needle, std::size_t needle_size) -> const std::uint8_t* {
+          if (haystack == nullptr || haystack_size < needle_size || needle_size == 0u) return nullptr;
+          const auto* needle_bytes = static_cast<const std::uint8_t*>(needle);
+          const std::uint8_t* found = nullptr;
+          const std::uint8_t* cursor = haystack;
+          const std::uint8_t* const search_end = haystack + (haystack_size - needle_size) + 1u;
+          while (cursor < search_end) {
+            const auto* hit = static_cast<const std::uint8_t*>(
+                std::memchr(cursor, needle_bytes[0], static_cast<std::size_t>(search_end - cursor)));
+            if (hit == nullptr) break;
+            if (std::memcmp(hit, needle_bytes, needle_size) == 0) {
+              if (found != nullptr) return nullptr;
+              found = hit;
+            }
+            cursor = hit + 1u;
+          }
+          return found;
+        };
+
+        if (text_begin != nullptr && rdata_begin != nullptr && pdata_begin != nullptr) {
+          constexpr std::string_view kCursorTraceWarn =
+              "Tried to update cursor trace results when no appropriate render world is present.";
+          const std::uint8_t* warn_str = find_unique_bytes(
+              rdata_begin, rdata_size, kCursorTraceWarn.data(), kCursorTraceWarn.size() + 1u);
+          if (warn_str != nullptr && text_size >= 7u) {
+            const std::uint8_t* lea_match = nullptr;
+            const std::uint8_t* cursor = text_begin;
+            const std::uint8_t* const search_end = text_begin + text_size - 6u;
+            while (cursor < search_end) {
+              const auto* hit = static_cast<const std::uint8_t*>(
+                  std::memchr(cursor, 0x48, static_cast<std::size_t>(search_end - cursor)));
+              if (hit == nullptr) break;
+              if (hit[1] == 0x8Du && hit[2] == 0x0Du) {
+                std::int32_t disp = 0;
+                std::memcpy(&disp, hit + 3u, sizeof(disp));
+                if (hit + 7u + disp == warn_str) {
+                  if (lea_match != nullptr) {
+                    lea_match = nullptr;
+                    break;
+                  }
+                  lea_match = hit;
+                }
+              }
+              cursor = hit + 1u;
+            }
+            if (lea_match != nullptr) {
+              const std::uint8_t* fn_start = find_function_start(lea_match);
+              constexpr std::uint8_t kClearDirtyBytes[] = {0xC6u, 0x41u, 0x01u, 0x00u};
+              if (fn_start != nullptr && lea_match > fn_start
+                  && static_cast<std::size_t>(lea_match - fn_start) <= 0x80u
+                  && find_unique_bytes(fn_start, static_cast<std::size_t>(lea_match - fn_start),
+                                       kClearDirtyBytes, sizeof(kClearDirtyBytes)) != nullptr) {
+                original_cursor_update_trace_results =
+                    reinterpret_cast<CursorUpdateTraceResultsFn>(const_cast<std::uint8_t*>(fn_start));
+
+                // Find idMenuShellLocal* inside idCursor::ShouldDraw directly preceding UpdateTraceResults.
+                constexpr std::uint8_t kMenuShellSuffix[] = {
+                    0x48u, 0x8Bu, 0x01u, 0xFFu, 0x50u, 0x68u, 0x84u, 0xC0u,
+                    0x74u, 0x07u, 0xB0u, 0x01u, 0x48u, 0x83u, 0xC4u, 0x28u, 0xC3u};
+                const std::uint8_t* search_start =
+                    (fn_start >= text_begin + 0x400u) ? (fn_start - 0x400u) : text_begin;
+                const std::size_t search_size = static_cast<std::size_t>(fn_start - search_start);
+                for (std::size_t i = 0; i + 7u + sizeof(kMenuShellSuffix) <= search_size; ++i) {
+                  if (search_start[i] == 0x48u && search_start[i + 1u] == 0x8Bu && search_start[i + 2u] == 0x0Du
+                      && std::memcmp(search_start + i + 7u, kMenuShellSuffix, sizeof(kMenuShellSuffix)) == 0) {
+                    std::int32_t disp = 0;
+                    std::memcpy(&disp, search_start + i + 3u, sizeof(disp));
+                    menu_shell_global = reinterpret_cast<void* const*>(search_start + i + 7u + disp);
+                    break;
+                  }
+                }
+              }
+            }
+          }
+
+          if (original_cursor_update_trace_results != nullptr) {
+            constexpr std::uint8_t kStandardTriCheck[] = {
+                0x83u, 0x7Eu, 0x20u, 0x00u, 0x74u, 0x2Bu, 0x81u, 0xBEu,
+                0x80u, 0x00u, 0x00u, 0x00u, 0x1Fu, 0x80u, 0x01u, 0x00u,
+                0x75u, 0x0Eu, 0x48u, 0x83u, 0x7Eu, 0x70u, 0x00u, 0x74u,
+                0x07u, 0x48u, 0x83u, 0x7Eu, 0x78u, 0x00u, 0x75u, 0x11u};
+            if (const std::uint8_t* check_match = find_unique_bytes(
+                    text_begin, text_size, kStandardTriCheck, sizeof(kStandardTriCheck));
+                check_match != nullptr) {
+              const std::uint8_t* fn_start = find_function_start(check_match);
+              if (fn_start != nullptr && check_match > fn_start
+                  && static_cast<std::size_t>(check_match - fn_start) <= 0x600u) {
+                original_local_trace = reinterpret_cast<LocalTraceFn>(const_cast<std::uint8_t*>(fn_start));
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   // Vulkan clients cache these function pointers for the lifetime of the process.
@@ -547,9 +625,9 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
   if (DetourUpdateThread(GetCurrentThread()) != NO_ERROR
       || DetourAttach(&doom::reshade_get_instance_proc_addr, doom::HookGetInstanceProcAddr) != NO_ERROR
       || DetourAttach(&doom::reshade_get_device_proc_addr, doom::HookGetDeviceProcAddr) != NO_ERROR
-      || (original_peek_message_a != nullptr && DetourAttach(&original_peek_message_a, HookPeekMessageA) != NO_ERROR)
-      || (original_peek_message_w != nullptr && DetourAttach(&original_peek_message_w, HookPeekMessageW) != NO_ERROR)
-      || (original_direct_input_8_create != nullptr && DetourAttach(&original_direct_input_8_create, HookDirectInput8Create) != NO_ERROR)) {
+      || (original_direct_input_8_create != nullptr && DetourAttach(&original_direct_input_8_create, HookDirectInput8Create) != NO_ERROR)
+      || (original_cursor_update_trace_results != nullptr && DetourAttach(&original_cursor_update_trace_results, HookCursorUpdateTraceResults) != NO_ERROR)
+      || (original_local_trace != nullptr && DetourAttach(&original_local_trace, HookLocalTrace) != NO_ERROR)) {
     DetourTransactionAbort();
     reshade::unregister_addon(module);
     return FALSE;
@@ -559,6 +637,14 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     return FALSE;
   }
   reshade::log::message(reshade::log::level::info, "DOOM: native Vulkan pipeline hooks attached.");
+  if (original_cursor_update_trace_results != nullptr) {
+    reshade::log::message(reshade::log::level::info,
+                          menu_shell_global != nullptr
+                              ? "DOOM: pause-menu 3D cursor raytrace hooks attached."
+                              : "DOOM: 3D cursor raytrace hook attached (shell menu predicate unavailable).");
+  } else {
+    reshade::log::message(reshade::log::level::warning, "DOOM: idCursor::UpdateTraceResults signature not found.");
+  }
 
   doom::injection_data = &shader_injection;
   reshade::register_event<reshade::addon_event::init_device>(doom::OnInitDevice);
@@ -576,6 +662,5 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
   renodx::mods::swapchain::SetUseHDR10(false);
   renodx::mods::swapchain::Use(reason);
   reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-  reshade::register_event<reshade::addon_event::present>(OnPresent);
   return TRUE;
 }

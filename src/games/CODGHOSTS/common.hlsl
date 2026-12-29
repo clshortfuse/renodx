@@ -213,9 +213,8 @@ float3 GhostsUpgradeGrade(float3 hdr_ungraded, float3 sdr_ungraded, float3 sdr_g
 }
 float3 GhostsDisplayMap(float3 color) {
   color = GhostsPostControls(color);
-  // Keep the existing saturated-color gamut guard before perceptual transforms.
-  color = GhostsSafeColor(renodx::color::bt709::clamp::AP1(color));
-  float peak = GhostsDisplayPeak();
+  float linear_peak = clamp(GhostsFiniteSigned(GhostsSafeDivide(RENODX_PEAK_WHITE_NITS, RENODX_DIFFUSE_WHITE_NITS, 1.f)), 1.f, 65504.f);
+  float intermediate_peak = GhostsDisplayPeak();
   float3 mapped = 0.f;
   if (abs(RENODX_TONE_MAP_TYPE - RENODX_TONE_MAP_TYPE_PSYCHOV35) < 0.5f) {
     float purity = (RENODX_PSYCHOV35_PURITY > 0.f) ? RENODX_PSYCHOV35_PURITY : 1.f;
@@ -223,21 +222,21 @@ float3 GhostsDisplayMap(float3 color) {
     float gamut_comp = GhostsIsFinite(RENODX_PSYCHOV35_GAMUT_COMPRESSION) ? saturate(RENODX_PSYCHOV35_GAMUT_COMPRESSION) : 1.f;
     int gamut_mode = (RENODX_PSYCHOV35_GAMUT_MODE > 0.5f) ? 1 : 0;
     float compression = max(GhostsFiniteSigned(RENODX_PSYCHOV35_COMPRESSION), 0.f);
+    // Keep PsychoV's input and peak in linear units; calibrate headroom afterward
+    // for the EOTF applied in RenderIntermediatePass so 4k-nit peaks scale accurately.
     mapped = renodx::tonemap::psychov::psychotm_test35(
-        color, peak, 1.f, 1.f, 1.f, 1.f, purity,
+        color, linear_peak, 1.f, 1.f, 1.f, 1.f, purity,
         1.f, 100.f, 1.f, 1.f, 0, max(cone, 0.01f),
         0.18f.xxx, 0.18f.xxx, gamut_comp, gamut_mode, 1.f, compression,
         renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
         false, false, 3, 2.f);
+    mapped *= intermediate_peak / max(linear_peak, 1e-6f);
   } else if (abs(RENODX_TONE_MAP_TYPE - RENODX_TONE_MAP_TYPE_PRISM) < 0.5f) {
-    // Keep the supplied Prism matrix/curve/matrix sequence. The outset can
-    // overshoot peak: scale RGB together rather than clipping separate channels.
-    mapped = GhostsSafeColor(prism(color, peak));
-    float maximum = max(mapped.r, max(mapped.g, mapped.b));
-    mapped *= min(1.f, GhostsSafeDivide(peak, maximum, 1.f));
+    mapped = GhostsSafeColor(prism(color, linear_peak));
+    mapped *= intermediate_peak / max(linear_peak, 1e-6f);
   } else {
     renodx::tonemap::renodrt::Config drt = renodx::tonemap::renodrt::config::Create();
-    drt.nits_peak = peak * 100.f;
+    drt.nits_peak = intermediate_peak * 100.f;
     drt.mid_gray_value = 0.18f;
     drt.mid_gray_nits = 18.f;
     drt.exposure = 1.f;
@@ -248,12 +247,13 @@ float3 GhostsDisplayMap(float3 color) {
     drt.dechroma = 0.f;
     drt.flare = 0.f;
     drt.hue_correction_strength = 0.f;
-    drt.tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::HERMITE_SPLINE;
+    drt.white_clip = max(100.f, intermediate_peak * 10.f);
+    drt.tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::NEUTWO;
     drt.per_channel = (RENODX_TONE_MAP_PER_CHANNEL >= 0.5f);
     mapped = renodx::tonemap::renodrt::BT709(color, drt);
   }
   // Fall back as an RGB triplet, so an invalid saturated color cannot lose one channel.
-  if (!GhostsIsFinite(mapped)) mapped = reinhardPiecewiseSmooth(color, peak, 0.18f);
+  if (!GhostsIsFinite(mapped)) mapped = reinhardPiecewiseSmooth(color, intermediate_peak, 0.18f);
   return GhostsSafeColor(mapped);
 }
 float3 GhostsRenderEncodedOutput(float3 encoded) {
@@ -269,9 +269,14 @@ float3 GhostsRenderEncodedOutput(float3 encoded) {
   return GhostsSafeColor(output);
 }
 float3 GhostsEncodeOutput(float3 linearColor, float offset = 0.f, float gain = 1.f) {
-  float3 encoded = renodx::color::srgb::EncodeSafe(GhostsSafeColor(linearColor));
-  encoded = GhostsSafeColor((encoded - GhostsFiniteSigned(offset)) * GhostsFiniteSigned(gain));
-  if (!GhostsUseHDR()) encoded = saturate(encoded);
+  linearColor = GhostsSafeColor(linearColor);
+  if (GhostsUseHDR()) {
+    // Bypass the game's SDR brightness/gamma slider (cb2[36].xy) in HDR mode so it
+    // cannot shift black levels or clip/scale peak highlights.
+    return GhostsSafeColor(renodx::draw::RenderIntermediatePass(linearColor));
+  }
+  float3 encoded = renodx::color::srgb::EncodeSafe(linearColor);
+  encoded = saturate(GhostsSafeColor((encoded - GhostsFiniteSigned(offset)) * GhostsFiniteSigned(gain)));
   // Clamp the SDR signal before scaling, so Game Brightness above UI Brightness
   // can still occupy HDR intermediate values even with the Vanilla curve.
   return GhostsRenderEncodedOutput(encoded);

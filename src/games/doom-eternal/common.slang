@@ -2,7 +2,7 @@
 
 #include "./include/aces.hlsl"
 #include "./shared.h"
-#include "./prismTM.hlsl"
+#include "../../shaders/tonemap/prism.hlsl"
 #include "../../shaders/tonemap/psychov/test35.hlsl"
 
 float3 ChrominanceOKLab(float3 incorrect_color,
@@ -547,11 +547,9 @@ float FindDoomHableInflection(DoomHableParams p) {
   return max(t - an_3, 0.f);
 }
 
-// Unified extended Hable + display mapping for Vanilla+: keeps DOOM Eternal's exact
+// Musa's harmonic SDR/tangent Hable extension for Vanilla+: keeps DOOM Eternal's exact
 // vanilla Hable curve 1:1 up to its analytic inflection point f''(x_split) = 0, then
-// scales DOOM's own Hable shoulder proportionally from its SDR asymptote v_inf to display
-// peak (C2-smooth at x_split, with display mapping built directly into the extension):
-//   V_hdr(x) = y_split + alpha * (V(x_split + (x - x_split) / alpha) - y_split)
+// harmonically blends V(x) and its tangent E(x) so x = white_clip (100) maps to peak.
 float3 ApplyVanillaPlusHable(float3 graded_bt709, float3 sdr_vanilla_smooth, float peak, DoomHableParams p) {
   float3 vanilla_clipped = saturate(sdr_vanilla_smooth);
   if (peak <= 1.001f) {
@@ -564,19 +562,17 @@ float3 ApplyVanillaPlusHable(float3 graded_bt709, float3 sdr_vanilla_smooth, flo
     x_split = max(SolveDoomHableInverse(min(peak * 0.5f, 0.5f), p), 1e-4f);
     y_split = max(EvalDoomHable(x_split, p), 1e-4f);
   }
+  const float slope = max(EvalDoomHableDerivative(x_split, p), 1e-4f);
 
-  float h_inf = (p.A > 1e-6f) ? max(1.f - p.EF, 1e-4f)
-                              : max(p.CB / max(p.B, 1e-6f) - p.EF, 1e-4f);
-  float v_inf = max(h_inf * p.white_scale, y_split + 1e-4f);
-  float alpha = max((peak - y_split) / (v_inf - y_split), 1e-4f);
+  const float white_clip = 100.f;
+  float v_clip = max(EvalDoomHable(white_clip, p), y_split + 1e-4f);
+  float e_clip = y_split + slope * max(white_clip - x_split, 0.f);
+  float sdr_weight = saturate((v_clip * (e_clip - peak)) / max(peak * (e_clip - v_clip), 1e-6f));
 
-  float3 x_scaled = x_split + max(0.f, graded_bt709 - x_split) / alpha;
-  float3 v_scaled = max(0.f, EvalDoomHable(x_scaled, p));
-  float3 hdr_curve = y_split + alpha * max(0.f, v_scaled - y_split);
-  float3 rolled = float3(
-      graded_bt709.r <= x_split ? sdr_vanilla_smooth.r : hdr_curve.r,
-      graded_bt709.g <= x_split ? sdr_vanilla_smooth.g : hdr_curve.g,
-      graded_bt709.b <= x_split ? sdr_vanilla_smooth.b : hdr_curve.b);
+  float3 extended = y_split + slope * max(graded_bt709 - x_split, 0.f);
+  float3 rolled = (sdr_vanilla_smooth * extended)
+                  / max(lerp(max(sdr_vanilla_smooth, y_split), extended, sdr_weight), 1e-6f);
+  rolled = min(max(rolled, 0.f), peak);
   return lerp(vanilla_clipped, rolled, saturate((peak - 1.f) / 0.25f));
 }
 
@@ -612,9 +608,9 @@ float3 ToneMapDoomSDRToHDR(float3 untonemapped_bt709, DoomHableParams hable_para
   cg_config.contrast = RENODX_TONE_MAP_CONTRAST;
   cg_config.flare = 0.10f * pow(RENODX_TONE_MAP_FLARE, 10.f);
   cg_config.saturation = RENODX_TONE_MAP_SATURATION;
-  cg_config.dechroma = RENODX_TONE_MAP_BLOWOUT;
+  cg_config.dechroma = 0.f;  // Handled via luminance-preserving SDR blowout below
   cg_config.blowout = -1.f * (RENODX_TONE_MAP_HIGHLIGHT_SATURATION - 1.f);
-  cg_config.hue_correction_strength = 0.f;  // Handled cleanly in ICtCp below
+  cg_config.hue_correction_strength = 0.f;
 
   const float untonemapped_lum = renodx::color::y::from::BT709(color);
   float3 graded_bt709 = max(0.f, ApplyExposureContrastFlareHighlightsShadowsByLuminance(color, untonemapped_lum, cg_config, x_pivot));
@@ -631,8 +627,30 @@ float3 ToneMapDoomSDRToHDR(float3 untonemapped_bt709, DoomHableParams hable_para
   if (RENODX_TONE_MAP_TYPE == DOOM_TM_VANILLA_PLUS) {
     tonemapped = ApplyVanillaPlusHable(graded_bt709, sdr_vanilla_smooth, peak, hable_params);
   } else if (RENODX_TONE_MAP_TYPE == DOOM_TM_PRISM) {
-    float3 hdr_input = BuildMidgrayAnchoredHDRInput(graded_bt709, sdr_vanilla_smooth, x_pivot, y_pivot);
-    tonemapped = prism(hdr_input, peak);
+    renodx::tonemap::prism::Config prism_cfg = renodx::tonemap::prism::config::CreateResolved(
+        peak,
+        x_pivot.xxx,
+        y_pivot.xxx,
+        PRISM_DEFAULT_INSET_LOW,
+        PRISM_DEFAULT_INSET_MID,
+        PRISM_DEFAULT_INSET_HIGH,
+        1.5f,
+        renodx::tonemap::prism::CONTRAST_FUNCTION_POW,
+        1.f,
+        1.f,
+        1.f,
+        1.f,
+        1.f,
+        saturate(CUSTOM_PRISM_ATTENUATION),
+        0.f,
+        1.f,
+        1.f,
+        100.f,
+        renodx::tonemap::prism::SHOULDER_CINFINITY_REINHARD,
+        int(CUSTOM_PRISM_OUTPUT_GAMUT + 0.5f),
+        true,
+        int(CUSTOM_PRISM_INPUT_GAMUT + 0.5f));
+    tonemapped = renodx::tonemap::prism::BT709(graded_bt709, prism_cfg);
   } else if (RENODX_TONE_MAP_TYPE == DOOM_TM_PSYCHOV35) {
     // Starfield-style vanilla Hable anchor & slope matching: V(x_pivot) = y_pivot (0.18),
     // baseline cone = x * V'(x) / V(x), scaled by the user Cone Response slider.
@@ -675,36 +693,15 @@ float3 ToneMapDoomSDRToHDR(float3 untonemapped_bt709, DoomHableParams hable_para
     tonemapped = ApplyVanillaPlusHable(graded_bt709, sdr_vanilla_smooth, peak, hable_params);
   }
 
-  // Optionally align HDR hue toward unclamped vanilla SDR Hable in the isoluminant plane while
-  // preserving HDR luminance and unclipped fire/lava/particle chroma magnitude.
-  float hue_strength = saturate(CUSTOM_COLOR_GRADE_HUE_SHIFT);
-  if (CUSTOM_HUE_CORRECTION_MODE >= 0.5f && hue_strength > 0.f) {
-    float3 hdr_color = max(0.f, tonemapped);
-    float3 sdr_ref = max(0.f, sdr_vanilla_smooth);
-    float hdr_y = renodx::color::y::from::BT709(hdr_color);
-    float ref_y = renodx::color::y::from::BT709(sdr_ref);
-    float3 hdr_c = hdr_color - hdr_y;
-    float3 ref_c = sdr_ref - ref_y;
-    float hdr_len = length(hdr_c);
-    float ref_len = length(ref_c);
-    if (hdr_len > 1e-6f && ref_len > 1e-6f) {
-      float w = hue_strength * smoothstep(0.005f, 0.05f, ref_len);
-      float3 blended_dir = lerp(hdr_c / hdr_len, ref_c / ref_len, w);
-      float blended_len = length(blended_dir);
-      if (blended_len > 1e-6f) {
-        tonemapped = hdr_y + (blended_dir / blended_len) * hdr_len;
-        float min_ch = min(tonemapped.r, min(tonemapped.g, tonemapped.b));
-        if (min_ch < 0.f && hdr_y > 1e-6f) {
-          tonemapped = lerp(hdr_y.xxx, tonemapped, hdr_y / (hdr_y - min_ch));
-        }
-        tonemapped = max(0.f, tonemapped);
-      }
-    }
+  // HDR Blowout: blend hue and chroma toward the SDR Hable curve while keeping HDR luminance.
+  float hdr_blowout = saturate(RENODX_TONE_MAP_BLOWOUT);
+  if (hdr_blowout > 0.f) {
+    float hdr_y = renodx::color::y::from::BT709(tonemapped);
+    float3 blended = lerp(tonemapped, sdr_vanilla_smooth, hdr_blowout);
+    float blended_y = renodx::color::y::from::BT709(blended);
+    tonemapped = blended * (blended_y > 1e-6f ? (hdr_y / blended_y) : 1.f);
   }
-  float tm_max = max(tonemapped.r, max(tonemapped.g, tonemapped.b));
-  if (tm_max > peak) {
-    tonemapped *= (peak / tm_max);
-  }
+  tonemapped = min(max(tonemapped, 0.f), peak);
   tonemapped = ApplySaturationBlowoutHueCorrectionHighlightSaturation(tonemapped, sdr_vanilla_smooth, graded_lum, cg_config);
   return max(0.f, tonemapped);
 }

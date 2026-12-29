@@ -13,14 +13,20 @@
 #endif
 
 #include <Windows.h>
+#include <detours.h>
+#include <intrin.h>
 
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 
 #include <embed/shaders.h>
 
+#include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include "../../mods/shader.hpp"
@@ -46,6 +52,108 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 ShaderInjectData shader_injection;
 
 float current_settings_mode = 0;
+float ghosts_raw_mouse_fix = 1.f;
+
+std::atomic<HWND> game_window{nullptr};
+std::atomic_bool raw_mouse_capture_active{false};
+std::atomic<LONG> raw_delta_x{0};
+std::atomic<LONG> raw_delta_y{0};
+std::atomic<int> last_center_x{0};
+std::atomic<int> last_center_y{0};
+std::atomic<ULONGLONG> last_set_cursor_tick{0};
+std::atomic<DWORD> raw_input_thread_id{0};
+std::atomic_bool logged_raw_mouse_active{false};
+
+std::uintptr_t game_image_start = 0;
+std::uintptr_t game_image_end = 0;
+std::once_flag raw_input_thread_once;
+bool mouse_hooks_installed = false;
+
+decltype(&GetCursorPos) original_get_cursor_pos = nullptr;
+decltype(&SetCursorPos) original_set_cursor_pos = nullptr;
+decltype(&SetPriorityClass) original_set_priority_class = nullptr;
+
+LRESULT CALLBACK RawMouseWndProc(HWND hwnd, UINT msg, WPARAM w_param, LPARAM l_param) {
+  if (msg == WM_INPUT) {
+    RAWINPUT raw = {};
+    UINT size = sizeof(raw);
+    if (GetRawInputData(
+            reinterpret_cast<HRAWINPUT>(l_param),
+            RID_INPUT,
+            &raw,
+            &size,
+            sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1)) {
+      if (raw.header.dwType == RIM_TYPEMOUSE
+          && (raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u
+          && raw_mouse_capture_active.load(std::memory_order_relaxed)) {
+        raw_delta_x.fetch_add(raw.data.mouse.lLastX, std::memory_order_relaxed);
+        raw_delta_y.fetch_add(raw.data.mouse.lLastY, std::memory_order_relaxed);
+      }
+    }
+    return 0;
+  }
+  return DefWindowProcW(hwnd, msg, w_param, l_param);
+}
+
+BOOL WINAPI HookSetCursorPos(int x, int y) {
+  const auto ret_addr = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+  const bool from_game_exe = (ret_addr >= game_image_start && ret_addr < game_image_end);
+  if (from_game_exe && ghosts_raw_mouse_fix >= 0.5f) {
+    const HWND target_hwnd = game_window.load(std::memory_order_relaxed);
+    if (target_hwnd != nullptr && GetForegroundWindow() == target_hwnd) {
+      last_center_x.store(x, std::memory_order_relaxed);
+      last_center_y.store(y, std::memory_order_relaxed);
+      last_set_cursor_tick.store(GetTickCount64(), std::memory_order_relaxed);
+      raw_mouse_capture_active.store(true, std::memory_order_relaxed);
+    }
+  }
+  return original_set_cursor_pos(x, y);
+}
+
+BOOL WINAPI HookGetCursorPos(LPPOINT pt) {
+  const BOOL ok = original_get_cursor_pos(pt);
+  if (ok == FALSE || pt == nullptr || ghosts_raw_mouse_fix < 0.5f) return ok;
+
+  const auto ret_addr = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+  const bool from_game_exe = (ret_addr >= game_image_start && ret_addr < game_image_end);
+  if (!from_game_exe) return ok;
+
+  const HWND target_hwnd = game_window.load(std::memory_order_relaxed);
+  const bool foreground = (target_hwnd != nullptr && GetForegroundWindow() == target_hwnd);
+  const bool recently_centered =
+      ((GetTickCount64() - last_set_cursor_tick.load(std::memory_order_relaxed)) <= 200u);
+
+  CURSORINFO cursor_info = {.cbSize = sizeof(CURSORINFO)};
+  const bool cursor_hidden =
+      (GetCursorInfo(&cursor_info) != FALSE) && ((cursor_info.flags & CURSOR_SHOWING) == 0u);
+
+  if (foreground && recently_centered && cursor_hidden) {
+    raw_mouse_capture_active.store(true, std::memory_order_relaxed);
+    const LONG dx = raw_delta_x.exchange(0, std::memory_order_relaxed);
+    const LONG dy = raw_delta_y.exchange(0, std::memory_order_relaxed);
+    pt->x = last_center_x.load(std::memory_order_relaxed) + dx;
+    pt->y = last_center_y.load(std::memory_order_relaxed) + dy;
+    if (!logged_raw_mouse_active.exchange(true, std::memory_order_relaxed)) {
+      reshade::log::message(reshade::log::level::info, "CODGHOSTS: Raw mouse input active.");
+    }
+  } else {
+    raw_mouse_capture_active.store(false, std::memory_order_relaxed);
+    raw_delta_x.store(0, std::memory_order_relaxed);
+    raw_delta_y.store(0, std::memory_order_relaxed);
+  }
+  return ok;
+}
+
+BOOL WINAPI HookSetPriorityClass(HANDLE h_process, DWORD dw_priority_class) {
+  if (ghosts_raw_mouse_fix >= 0.5f
+      && h_process == GetCurrentProcess()
+      && (dw_priority_class == HIGH_PRIORITY_CLASS
+          || dw_priority_class == ABOVE_NORMAL_PRIORITY_CLASS
+          || dw_priority_class == REALTIME_PRIORITY_CLASS)) {
+    dw_priority_class = NORMAL_PRIORITY_CLASS;
+  }
+  return original_set_priority_class(h_process, dw_priority_class);
+}
 
 constexpr float TONE_MAP_TYPE_VANILLA = 0.f;
 constexpr float TONE_MAP_TYPE_RENODRT = 3.f;
@@ -548,6 +656,16 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value - 1.f; },
         .is_visible = []() { return false; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "GhostsRawMouseFix",
+        .binding = &ghosts_raw_mouse_fix,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .label = "Raw Mouse & Priority Fix",
+        .section = "Advanced",
+        .tooltip = "Replaces legacy GetCursorPos/SetCursorPos polling with true WM_INPUT raw mouse deltas and prevents HIGH_PRIORITY_CLASS input starvation.",
+        .is_global = true,
+    },
 };
 
 const std::unordered_map<std::string, reshade::api::format> UPGRADE_TARGETS = {
@@ -591,9 +709,72 @@ void OnPresent(reshade::api::command_queue* queue,
                const reshade::api::rect* dest_rect,
                uint32_t dirty_rect_count,
                const reshade::api::rect* dirty_rects) {
-  auto* device = queue->get_device();
-  if (device->get_api() == reshade::api::device_api::opengl) {
-    shader_injection.custom_flip_uv_y = 1.f;
+  if (swapchain != nullptr) {
+    game_window.store(static_cast<HWND>(swapchain->get_hwnd()), std::memory_order_relaxed);
+  }
+
+  std::call_once(raw_input_thread_once, []() {
+    if (ghosts_raw_mouse_fix >= 0.5f && original_set_priority_class != nullptr) {
+      const DWORD priority = GetPriorityClass(GetCurrentProcess());
+      if (priority == HIGH_PRIORITY_CLASS
+          || priority == ABOVE_NORMAL_PRIORITY_CLASS
+          || priority == REALTIME_PRIORITY_CLASS) {
+        original_set_priority_class(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+      }
+    }
+
+    // Dedicated message-only window thread sleeps in GetMessageW at 0% CPU and
+    // never touches IW6's PeekMessage loop.
+    std::thread([]() {
+      raw_input_thread_id.store(GetCurrentThreadId(), std::memory_order_relaxed);
+      const HINSTANCE instance = GetModuleHandleW(nullptr);
+      const WNDCLASSEXW wc = {
+          .cbSize = sizeof(WNDCLASSEXW),
+          .lpfnWndProc = RawMouseWndProc,
+          .hInstance = instance,
+          .lpszClassName = L"RenoDXGhostsRawMouse",
+      };
+      RegisterClassExW(&wc);
+
+      if (HWND raw_hwnd = CreateWindowExW(
+              0,
+              wc.lpszClassName,
+              L"",
+              0,
+              0,
+              0,
+              0,
+              0,
+              HWND_MESSAGE,
+              nullptr,
+              instance,
+              nullptr);
+          raw_hwnd != nullptr) {
+        const RAWINPUTDEVICE rid = {
+            .usUsagePage = 0x01,
+            .usUsage = 0x02,
+            .dwFlags = RIDEV_INPUTSINK,
+            .hwndTarget = raw_hwnd,
+        };
+        if (RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE) {
+          MSG msg = {};
+          while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+          }
+        }
+        DestroyWindow(raw_hwnd);
+      }
+      UnregisterClassW(wc.lpszClassName, instance);
+      raw_input_thread_id.store(0, std::memory_order_relaxed);
+    }).detach();
+  });
+
+  if (renodx::mods::swapchain::use_device_proxy) {
+    auto* device = queue->get_device();
+    if (device->get_api() == reshade::api::device_api::opengl) {
+      shader_injection.custom_flip_uv_y = 1.f;
+    }
   }
 }
 
@@ -727,9 +908,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           bool use_device_proxy = setting->GetValue() == 1.f;
           renodx::mods::swapchain::use_device_proxy = use_device_proxy;
           renodx::mods::swapchain::set_color_space = !use_device_proxy;
-          if (use_device_proxy) {
-            reshade::register_event<reshade::addon_event::present>(OnPresent);
-          } else {
+          if (!use_device_proxy) {
             shader_injection.custom_flip_uv_y = 0.f;
           }
           settings.push_back(setting);
@@ -837,11 +1016,66 @@ for (const auto old_format : scene_intermediate_formats) {
   }
 }
 
+        if (HMODULE exe_module = GetModuleHandleW(nullptr); exe_module != nullptr) {
+          const auto base = reinterpret_cast<std::uintptr_t>(exe_module);
+          const auto* dos_header = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+          if (dos_header->e_magic == IMAGE_DOS_SIGNATURE) {
+            const auto* nt_headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos_header->e_lfanew);
+            if (nt_headers->Signature == IMAGE_NT_SIGNATURE) {
+              game_image_start = base;
+              game_image_end = base + nt_headers->OptionalHeader.SizeOfImage;
+            }
+          }
+        }
+
+        reshade::register_event<reshade::addon_event::present>(OnPresent);
+
+        if (!mouse_hooks_installed && game_image_end > game_image_start) {
+          HMODULE user32 = GetModuleHandleW(L"user32.dll");
+          HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+          if (user32 != nullptr && kernel32 != nullptr) {
+            original_get_cursor_pos = reinterpret_cast<decltype(&GetCursorPos)>(GetProcAddress(user32, "GetCursorPos"));
+            original_set_cursor_pos = reinterpret_cast<decltype(&SetCursorPos)>(GetProcAddress(user32, "SetCursorPos"));
+            original_set_priority_class = reinterpret_cast<decltype(&SetPriorityClass)>(GetProcAddress(kernel32, "SetPriorityClass"));
+
+            if (original_get_cursor_pos != nullptr
+                && original_set_cursor_pos != nullptr
+                && original_set_priority_class != nullptr) {
+              DetourTransactionBegin();
+              DetourUpdateThread(GetCurrentThread());
+              LONG err = DetourAttach(&reinterpret_cast<PVOID&>(original_get_cursor_pos), HookGetCursorPos);
+              if (err == NO_ERROR) {
+                err = DetourAttach(&reinterpret_cast<PVOID&>(original_set_cursor_pos), HookSetCursorPos);
+              }
+              if (err == NO_ERROR) {
+                err = DetourAttach(&reinterpret_cast<PVOID&>(original_set_priority_class), HookSetPriorityClass);
+              }
+              if (err == NO_ERROR && DetourTransactionCommit() == NO_ERROR) {
+                mouse_hooks_installed = true;
+              } else {
+                DetourTransactionAbort();
+              }
+            }
+          }
+        }
+
         initialized = true;
       }
 
       break;
     case DLL_PROCESS_DETACH:
+      if (const DWORD thread_id = raw_input_thread_id.exchange(0, std::memory_order_relaxed); thread_id != 0u) {
+        PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+      }
+      if (mouse_hooks_installed) {
+        DetourTransactionBegin();
+        DetourUpdateThread(GetCurrentThread());
+        DetourDetach(&reinterpret_cast<PVOID&>(original_get_cursor_pos), HookGetCursorPos);
+        DetourDetach(&reinterpret_cast<PVOID&>(original_set_cursor_pos), HookSetCursorPos);
+        DetourDetach(&reinterpret_cast<PVOID&>(original_set_priority_class), HookSetPriorityClass);
+        DetourTransactionCommit();
+        mouse_hooks_installed = false;
+      }
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
       reshade::unregister_addon(h_module);
       break;

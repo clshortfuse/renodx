@@ -62,7 +62,7 @@ float3 ApplyWaWColorTransform(float3 color)
 
     float3 tint =
         colorTintBase.rgb
-        + colorTintDelta.rgb * luminance;
+        + colorTintDelta.rgb * saturate(luminance);
 
     return
         adjustedColor * tint

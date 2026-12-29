@@ -4,6 +4,7 @@ sampler2D colorMapSampler : register(s0);
 sampler2D godRaysSampler : register(s4);
 float4 glowApply : register(c5);
 // Matches shared.h / ShaderInjectData without importing the tone-map library.
+float4 tonemapControls : register(c51);
 float4 bloomControls : register(c59);
 
 float SafePositive(float value) {
@@ -19,15 +20,19 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
     float3 rays = SafePositive(tex2D(godRaysSampler, uv).rgb);
     float3 glow = bloom * SafePositive(glowApply.w)
                 + rays * SafePositive(glowApply.z);
-    // Bloom is added AFTER scene tone mapping. Roll off its HDR peaks here
-    // so blurred fire cannot overwhelm the detailed, already-mapped flame.
-    // Preserve dim halos and RGB ratios; avoid a flat per-channel clamp.
-    float peak = max(glow.r, max(glow.g, glow.b));
-    float shoulder = max(peak - 0.25f, 0.0f);
-    float mappedPeak = 0.25f + shoulder / (1.0f + shoulder / 0.75f);
-    glow *= (peak > 0.25f) ? mappedPeak / peak : 1.0f;
+
+    // Vanilla uses native Screen blend; keep it unaltered except Bloom Strength.
+    // HDR uses additive blend in 2.2-encoded space AFTER scene tone mapping, so
+    // roll off high bloom peaks while preserving dim halos and RGB ratios so
+    // blurred fire cannot push the already-tonemapped flame past Peak White.
+    if (abs(tonemapControls.x) >= 0.5f) {
+        float peak = max(glow.r, max(glow.g, glow.b));
+        float shoulder = max(peak - 0.20f, 0.0f);
+        float mappedPeak = 0.20f + shoulder / (1.0f + shoulder / 0.35f);
+        glow *= (peak > 0.20f) ? mappedPeak / peak : 1.0f;
+    }
+
     glow = SafePositive(glow * SafePositive(bloomControls.y));
     // Preserve original zero alpha. Bloom must not introduce scene opacity.
-    // Preserve HDR energy; only guard the representable FP16 range.
     return float4(glow, 0.0f);
 }

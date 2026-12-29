@@ -7,7 +7,11 @@
 #include <include/reshade_api_resource.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <mutex>
+#include <shared_mutex>
 #define ImTextureID ImU64
 
 #define DEBUG_LEVEL_0
@@ -27,7 +31,7 @@
 #include "./scene_hud.hpp"
 #include "./shared.h"
 
-#ifndef RENODX_PSYCHOV30_SLIDER_LAYOUT_VERSION
+#ifndef RENODX_PSYCHOV35_SLIDER_LAYOUT_VERSION
 #error "RESIDENTEVIL5: shared.h is outdated."
 #endif
 
@@ -39,7 +43,8 @@ namespace {
 
 constexpr float TONE_MAP_TYPE_VANILLA = 0.f;
 constexpr float TONE_MAP_TYPE_RENODRT = 3.f;
-constexpr float TONE_MAP_TYPE_PSYCHOV30 = 24.f;
+constexpr float TONE_MAP_TYPE_PRISM = 31.f;
+constexpr float TONE_MAP_TYPE_PSYCHOV35 = 35.f;
 constexpr float SWAP_CHAIN_ENCODING_SCRGB = 5.f;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
@@ -55,6 +60,85 @@ float current_settings_mode = 0.f;
 float force_windowed_borderless = 0.f;
 bool initialized = false;
 
+struct __declspec(uuid("4c78a112-8b9f-4e6a-9d51-3b7f2c9e61a4")) CameraExposureState {
+  std::shared_mutex mutex;
+  std::chrono::steady_clock::time_point last_present = {};
+  float frame_seconds = 1.f / 60.f;
+  float filtered_stops = 0.f;
+  bool initialized = false;
+  bool updated_this_frame = false;
+};
+
+void OnInitCameraExposure(reshade::api::device* device) {
+  if (device->get_api() == reshade::api::device_api::d3d9) {
+    device->create_private_data<CameraExposureState>();
+  }
+}
+
+void OnDestroyCameraExposure(reshade::api::device* device) {
+  if (device->get_api() == reshade::api::device_api::d3d9) {
+    device->destroy_private_data<CameraExposureState>();
+  }
+}
+
+bool UpdateCameraExposure(
+    reshade::api::command_list* cmd,
+    UINT encode_factor_register,
+    bool reset_on_invalid) {
+  shader_injection.camera_exposure_ready = 0.f;
+  shader_injection.smoothed_camera_exposure = 0.f;
+  auto* device = cmd->get_device();
+  auto* state = device->get_private_data<CameraExposureState>();
+  if (state == nullptr || device->get_api() != reshade::api::device_api::d3d9) return true;
+  if (shader_injection.tone_map_type <= 0.5f || shader_injection.diffuse_white_nits <= 0.f
+      || shader_injection.peak_white_nits <= 0.f) {
+    std::unique_lock lock(state->mutex);
+    state->initialized = false;
+    return true;
+  }
+  // Read D3D9 shader constants before acquiring state->mutex so D3D9's
+  // D3DCREATE_MULTITHREADED device lock is never nested inside state->mutex.
+  float encode_factor[4] = {};
+  const bool valid_factor =
+      SUCCEEDED(reinterpret_cast<IDirect3DDevice9*>(device->get_native())
+                    ->GetPixelShaderConstantF(encode_factor_register, encode_factor, 1))
+      && std::isfinite(encode_factor[1]) && encode_factor[1] > 1.e-4f;
+  std::unique_lock lock(state->mutex);
+  if (!valid_factor) {
+    if (reset_on_invalid) state->initialized = false;
+    return true;
+  }
+  if (!state->updated_this_frame || !state->initialized) {
+    const float target_stops = std::log2(encode_factor[1]);
+    if (!state->initialized) {
+      state->filtered_stops = target_stops;
+      state->initialized = true;
+    } else {
+      const float difference = target_stops - state->filtered_stops;
+      // Continuous onset across a 0.05-stop noise band avoids jitter around
+      // small highlights while retaining the engine's steady-state bounds.
+      const float response = std::copysign(std::max(std::abs(difference) - 0.05f, 0.f), difference);
+      const float tau_seconds = (response < 0.f) ? 3.0f : 1.5f;
+      const float max_rate_stops_per_sec = (response < 0.f) ? 0.4f : 0.75f;
+      const float step = response * -std::expm1(-state->frame_seconds / tau_seconds);
+      const float max_step = max_rate_stops_per_sec * state->frame_seconds;
+      state->filtered_stops += std::clamp(step, -max_step, max_step);
+    }
+    state->updated_this_frame = true;
+  }
+  shader_injection.smoothed_camera_exposure = std::exp2(state->filtered_stops);
+  shader_injection.camera_exposure_ready = 1.f;
+  return true;
+}
+
+bool OnBloomExposureDraw(reshade::api::command_list* cmd) {
+  return UpdateCameraExposure(cmd, 48u, false);
+}
+
+bool OnSceneResolveExposureDraw(reshade::api::command_list* cmd) {
+  return UpdateCameraExposure(cmd, 0u, true);
+}
+
 bool IsAdvancedMode() {
   return current_settings_mode >= 2.f;
 }
@@ -67,8 +151,8 @@ bool IsRenoDRTEnabled() {
   return shader_injection.tone_map_type == TONE_MAP_TYPE_RENODRT;
 }
 
-bool IsPsychoV30Enabled() {
-  return shader_injection.tone_map_type == TONE_MAP_TYPE_PSYCHOV30;
+bool IsPsychoV35Enabled() {
+  return shader_injection.tone_map_type == TONE_MAP_TYPE_PSYCHOV35;
 }
 
 bool IsCustomToneMapperEnabled() {
@@ -172,6 +256,27 @@ bool OnCreatePostProcessResource(
   return true;
 }
 
+bool OnCreateD3D9Swapchain(
+#if RESHADE_API_VERSION >= 17
+    reshade::api::device_api device_api,
+#endif
+    reshade::api::swapchain_desc& desc,
+    void*) {
+#if RESHADE_API_VERSION >= 17
+  if (device_api != reshade::api::device_api::d3d9) return false;
+#endif
+  // RE5 creates its initial windowed D3D9 device with D3DFMT_UNKNOWN, which
+  // resolves to b8g8r8x8_unorm (D3DFMT_X8R8G8B8). The D3D9->D3D12 compatibility
+  // shared resource requires b8g8r8a8_unorm on frame 1 before the FP16 clone
+  // is prepared after the first Present.
+  if (desc.back_buffer.texture.format == reshade::api::format::unknown
+      || desc.back_buffer.texture.format == reshade::api::format::b8g8r8x8_unorm) {
+    desc.back_buffer.texture.format = reshade::api::format::b8g8r8a8_unorm;
+    return true;
+  }
+  return false;
+}
+
 void ApplySwapChainEncoding(float encoding) {
   renodx::mods::swapchain::SetUseHDR10(false);
   renodx::mods::swapchain::use_resize_buffer = encoding < 4.f;
@@ -255,12 +360,13 @@ renodx::utils::settings::Settings settings = {
         .can_reset = true,
         .label = "Tone Mapper",
         .section = "Grading",
-        .tooltip = "Vanilla uses the game's SDR curve. RenoDRT and PsychoV30 are the HDR tone mappers.",
-        .labels = {"Vanilla", "RenoDRT", "PsychoV30"},
+        .tooltip = "Vanilla uses the game's SDR curve. RenoDRT, PsychoV35, and PrismTM are the HDR tone mappers.",
+        .labels = {"Vanilla", "RenoDRT", "PsychoV35", "PrismTM"},
         .parse = [](float value) {
-          if (value == 1.f) return TONE_MAP_TYPE_RENODRT;
-          if (value == 2.f) return TONE_MAP_TYPE_PSYCHOV30;
-          return TONE_MAP_TYPE_VANILLA;
+          if (value < 0.5f) return TONE_MAP_TYPE_VANILLA;
+          if (value < 1.5f) return TONE_MAP_TYPE_RENODRT;
+          if (value < 2.5f) return TONE_MAP_TYPE_PSYCHOV35;
+          return TONE_MAP_TYPE_PRISM;
         },
     },
     new renodx::utils::settings::Setting{
@@ -322,9 +428,9 @@ renodx::utils::settings::Settings settings = {
         .default_value = 50.f,
         .label = "Highlight Saturation",
         .section = "Grading",
-        .tooltip = "Adds or removes highlight color in RenoDRT.",
+        .tooltip = "Adds or removes highlight color.",
         .max = 100.f,
-        .is_enabled = []() { return IsRenoDRTEnabled(); },
+        .is_enabled = []() { return IsCustomToneMapperEnabled(); },
         .is_visible = []() { return IsIntermediateMode(); },
         .parse = [](float value) { return value * 0.02f; },
     },
@@ -345,66 +451,79 @@ renodx::utils::settings::Settings settings = {
         .default_value = 0.f,
         .label = "Flare",
         .section = "Grading",
-        .tooltip = "RenoDRT flare/glare compensation.",
+        .tooltip = "Flare/glare compensation.",
         .max = 100.f,
-        .is_enabled = []() { return IsRenoDRTEnabled(); },
+        .is_enabled = []() { return IsCustomToneMapperEnabled(); },
         .is_visible = []() { return IsIntermediateMode(); },
         .parse = [](float value) { return value * 0.02f; },
     },
 
     // ------------------------------------------------------------
-    // PsychoV30 / V35 controls (matching RE6 saved setting keys)
+    // PsychoV35 controls (PrismTM uses fixed matrices + general controls)
     // ------------------------------------------------------------
 
     new renodx::utils::settings::Setting{
-        .key = "PsychoV24Compression",
-        .binding = &shader_injection.psychov30_compression,
+        .key = "PsychoV35Compression",
+        .binding = &shader_injection.psychov35_compression,
         .default_value = 0.f,
-        .label = "PsychoV30 Compression",
+        .label = "PsychoV35 Compression",
         .section = "Grading",
-        .tooltip = "PsychoV30 shoulder/curve shape. 0 = auto. 50 = 1.00. 100 = 2.00. 200 = 4.00.",
+        .tooltip = "PsychoV35 shoulder curve. 0 = auto compression, 50 = 1.00, 100 = 2.00.",
+        .min = 0.f,
+        .max = 400.f,
+        .format = "%.2f",
+        .is_enabled = []() { return IsPsychoV35Enabled(); },
+        .parse = [](float value) { return value * 0.02f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PsychoV35ConeResponse",
+        .binding = &shader_injection.psychov35_cone_response,
+        .default_value = 50.f,
+        .label = "PsychoV35 Cone Response",
+        .section = "Grading",
+        .tooltip = "Scales PsychoV35 cone response. 50 = 1.00 neutral.",
+        .min = 0.5f,
+        .max = 100.f,
+        .format = "%.2f",
+        .is_enabled = []() { return IsPsychoV35Enabled(); },
+        .parse = [](float value) { return value * 0.02f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PsychoV35Purity",
+        .binding = &shader_injection.psychov35_purity,
+        .default_value = 100.f,
+        .label = "PsychoV35 Purity",
+        .section = "Grading",
+        .tooltip = "Controls PsychoV35 adaptation-relative LMS purity. 100% = neutral.",
         .min = 0.f,
         .max = 200.f,
-        .format = "%.2f",
-        .is_enabled = []() { return IsPsychoV30Enabled(); },
-        .parse = [](float value) { return value * 0.02f; },
+        .format = "%.0f%%",
+        .is_enabled = []() { return IsPsychoV35Enabled(); },
+        .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
-        .key = "PsychoV24ConeResponse",
-        .binding = &shader_injection.psychov30_cone_response,
-        .default_value = 50.f,
-        .label = "PsychoV30 Cone Response",
-        .section = "Grading",
-        .tooltip = "Scales PsychoV30 cone response. 50 = 1.00 neutral. Higher values increase contrast/purity.",
-        .min = 0.f,
-        .max = 100.f,
-        .format = "%.2f",
-        .is_enabled = []() { return IsPsychoV30Enabled(); },
-        .parse = [](float value) { return value * 0.02f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "PsychoV24GamutCompression",
-        .binding = &shader_injection.psychov30_gamut_compression,
+        .key = "PsychoV35GamutCompression",
+        .binding = &shader_injection.psychov35_gamut_compression,
         .default_value = 100.f,
-        .label = "PsychoV30 Gamut Compression",
+        .label = "PsychoV35 Gamut Compression",
         .section = "Grading",
-        .tooltip = "PsychoV30 gamut compression strength.",
+        .tooltip = "PsychoV35 gamut compression strength.",
         .min = 0.f,
         .max = 100.f,
-        .format = "%.2f",
-        .is_enabled = []() { return IsPsychoV30Enabled(); },
+        .format = "%.0f%%",
+        .is_enabled = []() { return IsPsychoV35Enabled(); },
         .is_visible = []() { return IsAdvancedMode(); },
         .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
-        .key = "PsychoV24GamutMode",
-        .binding = &shader_injection.psychov30_gamut_mode,
+        .key = "PsychoV35GamutMode",
+        .binding = &shader_injection.psychov35_gamut_mode,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
-        .label = "PsychoV30 Gamut Mode",
+        .label = "PsychoV35 Gamut Mode",
         .section = "Grading",
         .labels = {"BT.709", "BT.2020"},
-        .is_enabled = []() { return IsPsychoV30Enabled(); },
+        .is_enabled = []() { return IsPsychoV35Enabled(); },
         .is_visible = []() { return IsAdvancedMode(); },
     },
 
@@ -418,18 +537,6 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = []() { return IsCustomToneMapperEnabled(); },
         .parse = [](float value) { return value * 0.01f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "MidtoneSeparation",
-        .binding = &shader_injection.midtone_separation,
-        .default_value = 50.f,
-        .label = "Midtone Separation",
-        .section = "Grading",
-        .tooltip = "Adjusts contrast around 18% gray. 50 preserves the game's authored contrast. Requires scene grading.",
-        .min = 0.f,
-        .max = 100.f,
-        .is_enabled = []() { return IsCustomToneMapperEnabled() && shader_injection.color_grade_strength > 0.f; },
-        .parse = [](float value) { return 1.f + value * 0.005f; },
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapScaling",
@@ -633,22 +740,38 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "PsychoV30",
+        .label = "PsychoV35",
         .section = "Options",
         .group = "button-line-1",
         .on_change = []() {
           renodx::utils::settings::ResetSettings();
           renodx::utils::settings::UpdateSettings({
               {"ToneMapType", 2.f},
-              {"PsychoV24Compression", 200.f},
-              {"PsychoV24ConeResponse", 60.f},
-              {"PsychoV24GamutCompression", 100.f},
-              {"PsychoV24GamutMode", 1.f},
+              {"PsychoV35Compression", 0.f},
+              {"PsychoV35ConeResponse", 50.f},
+              {"PsychoV35Purity", 100.f},
+              {"PsychoV35GamutCompression", 100.f},
+              {"PsychoV35GamutMode", 1.f},
               {"ColorGradeHighlights", 50.f},
               {"ColorGradeShadows", 50.f},
               {"ColorGradeContrast", 50.f},
               {"ColorGradeSaturation", 50.f},
-              {"ColorGradeBlowout", 0.f},
+          });
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .label = "PrismTM",
+        .section = "Options",
+        .group = "button-line-1",
+        .on_change = []() {
+          renodx::utils::settings::ResetSettings();
+          renodx::utils::settings::UpdateSettings({
+              {"ToneMapType", 3.f},
+              {"ColorGradeHighlights", 50.f},
+              {"ColorGradeShadows", 50.f},
+              {"ColorGradeContrast", 50.f},
+              {"ColorGradeSaturation", 50.f},
           });
         },
     },
@@ -671,44 +794,25 @@ void OnPresetOff() {
       {"ColorGradeHighlightSaturation", 50.f},
       {"ColorGradeBlowout", 0.f},
       {"ColorGradeFlare", 0.f},
-      {"PsychoV24Compression", 200.f},
-      {"PsychoV24ConeResponse", 50.f},
-      {"PsychoV24GamutCompression", 100.f},
-      {"PsychoV24GamutMode", 1.f},
+      {"PsychoV35Compression", 0.f},
+      {"PsychoV35ConeResponse", 50.f},
+      {"PsychoV35Purity", 100.f},
+      {"PsychoV35GamutCompression", 100.f},
+      {"PsychoV35GamutMode", 1.f},
       {"ColorGradeScene", 100.f},
-      {"MidtoneSeparation", 50.f},
   });
 }
 
-void OnPresent(
-    reshade::api::command_queue* queue,
-    reshade::api::swapchain* swapchain,
-    const reshade::api::rect*,
-    const reshade::api::rect*,
-    uint32_t,
-    const reshade::api::rect*) {
-  auto* device = queue->get_device();
-  if (device->get_api() == reshade::api::device_api::opengl) {
-    shader_injection.custom_flip_uv_y = 1.f;
-  }
+void ApplyWindowedBorderless(HWND hwnd) {
+  if (force_windowed_borderless < 0.5f || hwnd == nullptr || !IsWindow(hwnd) || IsIconic(hwnd)) return;
 
-  if (force_windowed_borderless < 0.5f || swapchain == nullptr) return;
-  auto* hwnd = reinterpret_cast<HWND>(swapchain->get_hwnd());
-  if (hwnd == nullptr || !IsWindow(hwnd)) return;
-
-  HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-  MONITORINFO monitor_info = {};
-  monitor_info.cbSize = sizeof(monitor_info);
-  if (!GetMonitorInfoW(monitor, &monitor_info)) return;
-
-  const RECT& monitor_rect = monitor_info.rcMonitor;
   const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
   const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
 
   LONG_PTR borderless_style = style;
   borderless_style &= ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU
                         | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
-  borderless_style |= WS_POPUP | WS_VISIBLE;
+  borderless_style |= WS_POPUP;
 
   LONG_PTR borderless_ex_style = ex_style;
   borderless_ex_style &= ~(WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE);
@@ -720,8 +824,16 @@ void OnPresent(
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, borderless_ex_style);
   }
 
+  if (!IsWindowVisible(hwnd)) return;
+
+  HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO monitor_info = {};
+  monitor_info.cbSize = sizeof(monitor_info);
+  if (!GetMonitorInfoW(monitor, &monitor_info)) return;
+
+  const RECT& monitor_rect = monitor_info.rcMonitor;
   RECT window_rect = {};
-  GetWindowRect(hwnd, &window_rect);
+  if (!GetWindowRect(hwnd, &window_rect)) return;
   const int target_x = monitor_rect.left;
   const int target_y = monitor_rect.top;
   const int target_width = monitor_rect.right - monitor_rect.left;
@@ -732,14 +844,59 @@ void OnPresent(
                             || (window_rect.right - window_rect.left) != target_width
                             || (window_rect.bottom - window_rect.top) != target_height;
   if (needs_resize || borderless_style != style || borderless_ex_style != ex_style) {
+    // SWP_ASYNCWINDOWPOS avoids cross-thread SendMessage deadlocks (AppHangB1)
+    // when RE5's dedicated render thread (RenderingThread=ON) calls Present.
     SetWindowPos(
         hwnd,
-        HWND_TOP,
+        nullptr,
         target_x,
         target_y,
         target_width,
         target_height,
-        SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE
+            | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+  }
+}
+
+void OnInitSwapchain(reshade::api::swapchain* swapchain, bool) {
+  if (swapchain == nullptr) return;
+  auto* device = swapchain->get_device();
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d9) return;
+  ApplyWindowedBorderless(reinterpret_cast<HWND>(swapchain->get_hwnd()));
+}
+
+void OnPresent(
+    reshade::api::command_queue* queue,
+    reshade::api::swapchain* swapchain,
+    const reshade::api::rect*,
+    const reshade::api::rect*,
+    uint32_t,
+    const reshade::api::rect*) {
+  auto* device = queue->get_device();
+  if (auto* state = device->get_private_data<CameraExposureState>()) {
+    const auto now = std::chrono::steady_clock::now();
+    std::unique_lock lock(state->mutex);
+    if (state->last_present != std::chrono::steady_clock::time_point{}) {
+      state->frame_seconds = std::chrono::duration<float>(now - state->last_present).count();
+      state->frame_seconds = std::clamp(state->frame_seconds, 0.f, 0.1f);
+    }
+    state->last_present = now;
+    state->updated_this_frame = false;
+  }
+  if (device->get_api() == reshade::api::device_api::opengl) {
+    shader_injection.custom_flip_uv_y = 1.f;
+  }
+
+  if (swapchain != nullptr && device->get_api() == reshade::api::device_api::d3d9) {
+    ApplyWindowedBorderless(reinterpret_cast<HWND>(swapchain->get_hwnd()));
+  }
+}
+
+void OnSceneResolveDrawn(reshade::api::command_list* cmd) {
+  if (IsCustomToneMapperEnabled()
+      && shader_injection.peak_white_nits > 0.f
+      && shader_injection.diffuse_white_nits > 0.f) {
+    re5_scene_hud::MarkSceneRendered(cmd);
   }
 }
 
@@ -789,13 +946,18 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
             },
         };
 
+        reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateD3D9Swapchain);
+        reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
         reshade::register_event<reshade::addon_event::present>(OnPresent);
+        reshade::register_event<reshade::addon_event::init_device>(OnInitCameraExposure);
+        reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyCameraExposure);
         reshade::register_event<reshade::addon_event::create_resource>(OnCreatePostProcessResource);
 
         // Register scene/HUD copy observers before OnCopyPostProcess* because
         // OnCopyPostProcess* returns true when executing FP16 copies.
         reshade::register_event<reshade::addon_event::init_device>(re5_scene_hud::OnInitDevice);
         reshade::register_event<reshade::addon_event::destroy_device>(re5_scene_hud::OnDestroyDevice);
+        reshade::register_event<reshade::addon_event::destroy_swapchain>(re5_scene_hud::OnDestroySwapchain);
         reshade::register_event<reshade::addon_event::destroy_command_list>(re5_scene_hud::OnResetCommandList);
         reshade::register_event<reshade::addon_event::present>(re5_scene_hud::OnPresent);
         reshade::register_event<reshade::addon_event::copy_resource>(re5_scene_hud::OnCopyResource);
@@ -809,8 +971,31 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
             re5_scene_hud::COVERAGE_ACTION,
             {.command_types = renodx::utils::command_action::COMMAND_TYPE_DIRECT_DRAW});
 
-        custom_shaders.at(0x02F0C447u).on_drawn = OnSceneGradeDrawn;
-        custom_shaders.at(0x6D8A3AB1u).on_drawn = OnSceneGradeDrawn;
+        custom_shaders.at(0x50C62A02u).on_draw = OnBloomExposureDraw;
+
+        constexpr uint32_t SCENE_RESOLVE_SHADERS[] = {
+            0xAF5AC918u,
+            0x0F836722u,
+            0x1DC05394u,
+            0x58703B3Eu,
+        };
+        for (const auto shader_hash : SCENE_RESOLVE_SHADERS) {
+          custom_shaders.at(shader_hash).on_draw = OnSceneResolveExposureDraw;
+          custom_shaders.at(shader_hash).on_drawn = OnSceneResolveDrawn;
+        }
+
+        constexpr uint32_t SCENE_GRADE_SHADERS[] = {
+            0x02F0C447u,
+            0x6D8A3AB1u,
+            0xA4BB9B62u,
+            0xC0D64D03u,
+            0x39222567u,
+            0x7AF990B5u,
+            0xB6096A2Au,
+        };
+        for (const auto shader_hash : SCENE_GRADE_SHADERS) {
+          custom_shaders.at(shader_hash).on_drawn = OnSceneGradeDrawn;
+        }
 
         constexpr uint32_t FINAL_OUTPUT_SHADERS[] = {
             0xE586F2ADu,
@@ -849,7 +1034,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
           auto* setting = new renodx::utils::settings::Setting{
               .key = "SwapChainPreventFullscreen",
               .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-              .default_value = 0.f,
+              .default_value = 1.f,
               .label = "Prevent Fullscreen",
               .section = "Display Output",
               .tooltip = "Prevent exclusive fullscreen for proper HDR",
@@ -933,7 +1118,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
       }
       break;
     case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateD3D9Swapchain);
+      reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyCameraExposure);
+      reshade::unregister_event<reshade::addon_event::init_device>(OnInitCameraExposure);
       reshade::unregister_event<reshade::addon_event::create_resource>(OnCreatePostProcessResource);
       reshade::unregister_event<reshade::addon_event::copy_texture_region>(OnCopyPostProcessTexture);
       reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyPostProcessResource);
@@ -945,6 +1134,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID) {
       reshade::unregister_event<reshade::addon_event::copy_resource>(re5_scene_hud::OnCopyResource);
       reshade::unregister_event<reshade::addon_event::present>(re5_scene_hud::OnPresent);
       reshade::unregister_event<reshade::addon_event::destroy_command_list>(re5_scene_hud::OnResetCommandList);
+      reshade::unregister_event<reshade::addon_event::destroy_swapchain>(re5_scene_hud::OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_device>(re5_scene_hud::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(re5_scene_hud::OnInitDevice);
       reshade::unregister_addon(h_module);

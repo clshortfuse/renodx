@@ -4,7 +4,9 @@
 #include "./shared.h"
 
 bool UseSceneHDR() {
-  return RENODX_TONE_MAP_TYPE > 0.5f && RENODX_DIFFUSE_WHITE_NITS > 0.f;
+  return RENODX_TONE_MAP_TYPE > 0.5f
+         && RENODX_DIFFUSE_WHITE_NITS > 0.f
+         && RENODX_PEAK_WHITE_NITS > 0.f;
 }
 
 float GameHDRExposureRatio(float4 native_factors) {
@@ -23,12 +25,16 @@ float GameHDRExposureRatio(float4 native_factors) {
 
 float3 DecodeGameSRGB(float3 encoded) {
   return lerp(pow(max((encoded + 0.055f) * 0.947867274f, 0.f), 2.4f),
-      encoded * 0.0773993805f, encoded <= 0.03928f);
+              encoded * 0.0773993805f, encoded <= 0.03928f);
+}
+
+float3 DecodeGameSRGBSafe(float3 encoded) {
+  return sign(encoded) * DecodeGameSRGB(abs(encoded));
 }
 
 float3 EncodeGameSRGB(float3 color) {
   return lerp(1.055f * pow(max(color, 0.f), 1.f / 2.4f) - 0.055f,
-      12.92f * color, color <= 0.003131f);
+              12.92f * color, color <= 0.003131f);
 }
 
 float3 CompressGameGamut(float3 linear_bt709) {
@@ -45,13 +51,14 @@ float3 QuantizeGameLut(float3 encoded) {
 
 float3 SampleGameLut(sampler2D table, float3 address) {
   return float3(tex2D(table, address.xx).r,
-      tex2D(table, address.yy).g, tex2D(table, address.zz).b);
+                tex2D(table, address.yy).g,
+                tex2D(table, address.zz).b);
 }
 
 float3 SampleGameLutAtMipZero(sampler2D table, float3 address) {
   return float3(tex2Dlod(table, float4(address.r, 0.5f, 0.f, 0.f)).r,
-      tex2Dlod(table, float4(address.g, 0.5f, 0.f, 0.f)).g,
-      tex2Dlod(table, float4(address.b, 0.5f, 0.f, 0.f)).b);
+                tex2Dlod(table, float4(address.g, 0.5f, 0.f, 0.f)).g,
+                tex2Dlod(table, float4(address.b, 0.5f, 0.f, 0.f)).b);
 }
 
 float GameLutTexelCoordinate(float index) {
@@ -100,36 +107,57 @@ float GameLutWhiteCoordinate(sampler2D table) {
   return low > 0.f ? lerp(0.5f / 1024.f, 1023.5f / 1024.f, low / last_index) : 1.f;
 }
 
-float3 ApplyGameMidtoneSeparation(float3 graded) {
-  // The center of the slider and the unbound register preserve authored contrast.
-  float setting = RENODX_MIDTONE_SEPARATION;
-  float separation = setting == 0.f ? 0.f : clamp((setting - 1.25f) * 2.f, -0.5f, 0.5f);
-  float y = renodx::color::y::from::BT709(graded);
-  // Keep the contrast adjustment uniform across the midtones, fading it
-  // smoothly into black and scene white.
-  float taper = smoothstep(0.f, 0.15f, y) * (1.f - smoothstep(0.85f, 1.f, y));
-  float delta = (0.12f * separation) * (y - 0.18f) * taper;
-  return graded * (1.f + delta / max(y, 1.e-6f));
+float3 CompressGameBloomHalo(float3 bloom, float3 scene) {
+  // Leave the scene grade and bloom independent. Softly limit extreme bloom
+  // halos with a common RGB scale so emitters retain their tint.
+  float maximum = max(bloom.r, max(bloom.g, bloom.b));
+  float scene_maximum = max(scene.r, max(scene.g, scene.b));
+  float knee = 0.15f + 0.15f * clamp(scene_maximum, 0.f, 2.f);
+  float excess = max(maximum - knee, 0.f);
+  const float headroom = 0.45f;
+  float compressed = min(maximum, knee) + headroom * log(1.f + excess / headroom);
+  return bloom * (compressed / max(maximum, 1.e-6f));
+}
+
+float3 ApplyGameTVNoise(
+    float3 color,
+    float2 noise_uv,
+    sampler2D noise_map,
+    sampler2D mask_map,
+    float4 tv_power,
+    float2 tv_uv_offset,
+    float4 tv_scanline,
+    float4 tv_hvsync) {
+  float4 noise_coords = noise_uv.xyxy * tv_power.zwzw + tv_uv_offset.xyxy;
+  float4 noise_a = tex2D(noise_map, noise_coords.xy);
+  float4 noise_b = tex2D(noise_map, noise_coords.zw);
+  float3 noise = (float3(noise_b.yz, noise_a.x) - 0.5f) * (1.f + tv_hvsync.z);
+
+  float y = dot(color, float3(0.299f, 0.587f, 0.114f)) + tv_power.x * noise.z;
+  float cb = dot(color.zxy, float3(0.5f, -0.169f, -0.331f)) + tv_power.y * noise.x;
+  float cr = dot(color, float3(0.5f, -0.419f, -0.081f)) + tv_power.y * noise.y;
+  float3 noisy = float3(
+      y + 1.402f * cr,
+      y - 0.344f * cb - 0.714f * cr,
+      y + 1.772f * cb);
+
+  float scanline = tex2D(mask_map, noise_uv * tv_scanline.z).x;
+  return noisy * (1.f - (1.f - scanline) * tv_scanline.y);
 }
 
 float3 SampleGameHDRGrade(sampler2D table, float3 address, float white_coordinate) {
-  // Per-channel C-infinity rolloff LUT bridge anchored at 0.45 linear: keeps
-  // shadows and midtones <= 0.45 exact (1:1 vanilla LUT addressing), smoothly
-  // rolls each channel into [0.45, white_coordinate) before RE6's flat SDR
-  // Hermite shoulder, then reconstructs full linear HDR highlight range so
-  // MapGameTone is the single active tonemapper.
+  // Reversible max-channel CInfinityRollOff LUT bridge anchored at 0.45 linear:
+  // keeps shadows and midtones <= 0.45 linear 1:1 with vanilla LUT addressing,
+  // rolls highlights into [0.45, white_coordinate) with one uniform RGB scale
+  // to preserve highlight chromaticity, then undoes that scale directly.
   float peak = max(white_coordinate, 1.e-6f);
   float anchor = min(0.45f, peak * 0.5f);
-  float3 rolled = renodx::tonemap::CInfinityRollOff(
-      max(address, anchor + 1.e-6f), peak.xxx, anchor.xxx);
-  float3 neutral_sdr = (address > anchor) ? rolled : address;
-  float3 graded_sdr = SampleGameLutLinear(table, neutral_sdr);
-
-  renodx::draw::Config config = renodx::draw::BuildConfig();
-  config.color_grade_strength = 1.f;
-  float3 graded = max(renodx::draw::ComputeUntonemappedGraded(
-      address, graded_sdr, neutral_sdr, config), 0.f);
-  return ApplyGameMidtoneSeparation(graded);
+  float max_channel = max(address.r, max(address.g, address.b));
+  float scale = (max_channel > anchor)
+      ? renodx::tonemap::CInfinityRollOff(max_channel, peak, anchor) / max_channel
+      : 1.f;
+  float3 graded_sdr = SampleGameLutLinear(table, address * scale);
+  return max(renodx::math::DivideSafe(graded_sdr, scale, graded_sdr), 0.f);
 }
 
 float3 ApplyGameColorGrade(float3 color, float4x4 color_matrix, sampler2D table, float strength, bool hdr) {
@@ -143,6 +171,28 @@ float3 ApplyGameColorGrade(float3 color, float4x4 color_matrix, sampler2D table,
 
   float white_coordinate = min(GameLutWhiteCoordinate(table), 1023.5f / 1024.f);
   return lerp(color, SampleGameHDRGrade(table, CompressGameGamut(address), white_coordinate), strength);
+}
+
+float3 ApplyGameGammaColorGrade(
+    float3 color,
+    float4x4 color_matrix,
+    float3 color_gamma,
+    float strength,
+    bool hdr) {
+  float3 matrix_color = mul(float4(color, 1.f), color_matrix).rgb;
+  if (!hdr) {
+    float3 mixed = max(lerp(color, matrix_color, strength), 0.f);
+    return pow(mixed, color_gamma);
+  }
+
+  float user_strength = saturate(RENODX_COLOR_GRADE_STRENGTH);
+  if (user_strength <= 0.f) return color;
+
+  float3 mixed = CompressGameGamut(lerp(color, matrix_color, strength * user_strength));
+  float3 gamma = lerp(1.f.xxx, max(color_gamma, 1.e-6f), user_strength);
+  // Match pow(x, gamma) across [0, 1] and continue with unit-boundary slope
+  // above 1.0 so LUT-less HDR highlights neither explode nor crush.
+  return pow(min(mixed, 1.f), gamma) + max(mixed - 1.f, 0.f) * gamma;
 }
 
 #endif

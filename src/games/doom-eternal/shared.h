@@ -20,9 +20,9 @@ struct ShaderInjectData {
   float tone_map_flare;
 
   float output_has_drawn;
-  float color_grade_hue_shift;
+  float prism_attenuation;
   float gamma_correction;
-  float hue_correction_mode;
+  float prism_output_gamut;
 
   float psycho_compression;
   float psycho_cone_response;
@@ -32,7 +32,7 @@ struct ShaderInjectData {
   float psycho_gamut_mode;
   float psycho_vanilla_midgray;
   float psycho_vanilla_slope;
-  float padding0;
+  float prism_input_gamut;
 };
 
 #define RENODX_PEAK_WHITE_NITS               shader_injection.peak_white_nits
@@ -50,8 +50,9 @@ struct ShaderInjectData {
 #define RENODX_GAMMA_CORRECTION              shader_injection.gamma_correction
 #define RENODX_RENO_DRT_TONE_MAP_METHOD      renodx::tonemap::renodrt::config::tone_map_method::REINHARD
 #define CUSTOM_OUTPUT_SHADER_DRAWN           shader_injection.output_has_drawn
-#define CUSTOM_COLOR_GRADE_HUE_SHIFT         shader_injection.color_grade_hue_shift
-#define CUSTOM_HUE_CORRECTION_MODE           shader_injection.hue_correction_mode
+#define CUSTOM_PRISM_ATTENUATION             shader_injection.prism_attenuation
+#define CUSTOM_PRISM_OUTPUT_GAMUT            shader_injection.prism_output_gamut
+#define CUSTOM_PRISM_INPUT_GAMUT             shader_injection.prism_input_gamut
 #define CUSTOM_PSYCHO_COMPRESSION            shader_injection.psycho_compression
 #define CUSTOM_PSYCHO_CONE_RESPONSE          shader_injection.psycho_cone_response
 #define CUSTOM_PSYCHO_PURITY                 shader_injection.psycho_purity

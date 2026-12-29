@@ -184,8 +184,13 @@ vec3 ToneMapDoomTDA(vec3 untonemapped_bt709) {
         int(CUSTOM_PSYCHO_GAMUT_MODE + 0.5),
         max(CUSTOM_PSYCHO_COMPRESSION, 0.0));
   } else if (RENODX_TONE_MAP_TYPE == DOOM_TDA_TM_PRISM) {
-    vec3 hdr_input = BuildACESAnchoredHDRInput(graded_bt709, odt_config, X_PIVOT, y_pivot);
-    tonemapped_bt709 = PrismTonemap(hdr_input, peak, y_pivot);
+    tonemapped_bt709 = PrismTonemap(
+        graded_bt709,
+        peak,
+        X_PIVOT,
+        y_pivot,
+        CUSTOM_PRISM_ATTENUATION,
+        int(CUSTOM_PRISM_OUTPUT_GAMUT + 0.5));
   } else {
     // DOOM_TDA_TM_VANILLA_PLUS (default)
     tonemapped_bt709 = ToneMapVanillaPlusACES(graded_bt709, odt_config);

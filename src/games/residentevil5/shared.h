@@ -1,13 +1,14 @@
 #ifndef SRC_RESIDENTEVIL5_SHARED_H_
 #define SRC_RESIDENTEVIL5_SHARED_H_
 
-#define RENODX_PSYCHOV30_SLIDER_LAYOUT_VERSION 1
+#define RENODX_PSYCHOV35_SLIDER_LAYOUT_VERSION 1
 
 #define RE5_MAX_UI_NITS 203.f
 
 #define RENODX_TONE_MAP_TYPE_VANILLA   0.f
 #define RENODX_TONE_MAP_TYPE_RENODRT   3.f
-#define RENODX_TONE_MAP_TYPE_PSYCHOV30 24.f
+#define RENODX_TONE_MAP_TYPE_PRISM     31.f
+#define RENODX_TONE_MAP_TYPE_PSYCHOV35 35.f
 
 #define RE5_FINAL_OUTPUT_PASSTHROUGH 0.f
 #define RE5_FINAL_OUTPUT_SCENE       1.f
@@ -55,20 +56,20 @@ struct ShaderInjectData {
 
   float swap_chain_encoding;
   float swap_chain_encoding_color_space;
-  float reserved_c207_z;
+  float camera_exposure_ready;
   float final_output_mode;
 
   // c208
   float custom_flip_uv_y;
-  float psychov30_compression;
-  float psychov30_gamut_compression;
-  float psychov30_gamut_mode;
+  float psychov35_compression;
+  float psychov35_gamut_compression;
+  float psychov35_gamut_mode;
 
   // c209
-  float psychov30_cone_response;
+  float psychov35_cone_response;
   float scene_hud_split;
-  float reserved_c209_z;
-  float midtone_separation;
+  float psychov35_purity;
+  float smoothed_camera_exposure;
 };
 
 #ifndef __cplusplus
@@ -118,16 +119,18 @@ float4 shader_injection[10] : register(c200);
 
 #define RENODX_SWAP_CHAIN_ENCODING             shader_injection[7][0]
 #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE shader_injection[7][1]
+#define RENODX_CAMERA_EXPOSURE_READY           shader_injection[7][2]
 #define RENODX_FINAL_OUTPUT_MODE               shader_injection[7][3]
 
 #define RENODX_CUSTOM_FLIP_UV_Y                shader_injection[8][0]
-#define RENODX_PSYCHOV30_COMPRESSION           shader_injection[8][1]
-#define RENODX_PSYCHOV30_GAMUT_COMPRESSION     shader_injection[8][2]
-#define RENODX_PSYCHOV30_GAMUT_MODE            shader_injection[8][3]
+#define RENODX_PSYCHOV35_COMPRESSION           shader_injection[8][1]
+#define RENODX_PSYCHOV35_GAMUT_COMPRESSION     shader_injection[8][2]
+#define RENODX_PSYCHOV35_GAMUT_MODE            shader_injection[8][3]
 
-#define RENODX_PSYCHOV30_CONE_RESPONSE         shader_injection[9][0]
+#define RENODX_PSYCHOV35_CONE_RESPONSE         shader_injection[9][0]
 #define RENODX_SCENE_HUD_SPLIT                 shader_injection[9][1]
-#define RENODX_MIDTONE_SEPARATION              shader_injection[9][3]
+#define RENODX_PSYCHOV35_PURITY                shader_injection[9][2]
+#define RENODX_CAMERA_EXPOSURE                 shader_injection[9][3]
 
 #else
 
@@ -178,15 +181,17 @@ cbuffer shader_injection : register(b13) {
 
 #define RENODX_SWAP_CHAIN_ENCODING             shader_injection.swap_chain_encoding
 #define RENODX_SWAP_CHAIN_ENCODING_COLOR_SPACE shader_injection.swap_chain_encoding_color_space
+#define RENODX_CAMERA_EXPOSURE_READY           shader_injection.camera_exposure_ready
 #define RENODX_FINAL_OUTPUT_MODE               shader_injection.final_output_mode
 
 #define RENODX_CUSTOM_FLIP_UV_Y                shader_injection.custom_flip_uv_y
-#define RENODX_PSYCHOV30_COMPRESSION           shader_injection.psychov30_compression
-#define RENODX_PSYCHOV30_GAMUT_COMPRESSION     shader_injection.psychov30_gamut_compression
-#define RENODX_PSYCHOV30_GAMUT_MODE            shader_injection.psychov30_gamut_mode
-#define RENODX_PSYCHOV30_CONE_RESPONSE         shader_injection.psychov30_cone_response
+#define RENODX_PSYCHOV35_COMPRESSION           shader_injection.psychov35_compression
+#define RENODX_PSYCHOV35_GAMUT_COMPRESSION     shader_injection.psychov35_gamut_compression
+#define RENODX_PSYCHOV35_GAMUT_MODE            shader_injection.psychov35_gamut_mode
+#define RENODX_PSYCHOV35_CONE_RESPONSE         shader_injection.psychov35_cone_response
 #define RENODX_SCENE_HUD_SPLIT                 shader_injection.scene_hud_split
-#define RENODX_MIDTONE_SEPARATION              shader_injection.midtone_separation
+#define RENODX_PSYCHOV35_PURITY                shader_injection.psychov35_purity
+#define RENODX_CAMERA_EXPOSURE                 shader_injection.smoothed_camera_exposure
 
 #endif
 

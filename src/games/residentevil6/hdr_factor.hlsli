@@ -25,7 +25,9 @@ float4 CBHDRFactor__packed0 : register(c1);
 float4 main(float2 texcoord : TEXCOORD0) : COLOR0 {
   float4 source = tex2D(SSPoint__tBaseMap, texcoord);
   bool hdr = UseSceneHDR();
-  float3 color = hdr ? source.rgb : max(source.rgb, 0.f);
+  // On D3D9 ps_3_0 without /Gis, bounding against FP16 max rejects NaN/+/-INF.
+  float3 safe_rgb = all(abs(source.rgb) <= 65504.f) ? source.rgb : 0.f;
+  float3 color = hdr ? safe_rgb : max(safe_rgb, 0.f);
 #if RENODX_HDR_FACTOR_INPUT_IS_SRGB
   color = DecodeGameSRGB(color);
 #endif
