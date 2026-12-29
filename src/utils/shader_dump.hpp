@@ -15,15 +15,16 @@
 #include <span>
 #include <sstream>
 #include <string>
-#include <unordered_set>
 #include <utility>
 
+#include <gtl/phmap.hpp>
 #include <include/reshade.hpp>
 
 #include "./cross_addon.hpp"
 #include "./device.hpp"
 #include "./format.hpp"
 #include "./path.hpp"
+#include "./platform.hpp"
 #include "./shader.hpp"
 #include "./shader_compiler_directx.hpp"
 
@@ -38,9 +39,9 @@ struct ShaderInfo {
   bool pending = false;
 };
 
-using ShaderInfoMap = cross_addon::parallel_node_hash_map<uint32_t, ShaderInfo, std::shared_mutex>;
+using ShaderInfoMap = cross_addon::parallel_node_hash_map<uint32_t, ShaderInfo, platform::SharedMutex>;
 
-struct __declspec(uuid("26b8e4e9-8ed4-4fc5-b3e6-d7e64d7f7a9f")) SharedData {
+struct __declspec(uuid("761b16d5-6fb3-4f86-a62f-cf5ddf7916e1")) SharedData {
   ShaderInfoMap shaders;
   std::atomic_size_t pending_dump_count = 0;
   std::atomic_bool scanned_disk = false;
@@ -75,7 +76,7 @@ static void CheckShadersOnDisk(const reshade::api::device_api device_api = resha
   if (!std::filesystem::exists(dump_path)) return;
   dump_path /= "dump";
   if (!std::filesystem::exists(dump_path)) return;
-  std::unordered_set<uint32_t> shader_hashes_found = {};
+  gtl::flat_hash_set<uint32_t> shader_hashes_found = {};
 
   auto extension = GetFileExtensionFromDeviceApi(device_api);
   for (const auto& entry : std::filesystem::directory_iterator(dump_path)) {

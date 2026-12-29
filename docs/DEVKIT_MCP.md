@@ -53,13 +53,43 @@ The exact MCP schema can evolve, but the current workflow is built around these 
 - `devkit_list_shaders`
 - `devkit_list_draws`
 - `devkit_get_draw`
+- `devkit_get_snapshot_graph`
 - `devkit_get_shader`
 
 ### Resource inspection
 
 - `devkit_analyze_resource`
+- `devkit_get_resource_history`
 - `devkit_dump_resource_with_hash`
 - `devkit_set_resource_clone`
+
+`devkit_get_reconstruction_debug` lists providers on the selected device (or an explicit `deviceIndex`). No providers means none are registered on that device. For a registered provider, `publicationSequence` distinguishes two cases:
+
+- **Zero:** the provider has not published yet.
+- **Nonzero:** `resources` describes the latest publication. An empty list means the provider published no valid inputs. Each entry identifies a resource by tag, name, handle, and frame index.
+
+The handles identify resources at publication time. Reading them does not retain a texture or prove SDK evaluation.
+
+The `unity-temporal-inputs` provider lists current-device, current-frame snapshots independently: scene depth (64), motion vectors (8), and scene color (2) where captured. Missing entries are not reused from older frames. `unity-fg-inputs` separately reports the HUD-less scene and optional UI coverage (128).
+
+When a provider includes `status`, compare `dlaaRequested` with `dlaaCopyRecorded` at `frameIndex`. A recorded copy means evaluation succeeded and the copy back to the scene was issued, not that GPU execution or presentation finished. `frameGenerationRequested` is the setting. `frameGenerationState` (Off, Paused, Ready, Active or Failed) and `frameGenerationReason` sample the shared runtime status at `frameGenerationFrameIndex`, which can differ from the capture frame because presentation is asynchronous. Only Active indicates measured generation. Rebuild DevKit and publishing addons together after a registry ABI change.
+
+Use `devkit_get_snapshot_graph` for a Mermaid overview of the capture. To follow one resource, pass its resource handle to `devkit_get_resource_history`, then use a returned draw index with `devkit_get_draw`. A captured binding is not proof that a shader accessed a pixel. See the [snapshot tool reference](../src/addons/devkit/mcp/README.md) for graph filters and history pagination.
+
+`commandListNodes` counts distinct recordings, not distinct command-list handles. If a list is reset and recorded again, the graph shows two nodes with the same handle but different `commandListRecordingId` values. A recording-to-draw edge means the draw was recorded, not necessarily submitted. A draw with no known recording still appears without that edge.
+
+To include Streamline v2 resource-tag calls in D3D12 snapshots, set `HookNVNGXAndStreamline=1` under `[renodx-dev]` in `ReShade.ini` before starting the application. Draw summaries include `vendorEvent` only for calls attributed to the selected device's command lists. `frame` is null for unframed calls. A tag records what the application submitted to Streamline, not whether Streamline evaluated a feature or the GPU executed the command list.
+
+Texture-region copy rows include `copyRegion`: source and destination subresource indexes, boxes, extents, and the reported filter. A null box denotes a whole subresource; its extent is implicit, not zero. `extent.depthOrLayers` follows the backend's box convention. `aspect` is null because the callback does not expose an aspect mask. Whole-resource copies omit `copyRegion` in draw summaries and report null in resource-history metadata.
+
+To find a potential depth writer in `devkit_get_snapshot_graph`, follow the
+bidirectional edge between the depth attachment and a draw. A resource-to-draw
+arrow means depth testing was enabled with writes disabled; a draw-to-resource
+arrow marks a clear. An undirected edge means the attachment was bound but
+depth access was disabled or unknown. Use `devkit_get_resource_history` to
+distinguish those cases (`none` versus `attachment`) and inspect the clear's
+depth and stencil values separately. A potential writer is not proof that a
+sample passed the depth test.
 
 ### Texture replacement rules (experimental)
 
@@ -75,6 +105,7 @@ The exact MCP schema can evolve, but the current workflow is built around these 
 - `devkit_dump_shader`
 - `devkit_set_tools_path`
 - `devkit_set_live_shader_path`
+- `devkit_reload_live_shader`
 - `devkit_load_live_shaders`
 - `devkit_unload_live_shaders`
 
@@ -87,6 +118,16 @@ Default devkit folder layout under the ReShade base path:
 `boot/` is scanned and decoded at devkit startup so matching `initial_data` uploads can be replaced immediately.
 If boot assets are found, devkit texture replacement is enabled automatically.
 Texture replacement lookup checks `live` first, then the decoded `boot` cache.
+When upload tracking is enabled, DevKit can also report signatures for complete
+3D texture uploads. Texture replacement itself remains limited to 2D textures.
+
+An upload signature's `crc32` covers `sourceSize` bytes from the source pointer
+through the last storage row. It includes padding between rows or depth slices,
+but not padding after the final row. For example, two 8-byte rows at a 16-byte
+pitch contribute 24 bytes to the upload CRC. A readback of the same two rows
+contributes only 16 bytes to `liveCrc32`, so the CRCs need not match even if no
+pixels changed. If a replacement stopped matching after updating DevKit, check
+its key against the new upload signature rather than the live readback CRC.
 
 ## 4. Recommended investigation loop
 
@@ -181,6 +222,10 @@ bin\cmd_Decompiler.exe --decompile tmp\road96\original\0x1561F9BA.cso
 
 ## 8. Live shader iteration
 
+`devkit_list_shaders` and `devkit_get_shader` include `pipelineTags`: distinct pipeline debug names observed for that shader during captures on the selected device. Names that are not valid UTF-8 are omitted. An empty array means no usable name was observed; tags are not shader identifiers.
+
+For a specific draw, `devkit_get_draw` reports the debug `name` on each `pipelines` entry as it was observed during capture, or null if no usable name was available. Later renames do not change earlier draws.
+
 The safe loop is:
 
 1. dump original shader to `tmp`
@@ -190,6 +235,8 @@ The safe loop is:
 5. point `devkit_set_live_shader_path` at that folder
 6. call `devkit_load_live_shaders`
 7. verify with `devkit_get_shader` that the source is `File`
+
+To reload only one tracked shader, call `devkit_reload_live_shader` with `shaderHash`, optional `deviceIndex`, and an optional absolute `path` using the live shader naming convention. Omit `path` to reuse the associated disk file. The request runs on the next present without scanning the directory or changing continuous live reload. Compilation failure leaves the active replacement intact.
 
 Keep the live shader folder clean:
 
@@ -228,10 +275,23 @@ This is the authoritative way to answer whether the upgraded path is actually pr
 
 `devkit_analyze_resource` can write both preview and HDR-preserving outputs.
 
+For an in-game check without writing a file, select the **Resource** or **Dimensions** row of a captured shader resource view. Choose **Diagnostic**, set the depth range or motion-vector scales, and click **Capture**. The image is frozen; click **Capture** again to sample the live view with new settings. **Preview** remains the ordinary texture view.
+
 - `.png`
   SDR preview only
+  Set `diagnosticDisplay: "depth"` to map the decoded red channel to opaque grayscale.
+  `displayMinimum` and `displayMaximum` select the black and white endpoints (default `0` and `1`)
+  before preview encoding. This does not linearize device depth, infer reversed Z, or change the reported statistics.
+  Use `motionMagnitude` for opaque grayscale speed or `motionDirection` for direction encoded as color.
+  Both read decoded R and G as X and Y. `motionScaleX` and `motionScaleY` default to `1`; set them to convert the source units or flip an axis.
+  Zero motion is black. Magnitude reaches full scale at `displayMaximum` (default `64` in the scaled units).
 - `.exr`
   HDR-preserving `RGBA16F` dump
+
+- `.bin`
+  Raw texture bytes, without mapped row or slice padding. The adjacent `.json` records the format, dimensions, compact pitches, byte count and CRC32. On D3D11 a volume dump contains only the selected depth slices of the view's first mip. Block-compressed data stays compressed; when no pixel decoder is available, `analysis.statisticsAvailable` is false and channel statistics are omitted.
+
+Float view analysis supports `R16G16_FLOAT`, `R32_FLOAT`, and `R32G32B32A32_FLOAT` in addition to `R16_FLOAT` and `R16G16B16A16_FLOAT`. Missing color channels read as zero and missing alpha as one; `analysis.channelCount` counts only stored channels.
 
 Do not use the PNG alone to decide whether HDR survived. Use:
 

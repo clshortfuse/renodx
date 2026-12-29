@@ -5,16 +5,20 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <d3d9.h>
 #include <include/reshade.hpp>
 #include <include/reshade_api_device.hpp>
 #include <include/reshade_api_format.hpp>
 #include <include/reshade_api_pipeline.hpp>
 #include <include/reshade_api_resource.hpp>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -30,6 +34,9 @@
 
 namespace renodx::utils::render {
 
+// Callers using capture or revert_state_after_render must request
+// state::use_snapshot before state::Use(DLL_PROCESS_ATTACH), not at render time.
+
 struct ConstantBuffersSlots {
   std::uint8_t slot = 13;
   std::uint8_t space = 0;
@@ -44,6 +51,14 @@ struct ConstantBuffersSlotsHash {
     return (static_cast<std::size_t>(slots.slot) << 8)
            | static_cast<std::size_t>(slots.space);
   }
+};
+
+struct DescriptorTableBinding {
+  // RenderPass assigns binding while generating its descriptor tables.
+  reshade::api::descriptor_range range;
+  // Borrowed descriptor array. It must remain valid through Render(). Non-Vulkan
+  // tables are refreshed on every call; Vulkan tables retain their first values.
+  const void* descriptors = nullptr;
 };
 
 struct ResourceViewSlots {
@@ -208,6 +223,222 @@ struct UnorderedAccessSlots : ResourceViewSlots {
   }
 };
 
+struct D3D9PrimitiveUpData {
+  std::span<const uint8_t> vertices;
+  std::span<const uint8_t> indexes;
+  uint32_t vertex_stride = 0u;
+  uint32_t index_size = 0u;
+  uint32_t minimum_vertex_index = 0u;
+  uint32_t vertex_count = 0u;
+};
+
+struct DrawCommand {
+  enum class Type : uint8_t {
+    DRAW,
+    DRAW_INDEXED,
+    DISPATCH,
+  };
+
+  Type type = Type::DRAW;
+  uint32_t count = 0u;
+  uint32_t instance_count = 1u;
+  uint32_t first = 0u;
+  int32_t vertex_offset = 0;
+  uint32_t first_instance = 0u;
+  uint32_t group_count_y = 0u;
+  uint32_t group_count_z = 0u;
+
+  static DrawCommand Draw(
+      uint32_t vertex_count,
+      uint32_t instance_count = 1u,
+      uint32_t first_vertex = 0u,
+      uint32_t first_instance = 0u) {
+    return {
+        .type = Type::DRAW,
+        .count = vertex_count,
+        .instance_count = instance_count,
+        .first = first_vertex,
+        .first_instance = first_instance,
+    };
+  }
+
+  static DrawCommand DrawIndexed(
+      uint32_t index_count,
+      uint32_t instance_count = 1u,
+      uint32_t first_index = 0u,
+      int32_t vertex_offset = 0,
+      uint32_t first_instance = 0u) {
+    return {
+        .type = Type::DRAW_INDEXED,
+        .count = index_count,
+        .instance_count = instance_count,
+        .first = first_index,
+        .vertex_offset = vertex_offset,
+        .first_instance = first_instance,
+    };
+  }
+
+  static DrawCommand Dispatch(
+      uint32_t group_count_x,
+      uint32_t group_count_y,
+      uint32_t group_count_z) {
+    return {
+        .type = Type::DISPATCH,
+        .count = group_count_x,
+        .group_count_y = group_count_y,
+        .group_count_z = group_count_z,
+    };
+  }
+
+  bool Execute(reshade::api::command_list* cmd_list,
+               reshade::api::primitive_topology topology = reshade::api::primitive_topology::undefined,
+               const D3D9PrimitiveUpData& primitive_up = {}) const {
+    if (cmd_list == nullptr) return false;
+    auto* api_device = cmd_list->get_device();
+    if (api_device == nullptr) return false;
+    if (api_device->get_api() != reshade::api::device_api::d3d9
+        || topology == reshade::api::primitive_topology::undefined) {
+      switch (type) {
+        case Type::DRAW:
+          cmd_list->draw(count, instance_count, first, first_instance);
+          return true;
+        case Type::DRAW_INDEXED:
+          cmd_list->draw_indexed(count, instance_count, first, vertex_offset, first_instance);
+          return true;
+        case Type::DISPATCH:
+          cmd_list->dispatch(count, group_count_y, group_count_z);
+          return true;
+      }
+      return false;
+    }
+    auto* device = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(cmd_list->get_native()));
+    if (device == nullptr || type == Type::DISPATCH || instance_count != 1u || first_instance != 0u) return false;
+    const auto primitive_type = static_cast<D3DPRIMITIVETYPE>(topology);
+    uint32_t primitive_count = 0u;
+    switch (primitive_type) {
+      case D3DPT_POINTLIST: primitive_count = count; break;
+      case D3DPT_LINELIST: primitive_count = count / 2u; break;
+      case D3DPT_LINESTRIP: primitive_count = (count > 1u ? count - 1u : 0u); break;
+      case D3DPT_TRIANGLELIST: primitive_count = count / 3u; break;
+      case D3DPT_TRIANGLESTRIP:
+      case D3DPT_TRIANGLEFAN: primitive_count = (count > 2u ? count - 2u : 0u); break;
+      default: return false;
+    }
+    if (primitive_count == 0u) return false;
+    if (!primitive_up.vertices.empty()) {
+      if (primitive_up.vertex_stride == 0u) return false;
+      if (type == Type::DRAW) {
+        if (count > primitive_up.vertices.size() / primitive_up.vertex_stride) return false;
+        return SUCCEEDED(device->DrawPrimitiveUP(primitive_type, primitive_count,
+            primitive_up.vertices.data(), primitive_up.vertex_stride));
+      }
+      if (primitive_up.index_size != sizeof(uint16_t) && primitive_up.index_size != sizeof(uint32_t)) return false;
+      if (count > primitive_up.indexes.size() / primitive_up.index_size
+          || static_cast<uint64_t>(primitive_up.minimum_vertex_index) + primitive_up.vertex_count
+                 > primitive_up.vertices.size() / primitive_up.vertex_stride) return false;
+      return SUCCEEDED(device->DrawIndexedPrimitiveUP(primitive_type,
+          primitive_up.minimum_vertex_index, primitive_up.vertex_count, primitive_count,
+          primitive_up.indexes.data(), primitive_up.index_size == sizeof(uint16_t) ? D3DFMT_INDEX16 : D3DFMT_INDEX32,
+          primitive_up.vertices.data(), primitive_up.vertex_stride));
+    }
+    if (type == Type::DRAW) {
+      return SUCCEEDED(device->DrawPrimitive(primitive_type, first, primitive_count));
+    }
+
+    IDirect3DIndexBuffer9* index_buffer = nullptr;
+    D3DINDEXBUFFER_DESC index_desc = {};
+    if (SUCCEEDED(device->GetIndices(&index_buffer))
+        && index_buffer != nullptr
+        && SUCCEEDED(index_buffer->GetDesc(&index_desc))) {
+      const UINT index_size = index_desc.Format == D3DFMT_INDEX16 ? sizeof(uint16_t) : sizeof(uint32_t);
+      void* index_data = nullptr;
+      if (SUCCEEDED(index_buffer->Lock(first * index_size, count * index_size, &index_data, D3DLOCK_READONLY))) {
+        uint32_t minimum_vertex_index = std::numeric_limits<uint32_t>::max();
+        uint32_t maximum_vertex_index = 0u;
+        for (uint32_t index = 0u; index < count; ++index) {
+          const uint32_t vertex_index = index_size == sizeof(uint16_t)
+                                            ? static_cast<const uint16_t*>(index_data)[index]
+                                            : static_cast<const uint32_t*>(index_data)[index];
+          minimum_vertex_index = std::min(minimum_vertex_index, vertex_index);
+          maximum_vertex_index = std::max(maximum_vertex_index, vertex_index);
+        }
+        index_buffer->Unlock();
+        index_buffer->Release();
+        const HRESULT result = device->DrawIndexedPrimitive(
+            primitive_type,
+            vertex_offset,
+            minimum_vertex_index,
+            maximum_vertex_index - minimum_vertex_index + 1u,
+            first,
+            primitive_count);
+        if (FAILED(result)) {
+          static std::atomic<bool> failure_logged{false};
+          if (!failure_logged.exchange(true, std::memory_order_relaxed)) {
+            std::stringstream message;
+            message << "utils::render::DrawCommand::Execute(DrawIndexedPrimitive failed, result="
+                    << PRINT_PTR(result)
+                    << ", base=" << vertex_offset
+                    << ", min=" << minimum_vertex_index
+                    << ", count=" << (maximum_vertex_index - minimum_vertex_index + 1u)
+                    << ", first=" << first
+                    << ", primitives=" << primitive_count << ")";
+            reshade::log::message(reshade::log::level::error, message.str().c_str());
+          }
+        }
+        return SUCCEEDED(result);
+      }
+    }
+    if (index_buffer != nullptr) {
+      index_buffer->Release();
+    }
+
+    IDirect3DVertexBuffer9* vertex_buffer = nullptr;
+    UINT stream_offset = 0u;
+    UINT stream_stride = 0u;
+    if (FAILED(device->GetStreamSource(0u, &vertex_buffer, &stream_offset, &stream_stride))
+        || vertex_buffer == nullptr
+        || stream_stride == 0u) {
+      if (vertex_buffer != nullptr) {
+        vertex_buffer->Release();
+      }
+      return false;
+    }
+    D3DVERTEXBUFFER_DESC desc = {};
+    const bool has_desc = SUCCEEDED(vertex_buffer->GetDesc(&desc));
+    vertex_buffer->Release();
+    if (!has_desc || desc.Size < stream_offset) return false;
+    const UINT available_vertex_count = (desc.Size - stream_offset) / stream_stride;
+    const UINT minimum_vertex_index = (vertex_offset < 0)
+                                          ? static_cast<UINT>(-static_cast<int64_t>(vertex_offset))
+                                          : 0u;
+    const UINT absolute_first_vertex = static_cast<UINT>(vertex_offset + static_cast<int32_t>(minimum_vertex_index));
+    if (absolute_first_vertex >= available_vertex_count) return false;
+    const HRESULT result = device->DrawIndexedPrimitive(
+        primitive_type,
+        vertex_offset,
+        minimum_vertex_index,
+        available_vertex_count - absolute_first_vertex,
+        first,
+        primitive_count);
+    if (FAILED(result)) {
+      static std::atomic<bool> fallback_failure_logged{false};
+      if (!fallback_failure_logged.exchange(true, std::memory_order_relaxed)) {
+        std::stringstream message;
+        message << "utils::render::DrawCommand::Execute(fallback DrawIndexedPrimitive failed, result="
+                << PRINT_PTR(result)
+                << ", base=" << vertex_offset
+                << ", min=" << minimum_vertex_index
+                << ", count=" << (available_vertex_count - absolute_first_vertex)
+                << ", first=" << first
+                << ", primitives=" << primitive_count << ")";
+        reshade::log::message(reshade::log::level::error, message.str().c_str());
+      }
+    }
+    return SUCCEEDED(result);
+  }
+
+};
+
 class RenderPass {
  public:
   RenderTargetSlots render_target_slots;
@@ -226,6 +457,9 @@ class RenderPass {
   bool auto_generate_descriptor_table_updates{true};
   std::vector<reshade::api::descriptor_table_update> descriptor_table_updates;
   std::vector<reshade::api::descriptor_table> descriptor_tables;
+  // Configure register metadata and counts before the first Render(). Call
+  // DestroyAll() after GPU retirement before changing the generated layout shape.
+  std::vector<DescriptorTableBinding> descriptor_bindings;
   bool generated_descriptor_tables = false;
 
   reshade::api::pipeline_layout layout{0};
@@ -242,6 +476,7 @@ class RenderPass {
   std::vector<reshade::api::rect> scissors;
 
   bool flush_after_render{false};
+  // Restoration is limited to the compute or graphics domain used by the pass.
   bool revert_state_after_render{true};
 
   std::optional<uint32_t> primary_texture_width;
@@ -253,7 +488,84 @@ class RenderPass {
 
   bool use_render_pass = true;
 
+  RenderPass() = default;
+
+  RenderPass(const utils::state::CommandListSnapshot& state, DrawCommand command)
+      : captured_state(state), captured_command(command) {}
+
+  RenderPass(
+      [[maybe_unused]] reshade::api::command_list* cmd_list,
+      const utils::state::CommandListSnapshot& state,
+      DrawCommand command)
+      : captured_state(state), captured_command(command) {
+  }
+
+  void Capture(const utils::state::CommandListSnapshot& state, DrawCommand command) {
+    captured_state = state;
+    captured_command = command;
+  }
+
+  void Capture(
+      [[maybe_unused]] reshade::api::command_list* cmd_list,
+      const utils::state::CommandListSnapshot& state,
+      DrawCommand command) {
+    captured_state = state;
+    captured_command = command;
+  }
+
+  void ClearCapture(bool retain_d3d9_primitive_up_data = false) {
+    captured_state.reset();
+    captured_command.reset();
+    if (!retain_d3d9_primitive_up_data) {
+      captured_d3d9_vertex_data.clear();
+      captured_d3d9_index_data.clear();
+      captured_d3d9_vertex_stride = 0u;
+      captured_d3d9_index_size = 0u;
+      captured_d3d9_minimum_vertex_index = 0u;
+      captured_d3d9_vertex_count = 0u;
+    }
+  }
+
+  void SetCapturedD3D9PrimitiveUpData(
+      const void* vertex_data,
+      size_t vertex_data_size,
+      uint32_t vertex_stride,
+      const void* index_data = nullptr,
+      size_t index_data_size = 0u,
+      uint32_t index_size = 0u,
+      uint32_t minimum_vertex_index = 0u,
+      uint32_t vertex_count = 0u) {
+    captured_d3d9_vertex_data.clear();
+    captured_d3d9_index_data.clear();
+    captured_d3d9_vertex_stride = 0u;
+    captured_d3d9_index_size = 0u;
+    captured_d3d9_minimum_vertex_index = 0u;
+    captured_d3d9_vertex_count = 0u;
+    if (vertex_data == nullptr || vertex_data_size == 0u || vertex_stride == 0u) return;
+    const auto* vertex_bytes = static_cast<const uint8_t*>(vertex_data);
+    captured_d3d9_vertex_data.assign(vertex_bytes, vertex_bytes + vertex_data_size);
+    captured_d3d9_vertex_stride = vertex_stride;
+    if (index_data == nullptr || index_data_size == 0u) return;
+    if (index_size != sizeof(uint16_t) && index_size != sizeof(uint32_t)) {
+      captured_d3d9_vertex_data.clear();
+      captured_d3d9_vertex_stride = 0u;
+      return;
+    }
+    const auto* index_bytes = static_cast<const uint8_t*>(index_data);
+    captured_d3d9_index_data.assign(index_bytes, index_bytes + index_data_size);
+    captured_d3d9_index_size = index_size;
+    captured_d3d9_minimum_vertex_index = minimum_vertex_index;
+    captured_d3d9_vertex_count = vertex_count;
+  }
+
+  [[nodiscard]] bool IsCaptured() const {
+    return captured_state.has_value() && captured_command.has_value();
+  }
+
   [[nodiscard]] bool IsComputePass() const {
+    if (captured_command.has_value()) {
+      return captured_command->type == DrawCommand::Type::DISPATCH;
+    }
     return !pipeline_subobjects.compute_shader.empty();
   }
 
@@ -265,6 +577,45 @@ class RenderPass {
     auto* device = cmd_list->get_device();
     if (device == nullptr) return false;
     const auto is_vulkan = device->get_api() == reshade::api::device_api::vulkan;
+
+    if (this->IsCaptured()) {
+      const bool is_compute_pass = this->IsComputePass();
+      std::optional<utils::state::CommandListSnapshot> previous_state;
+      if (this->revert_state_after_render) {
+        previous_state = utils::state::GetSnapshot(cmd_list);
+        if (!previous_state.has_value()) {
+          reshade::log::message(
+              reshade::log::level::error,
+              "utils::render::RenderPass(GetSnapshot failed before captured replay; enable state::use_snapshot before attach)");
+          return false;
+        }
+      }
+
+      bool applied = false;
+      if (is_compute_pass) {
+        applied = captured_state->ApplyCompute(true, cmd_list);
+      } else {
+        applied = captured_state->ApplyGraphics(true, cmd_list);
+      }
+      bool executed = false;
+      if (applied) {
+        executed = captured_command->Execute(cmd_list, captured_state->GetPrimitiveTopology(),
+            {.vertices = captured_d3d9_vertex_data,
+             .indexes = captured_d3d9_index_data,
+             .vertex_stride = captured_d3d9_vertex_stride,
+             .index_size = captured_d3d9_index_size,
+             .minimum_vertex_index = captured_d3d9_minimum_vertex_index,
+             .vertex_count = captured_d3d9_vertex_count});
+      }
+      if (previous_state.has_value()) {
+        if (is_compute_pass) {
+          previous_state->ApplyCompute();
+        } else {
+          previous_state->ApplyGraphics();
+        }
+      }
+      return executed;
+    }
 
 #ifdef DEBUG_LEVEL_2
     reshade::log::message(reshade::log::level::info, "utils::render::RenderPass(DEBUG_LEVEL_2 active)");
@@ -385,6 +736,24 @@ class RenderPass {
           current_vk_binding += uav_count;
         }
 
+        for (const auto& binding : descriptor_bindings) {
+          if (binding.range.count == 0u || binding.descriptors == nullptr) {
+            reshade::log::message(
+                reshade::log::level::error,
+                "utils::render::RenderPass(invalid descriptor_binding: zero count or null descriptors)");
+            return false;
+          }
+          descriptor_table_updates.push_back({
+              .table = {},
+              .binding = current_vk_binding,
+              .array_offset = 0u,
+              .count = binding.range.count,
+              .type = binding.range.type,
+              .descriptors = binding.descriptors,
+          });
+          current_vk_binding += binding.range.count;
+        }
+
 #ifdef DEBUG_LEVEL_2
         if (!descriptor_table_updates.empty()) {
           uint32_t expected_binding = 0;
@@ -433,7 +802,24 @@ class RenderPass {
         });
       }
 
-      this->auto_generate_descriptor_table_updates = false;
+      if (!is_vulkan) {
+        for (const auto& binding : descriptor_bindings) {
+          if (binding.range.count == 0u || binding.descriptors == nullptr) {
+            reshade::log::message(
+                reshade::log::level::error,
+                "utils::render::RenderPass(invalid descriptor_binding: zero count or null descriptors)");
+            return false;
+          }
+          descriptor_table_updates.push_back({
+              .table = {},
+              .binding = 0u,
+              .array_offset = 0u,
+              .count = binding.range.count,
+              .type = binding.range.type,
+              .descriptors = binding.descriptors,
+          });
+        }
+      }
     }
 
 #ifdef DEBUG_LEVEL_2
@@ -481,8 +867,19 @@ class RenderPass {
       descriptor_ranges.reserve(
           (samplers.empty() ? 0u : 1u)
           + (this->shader_resource_slots.views.empty() ? 0u : 1u)
-          + (this->unordered_access_slots.views.empty() ? 0u : 1u));
+          + (this->unordered_access_slots.views.empty() ? 0u : 1u)
+          + descriptor_bindings.size());
       std::vector<reshade::api::pipeline_layout_param> layout_params = {};
+      // Explicit construction documents the selected overloaded pipeline layout variant.
+      const auto append_descriptor_layout_param = [&](const reshade::api::descriptor_range& range) {
+        if (device->get_api() == reshade::api::device_api::d3d12) {
+          // NOLINTNEXTLINE(modernize-use-emplace)
+          layout_params.push_back(reshade::api::pipeline_layout_param{range});
+        } else {
+          // NOLINTNEXTLINE(modernize-use-emplace)
+          layout_params.push_back(reshade::api::pipeline_layout_param{1u, &range});
+        }
+      };
 
       if (is_vulkan) {
         uint32_t current_vk_binding = 0;
@@ -529,8 +926,18 @@ class RenderPass {
           current_vk_binding += uav_count;
         }
 
+        for (const auto& binding : descriptor_bindings) {
+          descriptor_ranges.push_back(binding.range);
+          descriptor_ranges.back().binding = current_vk_binding;
+          current_vk_binding += binding.range.count;
+        }
+
         if (!descriptor_ranges.empty()) {
-          layout_params.emplace_back(static_cast<uint32_t>(descriptor_ranges.size()), descriptor_ranges.data());
+          // NOLINTNEXTLINE(modernize-use-emplace)
+          layout_params.push_back(reshade::api::pipeline_layout_param{
+              static_cast<uint32_t>(descriptor_ranges.size()),
+              descriptor_ranges.data(),
+          });
 #ifdef DEBUG_LEVEL_2
           // Verify binding indexes are monotonically increasing within the Vulkan set.
           uint32_t expected_binding = 0;
@@ -553,7 +960,7 @@ class RenderPass {
             .array_size = 1,
             .type = reshade::api::descriptor_type::sampler,
         });
-        layout_params.emplace_back(1, &descriptor_ranges.back());
+        append_descriptor_layout_param(descriptor_ranges.back());
       }
 
       if (!is_vulkan && !this->shader_resource_slots.views.empty()) {
@@ -566,7 +973,7 @@ class RenderPass {
             .array_size = 1,
             .type = reshade::api::descriptor_type::texture_shader_resource_view,
         });
-        layout_params.emplace_back(1, &descriptor_ranges.back());
+        append_descriptor_layout_param(descriptor_ranges.back());
       }
 
       if (!is_vulkan && !this->unordered_access_slots.views.empty()) {
@@ -579,21 +986,32 @@ class RenderPass {
             .array_size = 1,
             .type = reshade::api::descriptor_type::texture_unordered_access_view,
         });
-        layout_params.emplace_back(1, &descriptor_ranges.back());
+        append_descriptor_layout_param(descriptor_ranges.back());
+      }
+
+      if (!is_vulkan) {
+        for (const auto& binding : descriptor_bindings) {
+          descriptor_ranges.push_back(binding.range);
+          descriptor_ranges.back().binding = 0u;
+          append_descriptor_layout_param(descriptor_ranges.back());
+        }
       }
 
       if (!push_constants.empty()) {
         for (const auto& [slot_space, span] : push_constants) {
-          reshade::api::pipeline_layout_param param_push_constants;
-          param_push_constants.type = reshade::api::pipeline_layout_param_type::push_constants;
-          if (device->get_api() == reshade::api::device_api::d3d12 || device->get_api() == reshade::api::device_api::vulkan) {
-            param_push_constants.push_constants.count = span.size();
-          } else {
-            param_push_constants.push_constants.count = 1;
-          }
-          param_push_constants.push_constants.dx_register_index = slot_space.slot;
-          param_push_constants.push_constants.dx_register_space = slot_space.space;
-          layout_params.push_back(param_push_constants);
+          // NOLINTNEXTLINE(modernize-use-emplace)
+          layout_params.push_back(reshade::api::pipeline_layout_param{
+            reshade::api::constant_range{
+              .binding = 0u,
+              .dx_register_index = slot_space.slot,
+              .dx_register_space = slot_space.space,
+              .count = ((device->get_api() == reshade::api::device_api::d3d12
+                         || device->get_api() == reshade::api::device_api::vulkan)
+                            ? static_cast<uint32_t>(span.size())
+                            : 1u),
+              .visibility = reshade::api::shader_stage::all,
+            },
+          });
         }
       }
 
@@ -653,7 +1071,6 @@ class RenderPass {
           rt_formats.push_back(res_info_desc.format);
         }
         pipeline_subobjects.render_target_formats = rt_formats;
-        this->auto_generate_render_target_formats = false;
       }
 
       if (is_compute_pipeline) {
@@ -671,15 +1088,72 @@ class RenderPass {
           return false;
         }
       } else {
+#ifdef DEBUG_LEVEL_2
+        {
+          std::stringstream s;
+          s << "utils::render::RenderPass(CreateRenderPipeline begin"
+            << ", api=" << static_cast<uint32_t>(device->get_api())
+            << ", device=" << PRINT_PTR(reinterpret_cast<uintptr_t>(device))
+            << ", native_device=" << PRINT_PTR(device->get_native())
+            << ", cmd_list=" << PRINT_PTR(reinterpret_cast<uintptr_t>(cmd_list))
+            << ", native_cmd_list=" << PRINT_PTR(cmd_list->get_native())
+            << ", queue=" << PRINT_PTR(reinterpret_cast<uintptr_t>(queue))
+            << ", layout=" << PRINT_PTR(this->layout.handle)
+            << ", vs=" << PRINT_PTR(reinterpret_cast<uintptr_t>(this->pipeline_subobjects.vertex_shader.data()))
+            << ", vs_bytes=" << this->pipeline_subobjects.vertex_shader.size()
+            << ", ps=" << PRINT_PTR(reinterpret_cast<uintptr_t>(this->pipeline_subobjects.pixel_shader.data()))
+            << ", ps_bytes=" << this->pipeline_subobjects.pixel_shader.size()
+            << ", rt_formats=" << this->pipeline_subobjects.render_target_formats.size();
+          for (const auto format : this->pipeline_subobjects.render_target_formats) {
+            s << ' ' << static_cast<uint32_t>(format);
+          }
+          s << ", rt_resources=" << this->render_target_slots.resources.size();
+          for (const auto resource : this->render_target_slots.resources) {
+            const auto desc = device->get_resource_desc(resource);
+            s << " [resource=" << PRINT_PTR(resource.handle)
+              << " usage=0x" << std::hex << static_cast<uint32_t>(desc.usage) << std::dec
+              << " format=" << static_cast<uint32_t>(desc.texture.format) << ']';
+          }
+          s << ", rt_views=" << this->render_target_slots.views.size();
+          for (const auto view : this->render_target_slots.views) {
+            s << ' ' << PRINT_PTR(view.handle);
+          }
+          s << ", srv_resources=" << this->shader_resource_slots.resources.size();
+          for (const auto resource : this->shader_resource_slots.resources) {
+            const auto desc = device->get_resource_desc(resource);
+            // unordered_access denotes UAV capability; it is not restricted to
+            // compute shaders and does not replace shader_resource capability.
+            s << " [resource=" << PRINT_PTR(resource.handle)
+              << " usage=0x" << std::hex << static_cast<uint32_t>(desc.usage) << std::dec
+              << " format=" << static_cast<uint32_t>(desc.texture.format) << ']';
+          }
+          s << ')';
+          reshade::log::message(reshade::log::level::info, s.str().c_str());
+        }
+#endif
         this->pipeline = renodx::utils::pipeline::CreateRenderPipeline(
             device,
             this->layout,
             this->pipeline_subobjects);
       }
       if (this->pipeline.handle == 0) {
-#ifdef DEBUG_LEVEL_2
-        reshade::log::message(reshade::log::level::warning, "utils::render::RenderPass(CreateRenderPipeline failed)");
-#endif
+        std::stringstream s;
+        s << "utils::render::RenderPass(CreateRenderPipeline failed"
+          << ", api=" << static_cast<uint32_t>(device->get_api())
+          << ", device=" << PRINT_PTR(device->get_native())
+          << ", layout=" << PRINT_PTR(this->layout.handle)
+          << ", vs_bytes=" << this->pipeline_subobjects.vertex_shader.size()
+          << ", ps_bytes=" << this->pipeline_subobjects.pixel_shader.size()
+          << ", rt_formats=" << this->pipeline_subobjects.render_target_formats.size();
+        for (const auto format : this->pipeline_subobjects.render_target_formats) {
+          s << ' ' << static_cast<uint32_t>(format);
+        }
+        s << ", blend_states=" << this->pipeline_subobjects.blend_states.size()
+          << ", depth_states=" << this->pipeline_subobjects.depth_stencil_states.size()
+          << ", rasterizer_states=" << this->pipeline_subobjects.rasterizer_states.size()
+          << ", input_elements=" << this->pipeline_subobjects.input_layout.size()
+          << ')';
+        reshade::log::message(reshade::log::level::error, s.str().c_str());
         assert(this->pipeline.handle != 0);
         return false;
       }
@@ -708,9 +1182,28 @@ class RenderPass {
     std::optional<utils::state::CommandListSnapshot> previous_state;
     if (this->revert_state_after_render) {
       previous_state = utils::state::GetSnapshot(cmd_list);
+      if (!previous_state.has_value()) {
+        reshade::log::message(
+            reshade::log::level::error,
+            "utils::render::RenderPass(GetSnapshot failed before render; enable state::use_snapshot before attach)");
+        return false;
+      }
     }
 
     const auto update_descriptor_tables = [&]() -> bool {
+      // A persistent shader-visible D3D12 descriptor table cannot be updated
+      // while earlier recorded GPU work may still reference it. Generated
+      // D3D12 layouts use push descriptors below, which allocate transient
+      // descriptor contents for each recorded draw or dispatch instead.
+      // ReShade 6.7.3 backs these with fixed, non-fence-retired rings (2048
+      // CBV/SRV/UAV descriptors and 128 samplers), so a high-volume custom
+      // pass such as lighting or mesh drawing can still wrap and overwrite
+      // descriptors referenced by pending GPU work. The complete fix belongs
+      // in the backend transient allocator rather than adding waits here.
+      if (generated_layout && device->get_api() == reshade::api::device_api::d3d12) {
+        this->DestroyDescriptorTables(device);
+        return true;
+      }
       if (this->descriptor_table_updates.empty()) {
         this->DestroyDescriptorTables(device);
         return true;
@@ -756,7 +1249,15 @@ class RenderPass {
 
     const auto push_bindings = [&](reshade::api::shader_stage descriptor_stage) {
       uint32_t current_layout_param_index = 0;
-      if (!this->descriptor_tables.empty()) {
+      if (generated_layout && device->get_api() == reshade::api::device_api::d3d12) {
+        for (const auto& update : this->descriptor_table_updates) {
+          cmd_list->push_descriptors(
+              descriptor_stage,
+              this->layout,
+              current_layout_param_index++,
+              update);
+        }
+      } else if (!this->descriptor_tables.empty()) {
         cmd_list->bind_descriptor_tables(
             descriptor_stage,
             this->layout,
@@ -944,32 +1445,21 @@ class RenderPass {
     this->scissors.clear();
   }
 
+  void InvalidateShaderResources(reshade::api::device* device) {
+    DestroyGeneratedViews(device, &shader_resource_slots.generated_views);
+    shader_resource_slots.views.clear();
+    shader_resource_slots.resource_descs.clear();
+  }
+
+  void InvalidateUnorderedAccessResources(reshade::api::device* device) {
+    DestroyGeneratedViews(device, &unordered_access_slots.generated_views);
+    unordered_access_slots.views.clear();
+    unordered_access_slots.resource_descs.clear();
+  }
+
   void DestroyAll(reshade::api::command_list* cmd_list) {
-    DestroyGeneratedViews(cmd_list, &this->render_target_slots.generated_views);
-    DestroyGeneratedViews(cmd_list, &this->shader_resource_slots.generated_views);
-    DestroyGeneratedViews(cmd_list, &this->unordered_access_slots.generated_views);
-
-    auto* device = cmd_list->get_device();
-
-    DestroyDescriptorTables(device);
-
-    for (const auto& sampler : generated_samplers) {
-      if (sampler.handle == 0) continue;
-      device->destroy_sampler(sampler);
-    }
-    generated_samplers.clear();
-
-    if (generated_layout && layout.handle != 0) {
-      device->destroy_pipeline_layout(layout);
-      layout.handle = 0;
-      generated_layout = false;
-    }
-
-    if (generated_pipeline && pipeline.handle != 0) {
-      device->destroy_pipeline(pipeline);
-      pipeline.handle = 0;
-      generated_pipeline = false;
-    }
+    if (cmd_list == nullptr) return;
+    DestroyAll(cmd_list->get_device());
   }
 
   void DestroyAll(reshade::api::device* device) {
@@ -980,6 +1470,9 @@ class RenderPass {
     if (device == nullptr) return;
 
     DestroyDescriptorTables(device);
+    if (auto_generate_descriptor_table_updates) {
+      descriptor_table_updates.clear();
+    }
 
     for (const auto& sampler : generated_samplers) {
       if (sampler.handle == 0) continue;
@@ -987,18 +1480,32 @@ class RenderPass {
     }
     generated_samplers.clear();
 
-    if (generated_layout && layout.handle != 0) {
-      device->destroy_pipeline_layout(layout);
-      layout.handle = 0;
-      generated_layout = false;
-    }
-
-    if (generated_pipeline && pipeline.handle != 0) {
-      device->destroy_pipeline(pipeline);
-      pipeline.handle = 0;
+    if (generated_pipeline) {
+      if (pipeline.handle != 0u) {
+        device->destroy_pipeline(pipeline);
+      }
+      pipeline = {};
       generated_pipeline = false;
     }
+
+    if (generated_layout) {
+      if (layout.handle != 0u) {
+        device->destroy_pipeline_layout(layout);
+      }
+      layout = {};
+      generated_layout = false;
+    }
   }
+
+ private:
+  std::optional<utils::state::CommandListSnapshot> captured_state;
+  std::optional<DrawCommand> captured_command;
+  std::vector<uint8_t> captured_d3d9_vertex_data;
+  std::vector<uint8_t> captured_d3d9_index_data;
+  uint32_t captured_d3d9_vertex_stride = 0u;
+  uint32_t captured_d3d9_index_size = 0u;
+  uint32_t captured_d3d9_minimum_vertex_index = 0u;
+  uint32_t captured_d3d9_vertex_count = 0u;
 };
 
 }  // namespace renodx::utils::render

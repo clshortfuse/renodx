@@ -1,10 +1,12 @@
+#pragma once
+
 #include <initializer_list>
 #include <optional>
-#include <unordered_set>
 #include <vector>
 
 #define ImTextureID ImU64
 
+#include <gtl/phmap.hpp>
 #include <deps/imgui/imgui.h>
 
 #include "../utils/settings.hpp"
@@ -584,7 +586,7 @@ static std::vector<renodx::utils::settings::Setting*> CreateDefaultSettings(cons
 
 static std::vector<renodx::utils::settings::Setting*> JoinSettings(const std::vector<std::vector<renodx::utils::settings::Setting*>>& collection) {
   std::vector<renodx::utils::settings::Setting*> settings;
-  std::unordered_set<std::string> unique_keys;
+  gtl::flat_hash_set<std::string> unique_keys;
   for (const auto& group : collection) {
     for (const auto& setting : group) {
       if (!setting->key.empty()) {

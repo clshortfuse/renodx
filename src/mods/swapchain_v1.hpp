@@ -25,10 +25,10 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include <gtl/phmap.hpp>
 #include <include/reshade.hpp>
 
 #include "../utils/bitwise.hpp"
@@ -38,6 +38,7 @@
 #include "../utils/format.hpp"
 #include "../utils/mutex.hpp"
 #include "../utils/pipeline.hpp"
+#include "../utils/platform.hpp"
 #include "../utils/resource.hpp"
 #include "../utils/state.hpp"
 #include "../utils/swapchain.hpp"
@@ -67,8 +68,8 @@ struct HeapDescriptorInfo {
   bool is_active;
 };
 
-struct __declspec(uuid("809df2f6-e1c7-4d93-9c6e-fa88dd960b7c")) DeviceData {
-  std::shared_mutex mutex;
+struct __declspec(uuid("a72c9a2b-9ae0-4956-8c10-9c001f898cf0")) DeviceData {
+  utils::platform::SharedMutex mutex;
 
   std::vector<SwapChainUpgradeTarget> swap_chain_upgrade_targets;
 
@@ -149,7 +150,7 @@ static SwapChainUpgradeTarget proxy_upgrade_target = {
                               | reshade::api::resource_usage::copy_dest),
     .use_resource_view_cloning_and_upgrade = true,
 };
-static std::shared_mutex g_last_device_proxy_mutex;
+static utils::platform::Mutex g_last_device_proxy_mutex;
 static void* swap_chain_proxy_handle = nullptr;
 
 static thread_local bool is_creating_proxy_device = false;
@@ -166,8 +167,8 @@ static reshade::api::swapchain* proxy_swapchain_reshade = nullptr;
 static void* swap_chain_device_proxy = nullptr;
 static bool bypass_dummy_windows = true;
 static bool use_auto_upgrade = false;
-static std::unordered_set<std::string> ignored_window_class_names = {};
-static std::unordered_set<reshade::api::device_api> ignored_device_apis = {};
+static gtl::flat_hash_set<std::string> ignored_window_class_names = {};
+static gtl::flat_hash_set<reshade::api::device_api> ignored_device_apis = {};
 static reshade::api::format swap_chain_proxy_format = reshade::api::format::r16g16b16a16_float;
 static std::span<const std::uint8_t> swap_chain_proxy_vertex_shader = {};
 static std::span<const std::uint8_t> swap_chain_proxy_pixel_shader = {};
@@ -1101,7 +1102,7 @@ inline void DrawSwapChainProxy(reshade::api::swapchain* swapchain, reshade::api:
   reshade::api::resource swapchain_clone;
 
   if (use_device_proxy) {
-    const std::lock_guard<std::shared_mutex> lock(g_last_device_proxy_mutex);
+    const std::scoped_lock lock(g_last_device_proxy_mutex);
     assert(last_device_proxy_shared_handle != nullptr);
     if (last_device_proxy_shared_handle == nullptr) return;
 #ifndef RENODX_PROXY_DEVICE_D3D12
@@ -3309,7 +3310,7 @@ inline void OnBarrier(
     const reshade::api::resource_usage* new_states) {
   if (count == 0u) return;
 
-  std::unordered_set<uint64_t> checked_resources;
+  gtl::flat_hash_set<uint64_t> checked_resources;
   std::vector<std::pair<int, utils::resource::ResourceInfo*>> infos;
 
   for (uint32_t i = 0; i < count; ++i) {
@@ -3559,7 +3560,7 @@ inline void OnPresent(
     // needed, but for the DX9 fallback we rely on a CPU-side handoff.
 
     {
-      const std::lock_guard<std::shared_mutex> lock(g_last_device_proxy_mutex);
+      const std::scoped_lock lock(g_last_device_proxy_mutex);
 
       // Should DXGIKeyedMutex acquire
       queue->get_immediate_command_list()->copy_resource(swapchain_clone, resource_clone_info->clone);

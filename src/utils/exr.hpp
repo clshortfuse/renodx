@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -100,6 +101,8 @@ struct LineOffsetTable {
   std::uint32_t height = 0u;
 };
 
+using ScalarAttributeValue = std::variant<std::int32_t, float, std::string>;
+
 struct Rgba32fImage {
   std::uint32_t width = 0u;
   std::uint32_t height = 0u;
@@ -108,6 +111,7 @@ struct Rgba32fImage {
   float pixel_aspect_ratio = 1.f;
   V2f screen_window_center = {};
   float screen_window_width = 1.f;
+  std::unordered_map<std::string, ScalarAttributeValue> scalar_attributes;
   std::vector<float> rgba_pixels;
 };
 
@@ -577,6 +581,27 @@ class InputStream {
       }
       input >> image.screen_window_width;
       has_screen_window_width = true;
+      continue;
+    }
+
+    if (attribute_type == "int" && attribute_size == SerializedSize(std::int32_t{})) {
+      std::int32_t value = 0;
+      input >> value;
+      image.scalar_attributes.emplace(attribute_name, value);
+      continue;
+    }
+
+    if (attribute_type == "float" && attribute_size == SerializedSize(float{})) {
+      float value = 0.f;
+      input >> value;
+      image.scalar_attributes.emplace(attribute_name, value);
+      continue;
+    }
+
+    if (attribute_type == "string") {
+      image.scalar_attributes.emplace(
+          attribute_name,
+          input.ReadString(static_cast<std::size_t>(attribute_size)));
       continue;
     }
 

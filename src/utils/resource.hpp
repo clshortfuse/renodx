@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <limits>
 #include <optional>
 #include <ranges>
 #include <shared_mutex>
@@ -23,6 +24,7 @@
 #include "../utils/hash.hpp"
 #include "./texture_upload.hpp"
 #include "../utils/log.hpp"
+#include "../utils/platform.hpp"
 
 namespace renodx::utils::resource {
 
@@ -321,7 +323,7 @@ struct ResourceInfo {
   ResourceUpgradeInfo* clone_target = nullptr;
   ResourceUpgradeInfo* upgrade_target = nullptr;
   reshade::api::resource_usage initial_state = reshade::api::resource_usage::undefined;
-  cross_addon::unordered_set<uint64_t> resource_view_handles;
+  cross_addon::flat_hash_set<uint64_t> resource_view_handles;
   float resource_tag = -1;
   reshade::api::resource_view swap_chain_proxy_clone_srv = {0u};
   reshade::api::resource_view swap_chain_proxy_rtv = {0u};
@@ -329,6 +331,9 @@ struct ResourceInfo {
   reshade::api::resource proxy_resource = {0u};
   std::optional<ResourceUploadSignature> initial_upload = std::nullopt;
   std::optional<ResourceUploadSignature> latest_upload = std::nullopt;
+  void* proxy_shared_resource_owner = nullptr;
+  uint64_t proxy_shared_resource_source = 0u;
+  void* proxy_shared_resource_record = nullptr;
 };
 
 struct ResourceViewInfo {
@@ -354,8 +359,8 @@ struct ResourceViewInfo {
   bool is_swap_chain = false;
 };
 
-using ResourceInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceInfo, std::shared_mutex>;
-using ResourceViewInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceViewInfo, std::shared_mutex>;
+using ResourceInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceInfo, platform::SharedMutex>;
+using ResourceViewInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceViewInfo, platform::SharedMutex>;
 
 template <typename T>
 using TypedCallback = void (*)(T*);
@@ -366,7 +371,7 @@ using CallbackList = cross_addon::vector<TypedCallback<T>>;
 using VoidCallback = void (*)();
 using VoidCallbackList = cross_addon::vector<VoidCallback>;
 
-struct __declspec(uuid("b5fdfd6a-cb13-4523-a499-e3b5e4759665")) SharedData {
+struct __declspec(uuid("e7b4c912-3f68-4a5d-8e21-9c0b6f4a1d83")) SharedData {
   ResourceInfoMap resource_infos;
   ResourceViewInfoMap resource_view_infos;
 
@@ -376,6 +381,7 @@ struct __declspec(uuid("b5fdfd6a-cb13-4523-a499-e3b5e4759665")) SharedData {
   CallbackList<ResourceViewInfo> on_init_resource_view_info_callbacks;
   CallbackList<ResourceViewInfo> on_destroy_resource_view_info_callbacks;
   VoidCallbackList on_after_destroy_callbacks;
+  cross_addon::vector<reshade::addon_event_traits<reshade::addon_event::init_swapchain>::decl> on_init_swapchain_callbacks;
 
   bool use_resource_replace = false;
 };
@@ -860,6 +866,10 @@ inline std::invoke_result_t<F&&> RegisterSwapchainChange(reshade::api::swapchain
 
 static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   RegisterSwapchainInitialized(swapchain, resize);
+  // Tracker ownership can move between addons, changing ReShade event order.
+  for (auto callback : shared.data->on_init_swapchain_callbacks) {
+    callback(swapchain, resize);
+  }
 }
 
 static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
@@ -867,8 +877,12 @@ static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
 }
 
 inline bool IsUploadSignatureTrackable(const reshade::api::resource_desc& desc) {
-  if (desc.type != reshade::api::resource_type::texture_2d) return false;
+  if (desc.type != reshade::api::resource_type::texture_2d
+      && desc.type != reshade::api::resource_type::texture_3d) {
+    return false;
+  }
   if (desc.texture.width == 0u || desc.texture.height == 0u) return false;
+  if (desc.type == reshade::api::resource_type::texture_3d && desc.texture.depth_or_layers == 0u) return false;
   return true;
 }
 
@@ -883,7 +897,9 @@ inline bool IsFullSubresourceUpdate(
   const auto level = subresource % levels;
   const auto width = std::max<uint32_t>(desc.texture.width >> level, 1u);
   const auto height = std::max<uint32_t>(desc.texture.height >> level, 1u);
-  const auto depth = 1u;
+  const auto depth = desc.type == reshade::api::resource_type::texture_3d
+                         ? std::max<uint32_t>(desc.texture.depth_or_layers >> level, 1u)
+                         : 1u;
 
   return static_cast<uint32_t>(box->left) == 0u
          && static_cast<uint32_t>(box->top) == 0u
@@ -891,6 +907,18 @@ inline bool IsFullSubresourceUpdate(
          && static_cast<uint32_t>(box->right - box->left) == width
          && static_cast<uint32_t>(box->bottom - box->top) == height
          && static_cast<uint32_t>(box->back - box->front) == depth;
+}
+
+inline uint32_t GetTextureStorageRowSize(reshade::api::format format, uint32_t width) {
+  switch (format) {
+    case reshade::api::format::r1_unorm:
+      return (width + 7u) / 8u;
+    case reshade::api::format::r8g8_b8g8_unorm:
+    case reshade::api::format::g8r8_g8b8_unorm:
+      return ((width + 1u) / 2u) * 4u;
+    default:
+      return reshade::api::format_row_pitch(format, width);
+  }
 }
 
 inline std::optional<ResourceUploadSignature> BuildUploadSignature(
@@ -910,23 +938,33 @@ inline std::optional<ResourceUploadSignature> BuildUploadSignature(
   const auto level = subresource % levels;
   const auto width = std::max<uint32_t>(desc.texture.width >> level, 1u);
   const auto height = std::max<uint32_t>(desc.texture.height >> level, 1u);
-  const auto depth_or_layers = 1u;
-  const auto upload_layout = texture_upload::GetLayout(desc, data, subresource);
-  if (!upload_layout) return std::nullopt;
-  const auto row_pitch = upload_layout->row_pitch;
-  const auto slice_pitch = upload_layout->read_extent;
+  const auto depth_or_layers = desc.type == reshade::api::resource_type::texture_3d
+                                   ? std::max<uint32_t>(desc.texture.depth_or_layers >> level, 1u)
+                                   : 1u;
+  const auto row_size = GetTextureStorageRowSize(desc.texture.format, width);
+  const auto row_pitch = (data.row_pitch != 0u ? data.row_pitch : row_size);
+  const auto slice_pitch = data.slice_pitch != 0u
+                               ? data.slice_pitch
+                               : reshade::api::format_slice_pitch(desc.texture.format, row_pitch, height);
+  const auto row_count = reshade::api::format_slice_pitch(desc.texture.format, 1u, height);
+  if (row_size == 0u || row_size > row_pitch) return std::nullopt;
+  // Pitch includes internal padding, but the final row need not have trailing padding.
+  const auto slice_span = static_cast<uint64_t>(row_count - 1u) * row_pitch + row_size;
+  if (depth_or_layers > 1u && slice_span > slice_pitch) return std::nullopt;
+  const auto source_size = static_cast<uint64_t>(depth_or_layers - 1u) * slice_pitch + slice_span;
+  if (source_size > std::numeric_limits<size_t>::max()) return std::nullopt;
 
   return ResourceUploadSignature{
       .source = source,
       .subresource = subresource,
-      .crc32 = texture_upload::ComputeCRC32(data.data, *upload_layout),
+      .crc32 = utils::hash::ComputeCRC32(static_cast<const uint8_t*>(data.data), static_cast<size_t>(source_size)),
       .format = desc.texture.format,
       .width = width,
       .height = height,
       .depth_or_layers = depth_or_layers,
       .row_pitch = row_pitch,
       .slice_pitch = slice_pitch,
-      .source_size = slice_pitch,
+      .source_size = source_size,
       .full_update = full_update,
   };
 }
@@ -1051,57 +1089,77 @@ inline bool OnUpdateTextureRegion(
   return false;
 }
 
-// NOLINTNEXTLINE(misc-no-recursion)
-inline void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
-  if (resource.handle == 0) return;
+enum class DestroyTrackingResult : uint8_t {
+  UNTRACKED,
+  DESTROYED,
+  ALREADY_DESTROYED,
+  INVALID,
+};
 
-  bool should_run_after_destroy_callbacks = false;
+// Transitions tracking once and synchronously notifies destroy observers under
+// the entry lock, then after-destroy observers outside it. Does not release the
+// native resource. DESTROYED reports the tracking transition, not native release.
+// The caller keeps device alive throughout notification and native cleanup.
+[[nodiscard]] inline DestroyTrackingResult TransitionResourceToDestroyed(reshade::api::device* device, reshade::api::resource resource) {
+  if (resource.handle == 0 || device == nullptr) return DestroyTrackingResult::INVALID;
+
+  auto result = DestroyTrackingResult::ALREADY_DESTROYED;
   const auto found = UpdateResourceInfo(resource, [&](ResourceInfo* resource_info) {
-    if (resource_info->destroyed) {
-#ifdef DEBUG_LEVEL_0
-      if (resource_info->is_swap_chain) {
-        log::w("utils::resource::OnDestroyResource(Swap chain resource already destroyed: ",
-               log::AsPtr(resource.handle), ")");
-      } else {
-        log::w("utils::resource::OnDestroyResource(Resource already destroyed: ",
-               log::AsPtr(resource.handle), ")");
-
-        assert(!resource_info->destroyed);
-      }
-#endif
-      return;
-    }
+    if (resource_info->destroyed) return;
     if (resource_info->device != device) {
-      log::e("utils::resource::OnDestroyResource(Resource destroyed on different device: ",
+      log::e("utils::resource::TransitionResourceToDestroyed(Resource destroyed on different device: ",
              log::AsPtr(resource.handle), ")");
+          result = DestroyTrackingResult::INVALID;
       assert(resource_info->device == device);
+          return;
     }
     if (resource_info->resource.handle != resource.handle) {
-      log::e("utils::resource::OnDestroyResource(Resource handle mismatch: ",
+      log::e("utils::resource::TransitionResourceToDestroyed(Resource handle mismatch: ",
              log::AsPtr(resource.handle), " != ", log::AsPtr(resource_info->resource.handle), ")");
+          result = DestroyTrackingResult::INVALID;
       assert(resource_info->resource.handle == resource.handle);
       return;
     }
-    if (resource_info->is_clone) {
-      log::e("utils::resource::OnDestroyResource(Resource is a clone, cannot destroy directly: ",
-             log::AsPtr(resource.handle), ")");
-      assert(!resource_info->is_clone);
-      return;
-    }
-
-    // resource_info->device = device;
     resource_info->destroyed = true;
+    result = DestroyTrackingResult::DESTROYED;
     DispatchCallbacks<ResourceInfo, &SharedData::on_destroy_resource_info_callbacks>(resource_info);
-    should_run_after_destroy_callbacks = true;
   });
-  if (!found) {
-    log::e("utils::resource::OnDestroyResource(Resource not found for handle: ",
+  if (result == DestroyTrackingResult::DESTROYED) {
+    DispatchAfterDestroyCallbacks();
+  }
+  return (found ? result : DestroyTrackingResult::UNTRACKED);
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+inline void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
+  if (resource.handle == 0) return;
+  const auto result = TransitionResourceToDestroyed(device, resource);
+  if (result == DestroyTrackingResult::ALREADY_DESTROYED) {
+    // Vulkan can reuse an old tombstone for an object never memory-bound;
+    // ReShade emits no init_resource for that object's lifetime.
+    if (device->get_api() == reshade::api::device_api::vulkan) return;
+#ifdef DEBUG_LEVEL_0
+    log::w("utils::resource::OnDestroyResource(Resource already destroyed: ",
            log::AsPtr(resource.handle), ")");
-    assert(found);
+#endif
     return;
   }
-  if (should_run_after_destroy_callbacks) {
-    DispatchAfterDestroyCallbacks();
+  if (result == DestroyTrackingResult::UNTRACKED) {
+    // ReShade emits 'destroy_resource' for every Vulkan buffer/image, but only
+    // emits 'init_resource' after memory is bound. Resources created and
+    // destroyed without a memory bind therefore have no matching entry here.
+    if (device->get_api() == reshade::api::device_api::vulkan) return;
+
+    log::e("utils::resource::OnDestroyResource(Resource not found for handle: ",
+           log::AsPtr(resource.handle),
+           ", api: ", device->get_api(),
+           ", device: ", log::AsPtr(device),
+           ", native device: ", log::AsPtr(device->get_native()),
+           ", event handler: ", shared.IsEventHandler(),
+           ", tracked resources: ", shared.data->resource_infos.size(),
+           ")");
+    assert(false && "Untracked resource destruction");
+    return;
   }
 }
 
@@ -1307,40 +1365,52 @@ inline void OnInitResourceView(
   }
 }
 
-inline void OnDestroyResourceView(reshade::api::device* device, reshade::api::resource_view view) {
-  if (view.handle == 0u) return;
+// Same notification/locking contract as TransitionResourceToDestroyed. Removes the
+// original-resource view association after releasing the view entry lock.
+[[nodiscard]] inline DestroyTrackingResult TransitionResourceViewToDestroyed(reshade::api::device* device, reshade::api::resource_view view) {
+  if (view.handle == 0u || device == nullptr) return DestroyTrackingResult::INVALID;
 
-  bool should_run_after_destroy_callbacks = false;
+  auto result = DestroyTrackingResult::ALREADY_DESTROYED;
   reshade::api::resource original_resource = {0u};
   const auto found = UpdateResourceViewInfo(view, [&](ResourceViewInfo* resource_view_info) {
-    if (resource_view_info->destroyed) {
-      log::w("utils::resource::OnDestroyResourceView(Resource view already destroyed: ",
-             log::AsPtr(view.handle), ")");
-      return;
-    }
+    if (resource_view_info->destroyed) return;
 
-    if (resource_view_info->device == nullptr) {
-      resource_view_info->device = device;
+    if (resource_view_info->device != device || resource_view_info->view.handle != view.handle) {
+      log::e("utils::resource::TransitionResourceViewToDestroyed(Resource view ownership/handle mismatch: ",
+             log::AsPtr(view.handle), ")");
+      result = DestroyTrackingResult::INVALID;
+      assert(resource_view_info->device == device && resource_view_info->view.handle == view.handle);
+      return;
     }
     original_resource = resource_view_info->original_resource;
     resource_view_info->destroyed = true;
+    result = DestroyTrackingResult::DESTROYED;
     DispatchCallbacks<ResourceViewInfo, &SharedData::on_destroy_resource_view_info_callbacks>(resource_view_info);
-    should_run_after_destroy_callbacks = true;
     assert(resource_view_info->view.handle != 0u);
   });
-  if (!found) {
-    log::e("utils::resource::OnDestroyResourceView(Resource view not found for handle: ",
-           log::AsPtr(view.handle), ")");
-    assert(found);
-    return;
-  }
   if (original_resource.handle != 0u) {
     UpdateResourceInfo(original_resource, [&](ResourceInfo* resource_info) {
       resource_info->resource_view_handles.erase(view.handle);
     });
   }
-  if (should_run_after_destroy_callbacks) {
+  if (result == DestroyTrackingResult::DESTROYED) {
     DispatchAfterDestroyCallbacks();
+  }
+  return (found ? result : DestroyTrackingResult::UNTRACKED);
+}
+
+inline void OnDestroyResourceView(reshade::api::device* device, reshade::api::resource_view view) {
+  if (view.handle == 0u) return;
+  const auto result = TransitionResourceViewToDestroyed(device, view);
+  if (result == DestroyTrackingResult::ALREADY_DESTROYED) {
+    log::w("utils::resource::OnDestroyResourceView(Resource view already destroyed: ",
+           log::AsPtr(view.handle), ")");
+    return;
+  }
+  if (result == DestroyTrackingResult::UNTRACKED) {
+    log::e("utils::resource::OnDestroyResourceView(Resource view not found for handle: ",
+           log::AsPtr(view.handle), ")");
+    assert(false && "Untracked resource view destruction");
   }
 }
 

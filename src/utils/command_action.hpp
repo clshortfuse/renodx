@@ -23,6 +23,7 @@
 #include <include/reshade.hpp>
 
 #include "./cross_addon.hpp"
+#include "./platform.hpp"
 #include "./shader.hpp"
 #include "./state.hpp"
 #include "./swapchain.hpp"
@@ -197,10 +198,10 @@ struct PipelineRegistrations {
   uint64_t generation = 0u;
 };
 
-struct __declspec(uuid("afecb945-902a-40e7-a32d-399becd4628b")) SharedData {
-  cross_addon::parallel_node_hash_map<uint32_t, cross_addon::vector<CallbackRegistration>, std::shared_mutex> callback_registrations_by_shader_hash;
+struct __declspec(uuid("03c8727a-1c78-4199-8f8b-a5f846ef3733")) SharedData {
+  cross_addon::parallel_node_hash_map<uint32_t, cross_addon::vector<CallbackRegistration>, platform::SharedMutex> callback_registrations_by_shader_hash;
   cross_addon::parallel_node_hash_map<uint32_t, cross_addon::vector<CallbackRegistration>> global_callbacks_by_command_type;
-  cross_addon::parallel_node_hash_map<uint64_t, PipelineRegistrations, std::shared_mutex> registrations_by_pipeline_handle;
+  cross_addon::parallel_node_hash_map<uint64_t, PipelineRegistrations, platform::SharedMutex> registrations_by_pipeline_handle;
   uint32_t shader_command_types = 0u;
 };
 

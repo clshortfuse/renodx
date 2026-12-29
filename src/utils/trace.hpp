@@ -18,6 +18,7 @@
 #include "./hash.hpp"
 #include "./cross_addon.hpp"
 #include "./pipeline_layout.hpp"
+#include "./platform.hpp"
 #include "./resource.hpp"
 #include "./shader.hpp"
 
@@ -48,20 +49,23 @@ template <class T>
 std::optional<std::string> GetD3DNameW(T* obj) {
   if (obj == nullptr) return std::nullopt;
 
-  char data[128] = {};
+  wchar_t data[1024] = {};
   UINT size = sizeof(data);
   try {
     if (obj->GetPrivateData(D3D_DEBUG_OBJECT_NAME_W_GUID, &size, data) == S_OK) {
-      if (size > 0) {
-        const std::wstring object_name{reinterpret_cast<wchar_t*>(data), static_cast<::std::size_t>(size - 1)};  // subtract 1 to exclude the null terminator
-        size_t output_size = object_name.length() + 1;                                                           // +1 for null terminator
-        auto output_string = std::make_unique<char[]>(output_size);
-        size_t chars_converted = 0;
-        auto ret = wcstombs_s(&chars_converted, output_string.get(), output_size, object_name.c_str(), object_name.length());
-
-        // wide-character-string-to-multibyte-string_safe
-        if (ret == S_OK && chars_converted > 0) {
-          return std::string(output_string.get());
+      if (size > 0 && size <= sizeof(data) && size % sizeof(wchar_t) == 0) {
+        auto count = static_cast<int>(size / sizeof(wchar_t));
+        while (count > 0 && data[count - 1] == L'\0') {
+          --count;
+        }
+        const auto output_size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data, count,
+                                                    nullptr, 0, nullptr, nullptr);
+        if (output_size > 0) {
+          std::string output(output_size, '\0');
+          if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data, count,
+                                  output.data(), output_size, nullptr, nullptr) == output_size) {
+            return output;
+          }
         }
       }
     }
@@ -97,11 +101,11 @@ std::optional<std::string> GetDebugName(reshade::api::device_api device_api, T o
 }
 
 namespace internal {
-struct __declspec(uuid("3b70b2b2-52dc-4637-bd45-c1171c4c322e")) DeviceData {
+struct __declspec(uuid("3dd04201-f1ac-4673-b6b0-fa50615c1013")) DeviceData {
   // <resource.handle, resource_view.handle>
 
   std::unordered_map<uint64_t, std::string> resource_names;
-  std::shared_mutex mutex;
+  platform::SharedMutex mutex;
   reshade::api::device_api device_api;
 };
 
@@ -1904,7 +1908,6 @@ static void OnPresent(
 }  // namespace internal
 
 static void Use(DWORD fdw_reason) {
-  renodx::utils::descriptor::trace_descriptor_tables = true;
   renodx::utils::descriptor::Use(fdw_reason);
   renodx::utils::shader::Use(fdw_reason);
   renodx::utils::resource::Use(fdw_reason);

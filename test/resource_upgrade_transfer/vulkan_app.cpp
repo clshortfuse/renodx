@@ -161,6 +161,94 @@ int main() {
 
   VkPhysicalDeviceMemoryProperties memory_properties = {};
   vkGetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
+  if (GetEnvironmentVariableW(L"RENODX_TRANSFER_BUFFER_VIEW", nullptr, 0u) != 0u) {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    if (!CreateBuffer(device, memory_properties, 256u,
+                      VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, &buffer, &memory)) {
+      return transfer::Finish(false, "texel buffer creation failed");
+    }
+    const VkBufferViewCreateInfo view_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+        .buffer = buffer,
+        .format = VK_FORMAT_R32_UINT,
+        .range = VK_WHOLE_SIZE,
+    };
+    VkBufferView view = VK_NULL_HANDLE;
+    const VkResult result = vkCreateBufferView(device, &view_info, nullptr, &view);
+    if (result == VK_SUCCESS) {
+      vkDestroyBufferView(device, view, nullptr);
+    }
+    vkDestroyBuffer(device, buffer, nullptr);
+    vkFreeMemory(device, memory, nullptr);
+    if (result != VK_SUCCESS) {
+      return transfer::Finish(false, "vkCreateBufferView failed: " + std::to_string(result));
+    }
+  }
+  const bool bgrx_view = GetEnvironmentVariableW(L"RENODX_TRANSFER_BGRX_VIEW", nullptr, 0u) != 0u;
+  const bool bgrx_srgb_view = GetEnvironmentVariableW(L"RENODX_TRANSFER_BGRX_SRGB_VIEW", nullptr, 0u) != 0u;
+  if (bgrx_view || bgrx_srgb_view
+      || GetEnvironmentVariableW(L"RENODX_TRANSFER_ALPHA_VIEW", nullptr, 0u) != 0u) {
+    VkFormat view_format = VK_FORMAT_R8_UNORM;
+    VkComponentMapping components = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+                                     VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R};
+    if (bgrx_view || bgrx_srgb_view) {
+      view_format = (bgrx_srgb_view ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM);
+      components = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                    VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_ONE};
+    }
+    const VkImageCreateInfo alpha_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = view_format,
+        .extent = {1u, 1u, 1u},
+        .mipLevels = 1u,
+        .arrayLayers = 1u,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkImage alpha_image = VK_NULL_HANDLE;
+    if (vkCreateImage(device, &alpha_info, nullptr, &alpha_image) != VK_SUCCESS) {
+      return transfer::Finish(false, "alpha image creation failed");
+    }
+    VkMemoryRequirements requirements = {};
+    vkGetImageMemoryRequirements(device, alpha_image, &requirements);
+    const uint32_t memory_type = FindMemoryType(
+        memory_properties, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (memory_type == UINT32_MAX) {
+      return transfer::Finish(false, "no alpha image memory type");
+    }
+    const VkMemoryAllocateInfo allocation = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = requirements.size,
+        .memoryTypeIndex = memory_type,
+    };
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    if (vkAllocateMemory(device, &allocation, nullptr, &memory) != VK_SUCCESS
+        || vkBindImageMemory(device, alpha_image, memory, 0u) != VK_SUCCESS) {
+      return transfer::Finish(false, "alpha image memory allocation/bind failed");
+    }
+    const VkImageViewCreateInfo view_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = alpha_image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = view_format,
+        .components = components,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u},
+    };
+    VkImageView view = VK_NULL_HANDLE;
+    const VkResult result = vkCreateImageView(device, &view_info, nullptr, &view);
+    if (result == VK_SUCCESS) {
+      vkDestroyImageView(device, view, nullptr);
+    }
+    vkDestroyImage(device, alpha_image, nullptr);
+    vkFreeMemory(device, memory, nullptr);
+    if (result != VK_SUCCESS) {
+      return transfer::Finish(false, "alpha vkCreateImageView failed: " + std::to_string(result));
+    }
+  }
   VkBuffer upload = VK_NULL_HANDLE;
   VkBuffer readback = VK_NULL_HANDLE;
   VkDeviceMemory upload_memory = VK_NULL_HANDLE;

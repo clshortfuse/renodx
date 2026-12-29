@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <ranges>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -57,6 +58,13 @@ using unordered_set = std::unordered_set<
     Equal,
     platform::ProcessAllocator<Key>>;
 
+template <typename Key, typename Hash = gtl::Hash<Key>, typename Equal = gtl::EqualTo<Key>>
+using flat_hash_set = gtl::flat_hash_set<
+    Key,
+    Hash,
+    Equal,
+    platform::ProcessAllocator<Key>>;
+
 template <typename Key, typename Value, typename Mutex = gtl::NullMutex>
 using parallel_node_hash_map = gtl::parallel_node_hash_map<
     Key,
@@ -82,12 +90,7 @@ namespace internal {
 template <typename T>
 inline constexpr bool ALWAYS_FALSE = false;
 
-using ModuleToken = const void*;
-
-inline ModuleToken GetModuleToken() {
-  static const uint8_t TOKEN = 0u;
-  return &TOKEN;
-}
+inline const uint8_t MODULE_TOKEN = 0u;
 
 using RegisterReshadeEvent = void (*)(void* callback);
 using UnregisterReshadeEvent = void (*)(void* callback);
@@ -113,7 +116,7 @@ struct EventRecord {
 };
 
 struct ModuleRecord {
-  ModuleToken token = nullptr;
+  const void* token = nullptr;
   EventRecord* events = nullptr;
   ModuleRecord* next = nullptr;
   uint64_t sequence = 0u;
@@ -196,7 +199,7 @@ inline ModuleRecord* ElectHandler(ControlBlock<Data>& control) {
 }
 
 template <typename Data>
-inline ModuleRecord* FindModule(ControlBlock<Data>& control, ModuleToken token) {
+inline ModuleRecord* FindModule(ControlBlock<Data>& control, const void* token) {
   for (auto* module = control.modules; module != nullptr; module = module->next) {
     if (module->token == token) return module;
   }
@@ -205,7 +208,7 @@ inline ModuleRecord* FindModule(ControlBlock<Data>& control, ModuleToken token) 
 }
 
 template <typename Data>
-inline ModuleRecord* CreateModule(ControlBlock<Data>& control, ModuleToken token) {
+inline ModuleRecord* CreateModule(ControlBlock<Data>& control, const void* token) {
   auto* module = data::CreateSharedObject<ModuleRecord>();
   if (module == nullptr) return nullptr;
 
@@ -249,6 +252,39 @@ inline void InvokeModuleCallback(auto&& callback, Data& data) {
 
 }  // namespace internal
 
+// Quiescent module-owned callback list for cross-addon shared state.
+// Registration, unregistration, and module withdrawal require quiescence.
+template <typename Callback>
+class CallbackRegistry {
+ public:
+  bool Register(Callback callback) {
+    if (callback == nullptr) return false;
+    const Entry entry{&internal::MODULE_TOKEN, callback};
+    if (std::ranges::find(entries, entry) != entries.end()) return false;
+    entries.push_back(entry);
+    return true;
+  }
+
+  bool Unregister(Callback callback) {
+    return std::erase(entries, Entry{&internal::MODULE_TOKEN, callback}) != 0u;
+  }
+
+  void WithdrawModule() {
+    const void* const owner = &internal::MODULE_TOKEN;
+    std::erase_if(entries, [owner](const Entry& entry) { return entry.first == owner; });
+  }
+
+  [[nodiscard]] bool empty() const { return entries.empty(); }
+
+  [[nodiscard]] auto Callbacks() const {
+    return std::views::values(entries);
+  }
+
+ private:
+  using Entry = std::pair<const void*, Callback>;
+  vector<Entry> entries;
+};
+
 template <typename Data>
 class Shared {
  public:
@@ -272,7 +308,7 @@ class Shared {
     if (control == nullptr || control->data == nullptr) return false;
 
     auto* module = this->module;
-    const auto* const token = internal::GetModuleToken();
+    const void* const token = &internal::MODULE_TOKEN;
     if (module == nullptr || module->token != token) {
       module = internal::FindModule(*control, token);
       if (module == nullptr) {

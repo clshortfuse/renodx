@@ -6,11 +6,27 @@ applyTo: "src/games/**,src/mods/**,src/shaders/**,src/utils/**"
 
 When reviewing RenoDX changes, check the domain behavior as well as syntax and buildability.
 
+For C++ outside `src/games/**`, use `.agents/skills/review-code/SKILL.md` for the source review workflow and the
+required C++ evidence gate in `docs/CXX_STYLE.md`. The domain checklist below is
+additional, not a substitute for C++ style, helper, and failure-path inspection.
+
 Every Copilot code review must include a `RenoDX review checklist` section in the review body. Do not leave a review without this checklist. Mark each relevant item as `Pass`, `Needs comment`, or `N/A`; leave actionable review comments for every `Needs comment` item.
+
+## Blocking shader reviewability gate
+
+Before assessing shader correctness or vanilla preservation, verify that the original decompiled shader bodies are retained with narrow, marked custom changes, as required by `src/games/AGENTS.md`. If original code has been stripped and replaced with a hand translation or broad rewrite, explicitly report a **blocking reviewability limitation** near the start of the review: the submitted translation can be inspected for internal consistency, but its fidelity to the original game shader cannot be established from the replacement alone.
+
+Do not silently assume the translation is correct. A rewritten Vanilla branch, comments claiming “verbatim,” successful compilation, or similar screenshot distributions do not establish original-shader equivalence. Request restoration of the original decompiled bodies and identifiers with `// CUSTOM:` regions and narrow overrides. Clearly separate defects observable in the submitted code from claims that depend on the missing baseline.
+
+Mark the review partial and original-behavior preservation **Not reviewed** until that evidence is available; mark the reviewability checklist item **Needs comment**. Do not approve shader correctness or mark dependent domain/preservation checks Pass merely on the author's translation or claims. This gate also applies to game-local shaders; their exemption from the core C++ structural gate does not exempt them from shader reviewability.
 
 ## RenoDX review checklist
 
+- Original shader baselines are retained and custom changes are traceable; missing originals are reported as a blocking reviewability limitation, not assumed correct.
 - PR scope and commits are tidy: mod PRs are mostly target game/mod changes plus required shared support.
+- Scaffold capabilities are justified: apply the scaffold audit in
+  `.github/skills/code-review/SKILL.md`; require evidence for retained backends,
+  callbacks, settings, shared fields, proxy shaders, upgrades, and compatibility flags.
 - Review comments are helpful: each issue explains the risky behavior or missing proof and suggests a concrete RenoDX pattern.
 - Defaults preserve the original/vanilla look as closely as practical; extra HDR look, contrast, saturation, or brightness is opt-in.
 - Preset Off/reset and Vanilla/0 behavior are clear; Vanilla/0 is not treated as full Off if grading/effects remain active.

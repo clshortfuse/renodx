@@ -1,0 +1,12 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "totallyreliabledeliveryservice",
+  "title": "Totally Reliable Delivery Service",
+  "status": "experimental",
+  "deploy": {
+    "steam_appid": 1011670,
+    "game_exe": "Totally Reliable Delivery Service.exe",
+    "architecture": ["x64"],
+    "api": "d3d11"
+  }
+}

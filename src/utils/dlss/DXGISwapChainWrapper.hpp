@@ -150,6 +150,6 @@ class DXGISwapChainWrapper : public IDXGISwapChain4 {
     return _swap_chain->SetHDRMetaData(Type, Size, pMetaData);
   }
 
- private:
+ protected:
   IDXGISwapChain4* _swap_chain;
 };

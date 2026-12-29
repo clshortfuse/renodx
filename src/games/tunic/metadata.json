@@ -13,6 +13,14 @@
     }
   ],
   "deploy": {
-    "steam_appid": 553420
+    "game_exe": "Tunic.exe",
+    "process_name": "Tunic.exe",
+    "api": "d3d11",
+    "steam_appid": 553420,
+    "architecture": [
+      "x64"
+    ],
+    "platform": "steam",
+    "reshade_preferred_name": "dxgi.dll"
   }
 }

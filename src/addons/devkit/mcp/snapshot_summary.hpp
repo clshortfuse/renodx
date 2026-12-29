@@ -16,6 +16,7 @@ using json = renodx::utils::mcp::json;
 
 struct SnapshotSummary {
   std::uint32_t device_index = 0u;
+  std::uint32_t snapshot_generation = 0u;
   bool snapshot_queued = false;
   bool snapshot_active = false;
   std::size_t captured_draws = 0u;
@@ -30,6 +31,7 @@ struct SnapshotSummary {
 inline void to_json(json& j, const SnapshotSummary& value) {
   j = {
       {"deviceIndex", value.device_index},
+      {"snapshotGeneration", value.snapshot_generation},
       {"snapshotQueued", value.snapshot_queued},
       {"snapshotActive", value.snapshot_active},
       {"capturedDraws", value.captured_draws},

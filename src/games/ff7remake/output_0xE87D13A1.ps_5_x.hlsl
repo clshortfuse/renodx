@@ -38,14 +38,9 @@ void main(
   // r0.x = r0.y ? r0.x : 0;
   if ((cb0[34].x < v0.x && v0.x < cb0[34].z)
       && (cb0[34].y < v0.y && v0.y < cb0[34].w)) {
-    int2 v0xy = asint(v0.xy);
-    int2 cb034xy = asint(cb0[34].xy);
+    // CUSTOM: Convert both coordinates before subtracting the viewport origin.
     r0.xy = (int2)v0.xy;
-    // r1.xy = (int2)cb0[34].xy;
-    // r1.xy = (int2)r0.xy + (int2)-r1.xy;
-    // r1.xy = (int2)r1.xy;
-    int2 r1xy = int2(v0.xy - cb034xy);
-    // r1.zw = float2(0.5, 0.5) + r1.xy;
+    int2 r1xy = (int2)v0.xy - (int2)cb0[34].xy;
     r1.zw = float2(0.5, 0.5) + r1xy;
     r2.xy = cb0[35].xy * cb0[35].wz;
     r1.zw = r1.zw * cb0[35].zw + float2(-0.5, -0.5);

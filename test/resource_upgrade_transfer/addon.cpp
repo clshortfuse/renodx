@@ -6,6 +6,7 @@
 #define DEBUG_LEVEL_0
 
 #include <array>
+#include <crtdbg.h>
 #include <include/reshade.hpp>
 
 #include "src/utils/resource_upgrade.hpp"
@@ -75,6 +76,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD reason, LPVOID) {
   switch (reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
+#ifndef NDEBUG
+      if (GetEnvironmentVariableW(L"RENODX_TRANSFER_ALPHA_VIEW", nullptr, 0u) != 0u) {
+        _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+      }
+#endif
       if (GetEnvironmentVariableW(L"RENODX_TRANSFER_DIRECT_UPGRADE", nullptr, 0u) != 0u) {
         for (auto& upgrade_info : UPGRADE_INFOS) {
           upgrade_info.use_resource_view_cloning = false;

@@ -10,10 +10,12 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -49,6 +51,23 @@ enum class PreviewMode : std::uint8_t {
 enum class OutputFormat : std::uint8_t {
   PNG = 0,
   EXR = 1,
+  BIN = 2,
+};
+
+enum class DiagnosticDisplay { DEPTH, MOTION_MAGNITUDE, MOTION_DIRECTION };
+
+struct DiagnosticPreview {
+  DiagnosticDisplay display = DiagnosticDisplay::DEPTH;
+  double minimum = 0.;
+  double maximum = 1.;
+  double motion_scale_x = 1.;
+  double motion_scale_y = 1.;
+};
+
+struct PreviewPixels {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<std::uint8_t> rgba;
 };
 
 struct PendingRequest {
@@ -59,6 +78,8 @@ struct PendingRequest {
   PreviewMode preview_mode = PreviewMode::CLAMPED;
   std::string preview_mode_name = "clamped";
   bool prefer_clone = false;
+  std::optional<DiagnosticPreview> diagnostic;
+  std::optional<PreviewPixels> captured_preview;
   std::mutex mutex;
   std::condition_variable cv;
   bool started = false;
@@ -160,12 +181,13 @@ inline void to_json(json& j, const RatioStats& value) {
 }
 
 [[nodiscard]] inline AnalysisTarget ResolveAnalysisTarget(
+    const ProcessingContext& context,
     reshade::api::resource_view resource_view,
     reshade::api::device* device,
     bool prefer_clone) {
   const auto resource_view_info = FindTrackedResourceViewInfo(resource_view);
   if (!resource_view_info.has_value() || resource_view_info->destroyed) {
-    throw std::runtime_error(std::format("resourceViewHandle {} is not currently tracked.", resource_view.handle));
+    throw std::runtime_error(std::format("resourceViewHandle {} is not currently tracked.", FormatHandle(context, resource_view.handle)));
   }
   if (resource_view_info->device != device) {
     throw std::runtime_error("resourceViewHandle does not belong to the selected device.");
@@ -284,10 +306,6 @@ inline void to_json(json& j, const RatioStats& value) {
   }
 }
 
-[[nodiscard]] inline OutputFormat GetOutputFormat(const std::filesystem::path& output_path) {
-  return output_path.extension() == L".exr" ? OutputFormat::EXR : OutputFormat::PNG;
-}
-
 [[nodiscard]] inline std::string FormatCrc32(uint32_t crc32) {
   return std::format("0x{:08X}", crc32);
 }
@@ -342,16 +360,6 @@ inline void to_json(json& j, const RatioStats& value) {
       height,
       FormatCrc32(crc32),
       extension);
-}
-
-[[nodiscard]] inline uint32_t ComputeMappedTextureCrc32(
-    reshade::api::format format,
-    const reshade::api::subresource_data& mapped_data,
-    uint32_t width,
-    uint32_t height) {
-  const auto layout = renodx::utils::texture_upload::GetLayout(format, width, height, mapped_data.row_pitch);
-  if (!layout || mapped_data.data == nullptr) return 0u;
-  return renodx::utils::texture_upload::ComputeCRC32(mapped_data.data, *layout);
 }
 
 [[nodiscard]] inline bool TryBuildRawPngPixels(
@@ -592,6 +600,28 @@ inline void EncodePreviewPixel(
       channel_count = 1u;
       return true;
     }
+    case reshade::api::format::r16g16_float: {
+      std::uint16_t packed[2];
+      std::memcpy(packed, pixel, sizeof(packed));
+      rgba[0] = DecodeFloat16(packed[0]);
+      rgba[1] = DecodeFloat16(packed[1]);
+      rgba[2] = 0.f;
+      rgba[3] = 1.f;
+      channel_count = 2u;
+      return true;
+    }
+    case reshade::api::format::r32_float: {
+      std::memcpy(rgba, pixel, sizeof(float));
+      rgba[1] = 0.f;
+      rgba[2] = 0.f;
+      rgba[3] = 1.f;
+      channel_count = 1u;
+      return true;
+    }
+    case reshade::api::format::r32g32b32a32_float: {
+      std::memcpy(rgba, pixel, sizeof(float) * 4u);
+      return true;
+    }
     case reshade::api::format::r16g16b16a16_float: {
       const auto* packed = reinterpret_cast<const uint16_t*>(pixel);
       rgba[0] = DecodeFloat16(packed[0]);
@@ -616,15 +646,14 @@ inline void EncodePreviewPixel(
     const std::optional<std::string>& name_prefix,
     PreviewMode preview_mode,
     std::string_view preview_mode_name,
-    bool prefer_clone) {
+    bool prefer_clone,
+    const std::optional<DiagnosticPreview>& diagnostic,
+    PreviewPixels* captured_preview) {
   AnalysisTarget target = {};
   try {
-    target = ResolveAnalysisTarget(resource_view, device, prefer_clone);
+    target = ResolveAnalysisTarget(context, resource_view, device, prefer_clone);
   } catch (const std::exception& exception) {
-    auto error = std::string(exception.what());
-    if (error.starts_with("resourceViewHandle ")) {
-      error = std::format("resourceViewHandle {} is not currently tracked.", FormatHandle(context, resource_view.handle));
-    }
+    const std::string error(exception.what());
     return ToolResult{
         .text = error,
         .structured_content = json{{"error", error}},
@@ -632,11 +661,28 @@ inline void EncodePreviewPixel(
     };
   }
 
+  auto output_format = OutputFormat::PNG;
+  if (output_path.has_value()) {
+    if (output_path->extension() == L".bin") {
+      output_format = OutputFormat::BIN;
+    } else if (output_path->extension() == L".exr") {
+      output_format = OutputFormat::EXR;
+    }
+  }
+  const auto is_texture_3d = target.resolved_resource_desc.type == reshade::api::resource_type::texture_3d;
   if (target.resolved_resource_desc.type != reshade::api::resource_type::texture_2d
-      && target.resolved_resource_desc.type != reshade::api::resource_type::surface) {
+      && target.resolved_resource_desc.type != reshade::api::resource_type::surface
+      && !is_texture_3d) {
     return ToolResult{
-        .text = "Only 2D texture resource views are currently supported.",
-        .structured_content = json{{"error", "Only 2D texture resource views are currently supported."}},
+        .text = "Only 2D and 3D texture resource views are currently supported.",
+        .structured_content = json{{"error", "Only 2D and 3D texture resource views are currently supported."}},
+        .is_error = true,
+    };
+  }
+  if (is_texture_3d && output_format != OutputFormat::BIN) {
+    return ToolResult{
+        .text = "3D texture resource views currently require a '.bin' outputPath.",
+        .structured_content = json{{"error", "3D texture resource views currently require a '.bin' outputPath."}},
         .is_error = true,
     };
   }
@@ -664,25 +710,56 @@ inline void EncodePreviewPixel(
   const auto first_level = target.resolved_view_desc.texture.first_level;
   const auto first_layer = target.resolved_view_desc.texture.first_layer;
   const auto levels = std::max<uint32_t>(target.resolved_resource_desc.texture.levels, 1u);
-  const auto subresource = first_level + (first_layer * levels);
+  const auto subresource = (is_texture_3d ? first_level : first_level + (first_layer * levels));
   const auto width = std::max<uint32_t>(target.resolved_resource_desc.texture.width >> first_level, 1u);
   const auto height = std::max<uint32_t>(target.resolved_resource_desc.texture.height >> first_level, 1u);
+  uint32_t depth = 1u;
+  if (is_texture_3d) {
+    if (device->get_api() != reshade::api::device_api::d3d11) {
+      return ToolResult{.text = "3D view readback currently supports D3D11 only.", .is_error = true};
+    }
+    const auto mip_depth = std::max<uint32_t>(target.resolved_resource_desc.texture.depth_or_layers >> first_level, 1u);
+    const auto layer_count = target.resolved_view_desc.texture.layer_count;
+    if (first_layer >= mip_depth) {
+      return ToolResult{.text = "The view starts outside the selected volume mip.", .is_error = true};
+    }
+    // D3D11 volume SRVs have no W range; ReShade leaves layer_count zero for them.
+    depth = (layer_count == 0u || layer_count == UINT32_MAX ? mip_depth - first_layer : layer_count);
+    if (depth > mip_depth - first_layer) {
+      return ToolResult{.text = "The view extends outside the selected volume mip.", .is_error = true};
+    }
+  }
   const auto intermediate_format = reshade::api::format_to_default_typed(target.resolved_resource_desc.texture.format, 0);
   const auto analysis_format = target.resolved_view_desc.format != reshade::api::format::unknown
                                    ? target.resolved_view_desc.format
                                    : intermediate_format;
+  const auto compact_row_pitch = renodx::utils::resource::GetTextureStorageRowSize(intermediate_format, width);
+  const auto compact_slice_pitch = reshade::api::format_slice_pitch(intermediate_format, compact_row_pitch, height);
+  const auto compact_byte_size = static_cast<std::uint64_t>(compact_slice_pitch) * depth;
 
   reshade::api::resource intermediate = {0u};
+  const auto intermediate_desc = is_texture_3d
+                                     ? reshade::api::resource_desc(
+                                           reshade::api::resource_type::texture_3d,
+                                           width,
+                                           height,
+                                           static_cast<uint16_t>(depth),
+                                           1,
+                                           intermediate_format,
+                                           1,
+                                           reshade::api::memory_heap::gpu_to_cpu,
+                                           reshade::api::resource_usage::copy_dest)
+                                     : reshade::api::resource_desc(
+                                           width,
+                                           height,
+                                           1,
+                                           1,
+                                           intermediate_format,
+                                           1,
+                                           reshade::api::memory_heap::gpu_to_cpu,
+                                           reshade::api::resource_usage::copy_dest);
   if (!device->create_resource(
-          reshade::api::resource_desc(
-              width,
-              height,
-              1,
-              1,
-              intermediate_format,
-              1,
-              reshade::api::memory_heap::gpu_to_cpu,
-              reshade::api::resource_usage::copy_dest),
+          intermediate_desc,
           nullptr,
           reshade::api::resource_usage::copy_dest,
           &intermediate)) {
@@ -694,7 +771,9 @@ inline void EncodePreviewPixel(
   }
 
   auto* cmd_list = queue->get_immediate_command_list();
-  cmd_list->copy_texture_region(target.resolved_resource, subresource, nullptr, intermediate, 0, nullptr);
+  const reshade::api::subresource_box volume_box = {
+      .front = first_layer, .right = width, .bottom = height, .back = first_layer + depth};
+  cmd_list->copy_texture_region(target.resolved_resource, subresource, is_texture_3d ? &volume_box : nullptr, intermediate, 0, nullptr);
   queue->flush_immediate_command_list();
   queue->wait_idle();
 
@@ -736,11 +815,22 @@ inline void EncodePreviewPixel(
     std::vector<std::uint8_t> preview_pixels;
     std::vector<std::uint8_t> raw_png_pixels;
     std::vector<float> exr_pixels;
-    const auto output_format = output_path.has_value()
-                                   ? GetOutputFormat(output_path.value())
-                                   : OutputFormat::PNG;
     const auto resource_format_name = FormatFormat(context, intermediate_format);
-    const auto live_raw_crc32 = ComputeMappedTextureCrc32(intermediate_format, mapped_data, width, height);
+    const auto storage_rows = reshade::api::format_slice_pitch(intermediate_format, 1u, height);
+    const auto mapped_slice_pitch = (mapped_data.slice_pitch != 0u
+                                         ? mapped_data.slice_pitch
+                                         : static_cast<std::size_t>(mapped_data.row_pitch) * storage_rows);
+    const auto mapped_row = [&](uint32_t z, uint32_t y) {
+      return static_cast<const std::uint8_t*>(mapped_data.data) + mapped_slice_pitch * z
+             + static_cast<std::size_t>(mapped_data.row_pitch) * y;
+    };
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t z = 0; z < depth; ++z) {
+      for (uint32_t y = 0; y < storage_rows; ++y) {
+        crc = renodx::utils::hash::UpdateCRC32(crc, mapped_row(z, y), compact_row_pitch);
+      }
+    }
+    const auto live_raw_crc32 = renodx::utils::hash::FinalizeCRC32(crc);
     const auto initial_upload = renodx::utils::resource::GetInitialUploadSignature(upload_resource);
     const auto latest_upload = renodx::utils::resource::GetLatestUploadSignature(upload_resource);
     std::string preferred_crc32_source = "live_readback";
@@ -750,6 +840,7 @@ inline void EncodePreviewPixel(
         && initial_upload->format == target.resolved_resource_desc.texture.format
         && initial_upload->width == width
         && initial_upload->height == height
+        && initial_upload->depth_or_layers == depth
         && initial_upload->full_update) {
       preferred_crc32 = initial_upload->crc32;
       preferred_crc32_source = "initial_upload";
@@ -758,11 +849,12 @@ inline void EncodePreviewPixel(
                && latest_upload->format == target.resolved_resource_desc.texture.format
                && latest_upload->width == width
                && latest_upload->height == height
+               && latest_upload->depth_or_layers == depth
                && latest_upload->full_update) {
       preferred_crc32 = latest_upload->crc32;
       preferred_crc32_source = "latest_upload";
     }
-    if (output_path.has_value() && output_format == OutputFormat::PNG) {
+    if (captured_preview != nullptr || (output_path.has_value() && output_format == OutputFormat::PNG)) {
       preview_pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
     }
     if (output_path.has_value() && output_format == OutputFormat::EXR) {
@@ -771,73 +863,100 @@ inline void EncodePreviewPixel(
       }
     }
 
-    for (uint32_t y = 0; y < height && supported_format; ++y) {
-      const auto* row = static_cast<const std::uint8_t*>(mapped_data.data) + (static_cast<size_t>(mapped_data.row_pitch) * y);
+    for (uint32_t z = 0; z < depth && supported_format; ++z) {
       const auto pixel_stride = static_cast<size_t>(reshade::api::format_row_pitch(intermediate_format, 1));
-      for (uint32_t x = 0; x < width; ++x) {
-        float rgba[4] = {0.f, 0.f, 0.f, 1.f};
-        uint32_t decoded_channel_count = 4u;
-        const auto* pixel = row + (pixel_stride * x);
-        if (!DecodePixelToLinear(analysis_format, pixel, rgba, decoded_channel_count)) {
-          supported_format = false;
-          break;
+      for (uint32_t y = 0; y < height && supported_format; ++y) {
+        const auto* row = mapped_row(z, y);
+        for (uint32_t x = 0; x < width; ++x) {
+          float rgba[4] = {0.f, 0.f, 0.f, 1.f};
+          uint32_t decoded_channel_count = 4u;
+          const auto* pixel = row + (pixel_stride * x);
+          if (!DecodePixelToLinear(analysis_format, pixel, rgba, decoded_channel_count)) {
+            supported_format = false;
+            break;
+          }
+          if (!preview_pixels.empty()) {
+            float display_rgba[4];
+            if (diagnostic.has_value()) {
+              if (diagnostic->display == DiagnosticDisplay::DEPTH) {
+                const double normalized = (rgba[0] - diagnostic->minimum) / (diagnostic->maximum - diagnostic->minimum);
+                const float depth_value = (std::isfinite(rgba[0]) ? static_cast<float>(std::clamp(normalized, 0., 1.)) : rgba[0]);
+                display_rgba[0] = display_rgba[1] = display_rgba[2] = depth_value;
+              } else {
+                const double x_motion = rgba[0] * diagnostic->motion_scale_x;
+                const double y_motion = rgba[1] * diagnostic->motion_scale_y;
+                const double length = std::hypot(x_motion, y_motion);
+                const float magnitude = (std::isfinite(length) ? static_cast<float>(std::min(length / diagnostic->maximum, 1.)) : std::numeric_limits<float>::quiet_NaN());
+                if (diagnostic->display == DiagnosticDisplay::MOTION_DIRECTION && length > 0. && std::isfinite(length)) {
+                  // Project the unit direction onto three axes spaced 120 degrees apart.
+                  const double x = x_motion / length;
+                  const double y = y_motion / length;
+                  constexpr double sin_120 = 0.8660254037844386;
+                  display_rgba[0] = static_cast<float>(0.5 * magnitude * (1. + x));
+                  display_rgba[1] = static_cast<float>(0.5 * magnitude * (1. - 0.5 * x - sin_120 * y));
+                  display_rgba[2] = static_cast<float>(0.5 * magnitude * (1. - 0.5 * x + sin_120 * y));
+                } else {
+                  display_rgba[0] = display_rgba[1] = display_rgba[2] = magnitude;
+                }
+              }
+              display_rgba[3] = 1.f;
+            }
+            EncodePreviewPixel(
+                diagnostic.has_value() ? display_rgba : rgba,
+                preview_mode,
+                preview_pixels.data() + ((static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u));
+          }
+          if (!exr_pixels.empty()) {
+            auto* out_pixel = exr_pixels.data() + (((static_cast<size_t>(y) * static_cast<size_t>(width)) + static_cast<size_t>(x)) * 4u);
+            out_pixel[0] = rgba[0];
+            out_pixel[1] = rgba[1];
+            out_pixel[2] = rgba[2];
+            out_pixel[3] = rgba[3];
+          }
+          ++pixel_count;
+          channel_count = decoded_channel_count;
+
+          bool has_nan = false;
+          bool has_inf = false;
+          for (uint32_t channel = 0; channel < 4u; ++channel) {
+            has_nan |= std::isnan(rgba[channel]);
+            has_inf |= std::isinf(rgba[channel]);
+          }
+          if (has_nan) ++nan_pixel_count;
+          if (has_inf) ++inf_pixel_count;
+          if (has_nan || has_inf) continue;
+
+          ++finite_pixel_count;
+
+          const auto any_negative = rgba[0] < 0.f || rgba[1] < 0.f || rgba[2] < 0.f;
+          const auto any_at_or_above_one = rgba[0] >= 1.f || rgba[1] >= 1.f || rgba[2] >= 1.f;
+          const auto any_above_one = rgba[0] > 1.f || rgba[1] > 1.f || rgba[2] > 1.f;
+          const auto any_above_two = rgba[0] > 2.f || rgba[1] > 2.f || rgba[2] > 2.f;
+          const auto any_above_four = rgba[0] > 4.f || rgba[1] > 4.f || rgba[2] > 4.f;
+          const auto all_rgb_zero = rgba[0] == 0.f && rgba[1] == 0.f && rgba[2] == 0.f;
+
+          pixels_any_negative += any_negative ? 1u : 0u;
+          pixels_any_at_or_above_one += any_at_or_above_one ? 1u : 0u;
+          pixels_any_above_one += any_above_one ? 1u : 0u;
+          pixels_any_above_two += any_above_two ? 1u : 0u;
+          pixels_any_above_four += any_above_four ? 1u : 0u;
+          pixels_all_rgb_zero += all_rgb_zero ? 1u : 0u;
+
+          for (uint32_t channel = 0; channel < 4u; ++channel) {
+            channel_min[channel] = std::min(channel_min[channel], static_cast<double>(rgba[channel]));
+            channel_max[channel] = std::max(channel_max[channel], static_cast<double>(rgba[channel]));
+            channel_sum[channel] += rgba[channel];
+          }
+
+          const auto luminance = (0.2126 * rgba[0]) + (0.7152 * rgba[1]) + (0.0722 * rgba[2]);
+          luminance_min = std::min(luminance_min, luminance);
+          luminance_max = std::max(luminance_max, luminance);
+          luminance_sum += luminance;
         }
-        if (!preview_pixels.empty()) {
-          EncodePreviewPixel(
-              rgba,
-              preview_mode,
-              preview_pixels.data() + ((static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u));
-        }
-        if (!exr_pixels.empty()) {
-          auto* out_pixel = exr_pixels.data() + ((static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u);
-          out_pixel[0] = rgba[0];
-          out_pixel[1] = rgba[1];
-          out_pixel[2] = rgba[2];
-          out_pixel[3] = rgba[3];
-        }
-        ++pixel_count;
-        channel_count = decoded_channel_count;
-
-        bool has_nan = false;
-        bool has_inf = false;
-        for (uint32_t channel = 0; channel < 4u; ++channel) {
-          has_nan |= std::isnan(rgba[channel]);
-          has_inf |= std::isinf(rgba[channel]);
-        }
-        if (has_nan) ++nan_pixel_count;
-        if (has_inf) ++inf_pixel_count;
-        if (has_nan || has_inf) continue;
-
-        ++finite_pixel_count;
-
-        const auto any_negative = rgba[0] < 0.f || rgba[1] < 0.f || rgba[2] < 0.f;
-        const auto any_at_or_above_one = rgba[0] >= 1.f || rgba[1] >= 1.f || rgba[2] >= 1.f;
-        const auto any_above_one = rgba[0] > 1.f || rgba[1] > 1.f || rgba[2] > 1.f;
-        const auto any_above_two = rgba[0] > 2.f || rgba[1] > 2.f || rgba[2] > 2.f;
-        const auto any_above_four = rgba[0] > 4.f || rgba[1] > 4.f || rgba[2] > 4.f;
-        const auto all_rgb_zero = rgba[0] == 0.f && rgba[1] == 0.f && rgba[2] == 0.f;
-
-        pixels_any_negative += any_negative ? 1u : 0u;
-        pixels_any_at_or_above_one += any_at_or_above_one ? 1u : 0u;
-        pixels_any_above_one += any_above_one ? 1u : 0u;
-        pixels_any_above_two += any_above_two ? 1u : 0u;
-        pixels_any_above_four += any_above_four ? 1u : 0u;
-        pixels_all_rgb_zero += all_rgb_zero ? 1u : 0u;
-
-        for (uint32_t channel = 0; channel < 4u; ++channel) {
-          channel_min[channel] = std::min(channel_min[channel], static_cast<double>(rgba[channel]));
-          channel_max[channel] = std::max(channel_max[channel], static_cast<double>(rgba[channel]));
-          channel_sum[channel] += rgba[channel];
-        }
-
-        const auto luminance = (0.2126 * rgba[0]) + (0.7152 * rgba[1]) + (0.0722 * rgba[2]);
-        luminance_min = std::min(luminance_min, luminance);
-        luminance_max = std::max(luminance_max, luminance);
-        luminance_sum += luminance;
       }
     }
 
-    if (!supported_format) {
+    if (!supported_format && output_format != OutputFormat::BIN) {
       device->unmap_texture_region(intermediate, 0);
       const auto error = std::format("Readback is not implemented for format {}.", FormatFormat(context, analysis_format));
       tool_result = ToolResult{
@@ -849,7 +968,11 @@ inline void EncodePreviewPixel(
       json output_json = nullptr;
       json hash_dump_json = nullptr;
       std::optional<std::string> output_error = std::nullopt;
-      if (output_path.has_value()) {
+      if (diagnostic.has_value() && diagnostic->display != DiagnosticDisplay::DEPTH && channel_count < 2u) {
+        output_error = "Motion display requires at least two decoded channels.";
+      } else if (captured_preview != nullptr) {
+        *captured_preview = {.width = width, .height = height, .rgba = std::move(preview_pixels)};
+      } else if (output_path.has_value()) {
         std::error_code filesystem_error;
         const auto parent_path = output_path->parent_path();
         if (!parent_path.empty()) {
@@ -919,6 +1042,75 @@ inline void EncodePreviewPixel(
                     exception.what());
               }
               break;
+            case OutputFormat::BIN: {
+              if (compact_row_pitch == 0u || compact_slice_pitch == 0u || mapped_data.data == nullptr) {
+                output_error = std::format(
+                    "Readback binary dumping is not implemented for format {}.",
+                    resource_format_name);
+                break;
+              }
+
+              std::ofstream binary_stream(output_path.value(), std::ios::binary);
+              if (!binary_stream) {
+                output_error = std::format(
+                    "Failed to open binary dump path '{}'.",
+                    output_path->string());
+                break;
+              }
+
+              for (uint32_t z = 0; z < depth; ++z) {
+                for (uint32_t y = 0; y < storage_rows; ++y) {
+                  binary_stream.write(
+                      reinterpret_cast<const char*>(mapped_row(z, y)),
+                      static_cast<std::streamsize>(compact_row_pitch));
+                }
+              }
+              binary_stream.close();
+              if (!binary_stream) {
+                output_error = std::format(
+                    "Failed to write binary dump to '{}'.",
+                    output_path->string());
+                break;
+              }
+
+              auto metadata_path = output_path.value();
+              metadata_path.replace_extension(L".json");
+              const json metadata_json = {
+                  {"path", output_path->string()},
+                  {"format", "bin"},
+                  {"layout", "z-slice-major,row-major,tightly-packed"},
+                  {"pixelFormat", resource_format_name},
+                  {"subresourceIndex", subresource},
+                  {"firstDepthSlice", is_texture_3d ? first_layer : 0u},
+                  {"width", width},
+                  {"height", height},
+                  {"depth", depth},
+                  {"rowPitch", compact_row_pitch},
+                  {"slicePitch", compact_slice_pitch},
+                  {"byteSize", compact_byte_size},
+                  {"liveCrc32", FormatCrc32(live_raw_crc32)},
+                  {"liveCrc32Value", live_raw_crc32},
+              };
+              std::ofstream metadata_stream(metadata_path);
+              if (!metadata_stream) {
+                output_error = std::format(
+                    "Failed to open binary dump metadata path '{}'.",
+                    metadata_path.string());
+                break;
+              }
+              metadata_stream << metadata_json.dump(2) << '\n';
+              metadata_stream.close();
+              if (!metadata_stream) {
+                output_error = std::format(
+                    "Failed to write binary dump metadata to '{}'.",
+                    metadata_path.string());
+                break;
+              }
+
+              output_json = metadata_json;
+              output_json["metadataPath"] = metadata_path.string();
+              break;
+            }
           }
         }
       }
@@ -1047,34 +1239,54 @@ inline void EncodePreviewPixel(
                   {"subresourceIndex", subresource},
                   {"width", width},
                   {"height", height},
+                  {"depth", depth},
+                  {"rowPitch", compact_row_pitch},
+                  {"slicePitch", compact_slice_pitch},
+                  {"byteSize", compact_byte_size},
                   {"analysisFormat", FormatFormat(context, analysis_format)},
                   {"intermediateFormat", FormatFormat(context, intermediate_format)},
-                  {"channelCount", channel_count},
-                  {"pixelCount", pixel_count},
-                  {"finitePixels", RatioStats(finite_pixel_count, pixel_count)},
-                  {"nanPixels", RatioStats(nan_pixel_count, pixel_count)},
-                  {"infPixels", RatioStats(inf_pixel_count, pixel_count)},
-                  {"pixelsAllRgbZero", RatioStats(pixels_all_rgb_zero, pixel_count)},
-                  {"pixelsAnyNegative", RatioStats(pixels_any_negative, pixel_count)},
-                  {"pixelsAnyChannelAtOrAbove1", RatioStats(pixels_any_at_or_above_one, pixel_count)},
-                  {"pixelsAnyChannelAbove1", RatioStats(pixels_any_above_one, pixel_count)},
-                  {"pixelsAnyChannelAbove2", RatioStats(pixels_any_above_two, pixel_count)},
-                  {"pixelsAnyChannelAbove4", RatioStats(pixels_any_above_four, pixel_count)},
-                  {
-                      "channels",
-                      {
-                          {"r", ScalarStats(channel_min[0], channel_max[0], channel_sum[0], finite_pixel_count)},
-                          {"g", ScalarStats(channel_min[1], channel_max[1], channel_sum[1], finite_pixel_count)},
-                          {"b", ScalarStats(channel_min[2], channel_max[2], channel_sum[2], finite_pixel_count)},
-                          {"a", ScalarStats(channel_min[3], channel_max[3], channel_sum[3], finite_pixel_count)},
-                      },
-                  },
-                  {"luminance", ScalarStats(luminance_min, luminance_max, luminance_sum, finite_pixel_count)},
               },
           },
       };
+      result["analysis"]["statisticsAvailable"] = supported_format;
+      if (supported_format) {
+        result["analysis"].update(json{
+            {"channelCount", channel_count},
+            {"pixelCount", pixel_count},
+            {"finitePixels", RatioStats(finite_pixel_count, pixel_count)},
+            {"nanPixels", RatioStats(nan_pixel_count, pixel_count)},
+            {"infPixels", RatioStats(inf_pixel_count, pixel_count)},
+            {"pixelsAllRgbZero", RatioStats(pixels_all_rgb_zero, pixel_count)},
+            {"pixelsAnyNegative", RatioStats(pixels_any_negative, pixel_count)},
+            {"pixelsAnyChannelAtOrAbove1", RatioStats(pixels_any_at_or_above_one, pixel_count)},
+            {"pixelsAnyChannelAbove1", RatioStats(pixels_any_above_one, pixel_count)},
+            {"pixelsAnyChannelAbove2", RatioStats(pixels_any_above_two, pixel_count)},
+            {"pixelsAnyChannelAbove4", RatioStats(pixels_any_above_four, pixel_count)},
+            {
+                "channels",
+                {
+                    {"r", ScalarStats(channel_min[0], channel_max[0], channel_sum[0], finite_pixel_count)},
+                    {"g", ScalarStats(channel_min[1], channel_max[1], channel_sum[1], finite_pixel_count)},
+                    {"b", ScalarStats(channel_min[2], channel_max[2], channel_sum[2], finite_pixel_count)},
+                    {"a", ScalarStats(channel_min[3], channel_max[3], channel_sum[3], finite_pixel_count)},
+                },
+            },
+            {"luminance", ScalarStats(luminance_min, luminance_max, luminance_sum, finite_pixel_count)},
+        });
+      }
       if (!output_json.is_null()) {
         if (output_format == OutputFormat::PNG) {
+          if (diagnostic.has_value()) {
+            if (diagnostic->display == DiagnosticDisplay::DEPTH) {
+              output_json["diagnosticDisplay"] = "depth";
+              output_json["displayMinimum"] = diagnostic->minimum;
+            } else {
+              output_json["diagnosticDisplay"] = (diagnostic->display == DiagnosticDisplay::MOTION_DIRECTION ? "motionDirection" : "motionMagnitude");
+              output_json["motionScaleX"] = diagnostic->motion_scale_x;
+              output_json["motionScaleY"] = diagnostic->motion_scale_y;
+            }
+            output_json["displayMaximum"] = diagnostic->maximum;
+          }
           result["preview"] = output_json;
         } else {
           result["dump"] = output_json;
@@ -1085,14 +1297,16 @@ inline void EncodePreviewPixel(
       }
 
       std::string text;
+      const auto dimensions_text = depth > 1u
+                                       ? std::format("{}x{}x{}", width, height, depth)
+                                       : std::format("{}x{}", width, height);
       const auto analyzed_view_handle = FormatHandle(context, target.resolved_view.handle);
       const auto* const analyzed_view_label = target.used_clone ? "clone resource view" : "resource view";
       if (output_path.has_value()) {
         if (output_format == OutputFormat::PNG) {
           text = std::format(
-              "Analyzed {}x{} {} {} {} on device #{}. Saved a {} preview to '{}'. {} pixel(s) are above 1.0 in at least one RGB channel.",
-              width,
-              height,
+              "Analyzed {} {} {} {} on device #{}. Saved a {} preview to '{}'. {} pixel(s) are above 1.0 in at least one RGB channel.",
+              dimensions_text,
               FormatFormat(context, analysis_format),
               analyzed_view_label,
               analyzed_view_handle,
@@ -1100,27 +1314,34 @@ inline void EncodePreviewPixel(
               preview_mode_name,
               output_path->string(),
               pixels_any_above_one);
-        } else {
-          text = std::format(
-              "Analyzed {}x{} {} {} {} on device #{}. Saved an RGBA16F EXR dump to '{}'. {} pixel(s) are above 1.0 in at least one RGB channel.",
-              width,
-              height,
-              FormatFormat(context, analysis_format),
-              analyzed_view_label,
-              analyzed_view_handle,
-              device_index,
-              output_path->string(),
-              pixels_any_above_one);
-        }
+              } else if (output_format == OutputFormat::EXR) {
+                text = std::format(
+                    "Analyzed {} {} {} {} on device #{}. Saved an RGBA16F EXR dump to '{}'. {} pixel(s) are above 1.0 in at least one RGB channel.",
+                    dimensions_text,
+                    FormatFormat(context, analysis_format),
+                    analyzed_view_label,
+                    analyzed_view_handle,
+                    device_index,
+                    output_path->string(),
+                    pixels_any_above_one);
+              } else {
+                text = std::format(
+                    "Saved {} {} {} {} on device #{} as a tightly packed binary dump to '{}'.",
+                    dimensions_text,
+                    FormatFormat(context, analysis_format),
+                    analyzed_view_label,
+                    analyzed_view_handle,
+                    device_index,
+                    output_path->string());
+              }
         if (!hash_dump_json.is_null()) {
           text += std::format(" Saved a hash-named PNG dump to '{}'.", hash_dump_json["path"].get<std::string>());
         }
       } else {
         if (!hash_dump_json.is_null()) {
           text = std::format(
-              "Analyzed {}x{} {} {} {} on device #{}. Saved a hash-named PNG dump to '{}'. {} pixel(s) are above 1.0 in at least one RGB channel.",
-              width,
-              height,
+              "Analyzed {} {} {} {} on device #{}. Saved a hash-named PNG dump to '{}'. {} pixel(s) are above 1.0 in at least one RGB channel.",
+              dimensions_text,
               FormatFormat(context, analysis_format),
               analyzed_view_label,
               analyzed_view_handle,
@@ -1129,9 +1350,8 @@ inline void EncodePreviewPixel(
               pixels_any_above_one);
         } else {
           text = std::format(
-              "Analyzed {}x{} {} {} {} on device #{}. {} pixel(s) are above 1.0 in at least one RGB channel.",
-              width,
-              height,
+              "Analyzed {} {} {} {} on device #{}. {} pixel(s) are above 1.0 in at least one RGB channel.",
+              dimensions_text,
               FormatFormat(context, analysis_format),
               analyzed_view_label,
               analyzed_view_handle,
@@ -1172,13 +1392,44 @@ inline void EncodePreviewPixel(
     }
     if (!requested_path.has_extension()) {
       requested_path.replace_extension(L".png");
-    } else if (requested_path.extension() != L".png" && requested_path.extension() != L".exr") {
-      throw std::runtime_error("outputPath must end in '.png' or '.exr'.");
+    } else if (requested_path.extension() != L".png" && requested_path.extension() != L".exr" && requested_path.extension() != L".bin") {
+      throw std::runtime_error("outputPath must end in '.png', '.exr', or '.bin'.");
     }
     output_path = requested_path.lexically_normal();
   }
 
   auto request = std::make_shared<PendingRequest>();
+  const auto display = mcp_arguments::GetOptional<std::string>(arguments, "diagnosticDisplay").value_or("color");
+  if (display == "depth" || display == "motionMagnitude" || display == "motionDirection") {
+    if (!output_path.has_value() || output_path->extension() != L".png") {
+      throw std::runtime_error("Diagnostic display requires a PNG outputPath.");
+    }
+    const auto read_number = [&](std::string_view key, double fallback) {
+      const auto* value = mcp_arguments::FindValue(arguments, key);
+      if (value == nullptr) return fallback;
+      if (!value->is_number()) throw std::runtime_error(std::format("{} must be a number.", key));
+      return value->get<double>();
+    };
+    if (display == "depth") {
+      request->diagnostic = DiagnosticPreview{.minimum = read_number("displayMinimum", 0.), .maximum = read_number("displayMaximum", 1.)};
+    } else {
+      request->diagnostic = DiagnosticPreview{
+          .display = (display == "motionDirection" ? DiagnosticDisplay::MOTION_DIRECTION : DiagnosticDisplay::MOTION_MAGNITUDE),
+          .maximum = read_number("displayMaximum", 64.),
+          .motion_scale_x = read_number("motionScaleX", 1.),
+          .motion_scale_y = read_number("motionScaleY", 1.),
+      };
+      if (!std::isfinite(request->diagnostic->motion_scale_x) || !std::isfinite(request->diagnostic->motion_scale_y)) {
+        throw std::runtime_error("Motion scales must be finite.");
+      }
+    }
+    const auto& range = *request->diagnostic;
+    if (!(range.maximum > range.minimum) || !std::isfinite(range.maximum - range.minimum)) {
+      throw std::runtime_error("Diagnostic display requires a finite positive range.");
+    }
+  } else if (display != "color") {
+    throw std::runtime_error("diagnosticDisplay must be color, depth, motionMagnitude, or motionDirection.");
+  }
   request->resource_view = reshade::api::resource_view{resource_view_handle};
   request->output_path = std::move(output_path);
   request->output_directory = std::nullopt;
@@ -1330,7 +1581,9 @@ inline void ProcessPendingRequests(
           request->name_prefix,
           request->preview_mode,
           request->preview_mode_name,
-          request->prefer_clone);
+          request->prefer_clone,
+          request->diagnostic,
+          request->captured_preview ? &*request->captured_preview : nullptr);
     } catch (const std::exception& exception) {
       result = ToolResult{
           .text = exception.what(),

@@ -5,37 +5,53 @@
 
 #pragma once
 
+#include <d3d9.h>
 #include <dxgi1_6.h>
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <deque>
 #include <functional>
 #include <ios>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <sstream>
-#include <unordered_set>
+#include <string>
 
+#include <gtl/phmap.hpp>
 #include <include/reshade.hpp>
 
 #include "./cross_addon.hpp"
 #include "./data.hpp"
 #include "./device.hpp"
+#include "./directx.hpp"
 #include "./format.hpp"
+#include "./log.hpp"
 #include "./platform.hpp"
 #include "./resource.hpp"
 
 namespace renodx::utils::swapchain {
 
 static float fps_limit = 0.f;
+static gtl::flat_hash_set<std::string> ignored_window_class_names = {};
+static gtl::flat_hash_set<reshade::api::device_api> ignored_device_apis = {};
+static bool bypass_dummy_windows = true;
 
-struct __declspec(uuid("4721e307-0cf3-4293-b4a5-40d0a4e62544")) DeviceData {
+struct __declspec(uuid("d8a4e219-6c53-4b81-9f27-4e1a8d3c6b90")) DeviceData {
   std::shared_mutex mutex;
-  std::unordered_set<reshade::api::effect_runtime*> effect_runtimes;
+  cross_addon::flat_hash_set<reshade::api::effect_runtime*> effect_runtimes;
+  reshade::api::swapchain* primary_swapchain = nullptr;
   reshade::api::resource_desc back_buffer_desc;
   reshade::api::color_space current_color_space = reshade::api::color_space::unknown;
+};
+
+struct __declspec(uuid("273667fa-178e-4ce8-8c9c-81a9802d27ad")) SwapchainData {
+  uint32_t downstream_back_buffer_count = 0;
 };
 
 struct __declspec(uuid("3cf9a628-8518-4509-84c3-9fbe9a295212")) CommandListData {
@@ -85,7 +101,7 @@ static bool HasBackBufferRenderTarget(reshade::api::command_list* cmd_list) {
     return cmd_list_data->has_swapchain_render_target;
   }
 
-  const uint32_t count = cmd_list_data->current_render_targets.size();
+  const uint32_t count = static_cast<uint32_t>(cmd_list_data->current_render_targets.size());
   if (count == 0u) {
     cmd_list_data->has_swapchain_render_target_dirty = false;
     cmd_list_data->has_swapchain_render_target = false;
@@ -415,63 +431,68 @@ static std::optional<float> GetSDRWhiteNits(reshade::api::swapchain* swapchain) 
   return std::nullopt;
 }
 
-static bool ChangeColorSpace(reshade::api::swapchain* swapchain, reshade::api::color_space color_space) {
-  if (IsDXGI(swapchain)) {
-    DXGI_COLOR_SPACE_TYPE dx_color_space = DXGI_COLOR_SPACE_CUSTOM;
-    switch (color_space) {
-      case reshade::api::color_space::srgb_nonlinear:       dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709; break;
-      case reshade::api::color_space::extended_srgb_linear: dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709; break;
-      case reshade::api::color_space::hdr10_st2084:         dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020; break;
-      case reshade::api::color_space::hdr10_hlg:            dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020; break;
-      default:                                              return false;
-    }
-
-    auto* native_swapchain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
-
-    IDXGISwapChain4* swapchain4;
-
-    if (!SUCCEEDED(native_swapchain->QueryInterface(IID_PPV_ARGS(&swapchain4)))) {
-      reshade::log::message(reshade::log::level::error, "changeColorSpace(Failed to get native swap chain)");
-      if (swapchain4 != nullptr) {
-        swapchain4->Release();
-        swapchain4 = nullptr;
-      }
-      return false;
-    }
-
-    const HRESULT hr = swapchain4->SetColorSpace1(dx_color_space);
-
-    if (FAILED(hr)) {
-      if (swapchain4 != nullptr) {
-        swapchain4->Release();
-        swapchain4 = nullptr;
-      }
-      std::stringstream s;
-      s << "renodx::utils::swapchain::ChangeColorSpace(Failed to set DirectX color space, hr = 0x" << std::hex << hr << std::dec << ")";
-      reshade::log::message(reshade::log::level::warning, s.str().c_str());
-      return false;
-    }
-
-    {
-      // Notify SpecialK of color space change
-      // {018B57E4-1493-4953-ADF2-DE6D99CC05E5}
-      static constexpr GUID SKID_SWAP_CHAIN_COLOR_SPACE =
-          {0x18b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5}};
-
-      swapchain4->SetPrivateData(
-          SKID_SWAP_CHAIN_COLOR_SPACE,
-          sizeof(DXGI_COLOR_SPACE_TYPE),
-          &dx_color_space);
-    }
-    swapchain4->Release();
-    swapchain4 = nullptr;
-  } else {
-    // Vulkan ???
+static bool TrySetDXGIColorSpace(reshade::api::swapchain* swapchain, reshade::api::color_space color_space) {
+  DXGI_COLOR_SPACE_TYPE dx_color_space = DXGI_COLOR_SPACE_CUSTOM;
+  switch (color_space) {
+    case reshade::api::color_space::srgb_nonlinear:       dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709; break;
+    case reshade::api::color_space::extended_srgb_linear: dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709; break;
+    case reshade::api::color_space::hdr10_st2084:         dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020; break;
+    case reshade::api::color_space::hdr10_hlg:            dx_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020; break;
+    default:                                              return false;
   }
+
+  auto* native_swapchain = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(swapchain->get_native()));
+  if (native_swapchain == nullptr) return false;
+
+  renodx::utils::directx::ReShadeRetrieveBaseInterface* reshade_base = nullptr;
+  IUnknown* color_space_target = native_swapchain;
+  if (SUCCEEDED(native_swapchain->QueryInterface(&reshade_base))) {
+    color_space_target = reinterpret_cast<IUnknown*>(reshade_base);
+  }
+
+  IDXGISwapChain4* swapchain4 = nullptr;
+  const HRESULT query_hr = color_space_target->QueryInterface(IID_PPV_ARGS(&swapchain4));
+  if (reshade_base != nullptr) {
+    reshade_base->Release();
+  }
+
+  if (FAILED(query_hr)) {
+    reshade::log::message(reshade::log::level::error, "changeColorSpace(Failed to get native swap chain)");
+    return false;
+  }
+
+  const HRESULT hr = swapchain4->SetColorSpace1(dx_color_space);
+
+  if (FAILED(hr)) {
+    swapchain4->Release();
+    std::stringstream s;
+    s << "renodx::utils::swapchain::ChangeColorSpace(Failed to set DirectX color space, hr = 0x" << std::hex << hr << std::dec << ")";
+    reshade::log::message(reshade::log::level::warning, s.str().c_str());
+    return false;
+  }
+
+  // Notify SpecialK of color space change
+  // {018B57E4-1493-4953-ADF2-DE6D99CC05E5}
+  static constexpr GUID SKID_SWAP_CHAIN_COLOR_SPACE =
+      {0x18b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5}};
+
+  const HRESULT marker_result = swapchain4->SetPrivateData(
+      SKID_SWAP_CHAIN_COLOR_SPACE,
+      sizeof(DXGI_COLOR_SPACE_TYPE),
+      &dx_color_space);
+  swapchain4->Release();
+  if (FAILED(marker_result)) {
+    utils::log::e("swapchain: failed to publish DXGI color space, hr=", marker_result);
+  }
+  return true;
+}
+
+static bool ChangeColorSpace(reshade::api::swapchain* swapchain, reshade::api::color_space color_space) {
+  if (IsDXGI(swapchain) && !TrySetDXGIColorSpace(swapchain, color_space)) return false;
 
   auto* device = swapchain->get_device();
 
-  std::unordered_set<reshade::api::effect_runtime*> runtimes;
+  cross_addon::flat_hash_set<reshade::api::effect_runtime*> runtimes;
   auto* data = renodx::utils::data::Get<DeviceData>(device);
 
   if (data != nullptr) {
@@ -483,16 +504,25 @@ static bool ChangeColorSpace(reshade::api::swapchain* swapchain, reshade::api::c
 
   for (auto* runtime : runtimes) {
     runtime->set_color_space(color_space);
-    reshade::log::message(reshade::log::level::debug, "renodx::utils::swapchain::ChangeColorSpace(Updated runtime)");
+#ifdef DEBUG_LEVEL_0
+    {
+      std::stringstream s;
+      s << "renodx::utils::swapchain::ChangeColorSpace(runtime set_color_space end, runtime=" << runtime;
+      s << ", requested=" << color_space << ")";
+      reshade::log::message(reshade::log::level::info, s.str().c_str());
+    }
+#endif
   }
 
   return true;
 }
 
-static void ResizeBuffer(
+template <typename SetColorSpace>
+static void ResizeBufferWithColorSpaceSetter(
     reshade::api::swapchain* swapchain,
-    reshade::api::format format = reshade::api::format::r16g16b16a16_float,
-    reshade::api::color_space color_space = reshade::api::color_space::unknown) {
+    reshade::api::format format,
+    reshade::api::color_space color_space,
+    SetColorSpace set_color_space) {
   if (!IsDXGI(swapchain)) return;
   auto* native_swapchain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
 
@@ -515,12 +545,16 @@ static void ResizeBuffer(
   auto new_format = static_cast<DXGI_FORMAT>(format);
 
   if (desc.Format == new_format) {
+#ifdef DEBUG_LEVEL_0
     reshade::log::message(reshade::log::level::debug, "resize_buffer(Format OK)");
+#endif
     swapchain4->Release();
     swapchain4 = nullptr;
     return;
   }
+#ifdef DEBUG_LEVEL_0
   reshade::log::message(reshade::log::level::debug, "resize_buffer(Resizing...)");
+#endif
 
   const HRESULT hr = renodx::utils::resource::RegisterSwapchainChange(swapchain, [&]() {
     const HRESULT result = swapchain4->ResizeBuffers(
@@ -546,6 +580,7 @@ static void ResizeBuffer(
     reshade::log::message(reshade::log::level::error, s.str().c_str());
     return;
   }
+#ifdef DEBUG_LEVEL_0
   {
     std::stringstream s;
     s << "mods::swapchain::ResizeBuffer(";
@@ -553,31 +588,144 @@ static void ResizeBuffer(
     s << ")";
     reshade::log::message(reshade::log::level::info, s.str().c_str());
   }
+#endif
 
-  // Reshade doesn't actually inspect colorspace
-  // auto colorspace = swapchain->get_color_space();
   if (color_space != reshade::api::color_space::unknown) {
-    if (ChangeColorSpace(swapchain, color_space)) {
+    if (set_color_space(swapchain, color_space)) {
+#ifdef DEBUG_LEVEL_0
       reshade::log::message(reshade::log::level::info, "resize_buffer(Color Space: OK)");
+#endif
     } else {
       reshade::log::message(reshade::log::level::error, "resize_buffer(Color Space: Failed.)");
     }
   }
 }
 
+static void ResizeBuffer(
+    reshade::api::swapchain* swapchain,
+    reshade::api::format format = reshade::api::format::r16g16b16a16_float,
+    reshade::api::color_space color_space = reshade::api::color_space::unknown) {
+  ResizeBufferWithColorSpaceSetter(swapchain, format, color_space, ChangeColorSpace);
+}
+
 namespace internal {
 static bool attached = false;
-static std::chrono::high_resolution_clock::time_point last_time_point;
-static float last_fps_limit;
-static auto busy_spin_duration = std::chrono::nanoseconds(0);
-static std::uint32_t busy_spin_failures = 0;
 
-static std::deque<std::chrono::nanoseconds> wait_latency_history;
-static const size_t MAX_LATENCY_HISTORY_SIZE = 1000;
-
-struct __declspec(uuid("852928f5-3c73-4c9d-9d1a-f572b35fbf80")) SharedData {};
+struct __declspec(uuid("b3e5d7a1-84c2-4f90-9d16-2a7c8e51f409")) SharedData {
+  std::shared_mutex mutex;
+  cross_addon::flat_hash_set<cross_addon::string> ignored_window_class_names;
+  cross_addon::flat_hash_set<reshade::api::device_api> ignored_device_apis;
+  bool bypass_dummy_windows = true;
+};
 
 static cross_addon::Shared<SharedData> shared;
+}  // namespace internal
+
+static bool IsEligibleSwapchain(HWND hwnd, reshade::api::device_api device_api) {
+  // ReShade can report creation without a recognized device/queue proxy,
+  // including Streamline work performed outside our thread-local scope.
+  if (device_api == static_cast<reshade::api::device_api>(0)) return false;
+
+  if (ignored_device_apis.contains(device_api)) {
+#ifdef DEBUG_LEVEL_0
+    std::stringstream s;
+    s << "utils::swapchain::IsEligibleSwapchain(Abort from ignored device api: ";
+    s << static_cast<uint32_t>(device_api);
+    s << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+    return false;
+  }
+
+  bool check_dummy_windows = bypass_dummy_windows;
+  if (internal::shared.data != nullptr) {
+    const std::shared_lock lock(internal::shared.data->mutex);
+    if (internal::shared.data->ignored_device_apis.contains(device_api)) {
+#ifdef DEBUG_LEVEL_0
+      std::stringstream s;
+      s << "utils::swapchain::IsEligibleSwapchain(Abort from ignored device api: ";
+      s << static_cast<uint32_t>(device_api);
+      s << ")";
+      reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+      return false;
+    }
+    check_dummy_windows = check_dummy_windows && internal::shared.data->bypass_dummy_windows;
+  }
+
+  if (renodx::utils::platform::IsToolWindow(hwnd)) {
+#ifdef DEBUG_LEVEL_0
+    std::stringstream s;
+    s << "utils::swapchain::IsEligibleSwapchain(Tool Window: ";
+    s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
+    s << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+    return false;
+  }
+
+  const auto class_name = renodx::utils::platform::GetWindowClassName(hwnd);
+#ifdef DEBUG_LEVEL_0
+  {
+    std::stringstream s;
+    s << "utils::swapchain::IsEligibleSwapchain(Checking class name: ";
+    s << class_name;
+    s << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
+  }
+#endif
+
+  if (check_dummy_windows) {
+    auto lower_case_view = class_name | std::views::transform([](char c) {
+      return std::tolower(static_cast<unsigned char>(c));
+    });
+    if (!std::ranges::search(lower_case_view, std::string_view("dummy")).empty()) {
+#ifdef DEBUG_LEVEL_0
+      std::stringstream s;
+      s << "utils::swapchain::IsEligibleSwapchain(Dummy window: ";
+      s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
+      s << ")";
+      reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+      return false;
+    }
+  }
+
+  if (!class_name.empty()) {
+    if (ignored_window_class_names.contains(class_name)) {
+#ifdef DEBUG_LEVEL_0
+      std::stringstream s;
+      s << "utils::swapchain::IsEligibleSwapchain(Ignored class name: ";
+      s << class_name;
+      s << ", hwnd: ";
+      s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
+      s << ")";
+      reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+      return false;
+    }
+    if (internal::shared.data != nullptr) {
+      const std::shared_lock lock(internal::shared.data->mutex);
+      if (!internal::shared.data->ignored_window_class_names.empty()
+          && internal::shared.data->ignored_window_class_names.contains(cross_addon::string(class_name))) {
+#ifdef DEBUG_LEVEL_0
+        std::stringstream s;
+        s << "utils::swapchain::IsEligibleSwapchain(Ignored class name: ";
+        s << class_name;
+        s << ", hwnd: ";
+        s << PRINT_PTR(reinterpret_cast<uintptr_t>(hwnd));
+        s << ")";
+        reshade::log::message(reshade::log::level::info, s.str().c_str());
+#endif
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+namespace internal {
 
 static void OnInitDevice(reshade::api::device* device) {
   renodx::utils::data::Create<DeviceData>(device);
@@ -588,18 +736,58 @@ static void OnDestroyDevice(reshade::api::device* device) {
 
 static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   auto* device = swapchain->get_device();
+  uint32_t back_buffer_count = 0;
+  if (device->get_api() == reshade::api::device_api::d3d9) {
+    D3DPRESENT_PARAMETERS params{};
+    const auto result = reinterpret_cast<IDirect3DSwapChain9*>(static_cast<uintptr_t>(swapchain->get_native()))->GetPresentParameters(&params);
+    if (FAILED(result)) {
+      renodx::utils::log::e("utils::swapchain::OnInitSwapchain(GetPresentParameters failed: hr=", log::AsHex(static_cast<uint32_t>(result)), ")");
+      assert(SUCCEEDED(result));
+      return;
+    }
+    back_buffer_count = params.BackBufferCount;
+  } else if (device->get_api() == reshade::api::device_api::d3d10
+             || device->get_api() == reshade::api::device_api::d3d11) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    const auto result = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(swapchain->get_native()))->GetDesc(&desc);
+    if (FAILED(result)) {
+      renodx::utils::log::e("utils::swapchain::OnInitSwapchain(GetDesc failed: hr=", log::AsHex(static_cast<uint32_t>(result)), ")");
+      assert(SUCCEEDED(result));
+      return;
+    }
+    back_buffer_count = desc.BufferCount;
+  } else {
+    back_buffer_count = swapchain->get_back_buffer_count();
+  }
+  auto* swapchain_data = platform::CreateSharedObject<SwapchainData>();
+  assert(swapchain_data != nullptr);
+  if (swapchain_data == nullptr) return;
+  swapchain_data->downstream_back_buffer_count = back_buffer_count;
+  swapchain->set_private_data(reinterpret_cast<const uint8_t*>(&__uuidof(SwapchainData)),
+                              reinterpret_cast<uintptr_t>(swapchain_data));
+  if (!IsEligibleSwapchain(static_cast<HWND>(swapchain->get_hwnd()), device->get_api())) return;
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
   const std::unique_lock lock(data->mutex);
 
+  data->primary_swapchain = swapchain;
   data->back_buffer_desc = device->get_resource_desc(swapchain->get_current_back_buffer());
 }
 
 static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  auto* swapchain_data = data::Get<SwapchainData>(swapchain);
+  swapchain->set_private_data(reinterpret_cast<const uint8_t*>(&__uuidof(SwapchainData)), 0);
+  platform::DeleteSharedObject(swapchain_data);
   auto* device = swapchain->get_device();
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
-  data->back_buffer_desc = {};
+  const std::unique_lock lock(data->mutex);
+  if (data->primary_swapchain == swapchain) {
+    data->back_buffer_desc = {};
+    if (!resize) {
+      data->primary_swapchain = nullptr;
+    }
+  }
 }
 
 static void OnInitEffectRuntime(reshade::api::effect_runtime* runtime) {
@@ -664,10 +852,11 @@ inline void OnBindRenderTargetsAndDepthStencil(
     reshade::api::resource_view dsv) {
   auto* cmd_list_data = renodx::utils::data::Get<CommandListData>(cmd_list);
   if (cmd_list_data == nullptr) return;
-  const bool found_swapchain_rtv = false;
+  cmd_list_data->has_swapchain_render_target_dirty = true;
   if (count != 0) {
     cmd_list_data->current_render_targets.assign(rtvs, rtvs + count);
-    cmd_list_data->has_swapchain_render_target_dirty = true;
+  } else {
+    cmd_list_data->current_render_targets.clear();
   }
   cmd_list_data->current_depth_stencil = dsv;
 }
@@ -678,11 +867,11 @@ static void OnBeginRenderPass(
     const reshade::api::render_pass_depth_stencil_desc* ds) {
   auto* cmd_list_data = renodx::utils::data::Get<CommandListData>(cmd_list);
   if (cmd_list_data == nullptr) return;
-  const bool found_swapchain_rtv = false;
 
   // Ignore subpasses
   if (cmd_list_data->pass_count++ != 0) return;
 
+  cmd_list_data->current_render_targets.clear();
   cmd_list_data->current_render_targets.reserve(count);
   for (const auto& rt : std::span<const reshade::api::render_pass_render_target_desc>(rts, count)) {
     cmd_list_data->current_render_targets.push_back(rt.view);
@@ -714,14 +903,22 @@ static void OnPresent(
     const reshade::api::rect* dest_rect,
     uint32_t dirty_rect_count,
     const reshade::api::rect* dirty_rects) {
-  if (last_fps_limit != fps_limit) {
+  // Host and generated-frame presents can run concurrently on different threads.
+  static thread_local std::chrono::high_resolution_clock::time_point last_time_point;
+  static thread_local float last_fps_limit = 0.f;
+  static thread_local std::chrono::nanoseconds busy_spin_duration{0};
+  static thread_local std::uint32_t busy_spin_failures = 0;
+  static thread_local std::deque<std::chrono::nanoseconds> wait_latency_history;
+  constexpr size_t max_latency_history_size = 1000;
+  const float target_fps = std::atomic_ref(fps_limit).load(std::memory_order_relaxed);
+  if (last_fps_limit != target_fps) {
     busy_spin_duration = std::chrono::nanoseconds(0);
     wait_latency_history.clear();
-    last_fps_limit = fps_limit;
+    last_fps_limit = target_fps;
   }
-  if (fps_limit <= 0.f) return;
+  if (target_fps <= 0.f) return;
 
-  const auto time_per_frame = std::chrono::high_resolution_clock::duration(std::chrono::milliseconds(1000)) / static_cast<double>(fps_limit);
+  const auto time_per_frame = std::chrono::high_resolution_clock::duration(std::chrono::milliseconds(1000)) / static_cast<double>(target_fps);
   const auto next_time_point = last_time_point + time_per_frame;
 
   auto now = std::chrono::high_resolution_clock::now();
@@ -733,20 +930,19 @@ static void OnPresent(
 
   // Use sleep/timer for as much as reliably possible
   auto wait_duration = time_till_next_frame - busy_spin_duration;
-  bool changed_busy_spin_duration = false;
   if (wait_duration.count() > 0) {
 #if defined(RENODX_FPS_LIMIT_HR_TIMER)
-    static const HANDLE WAITABLE_TIMER = CreateWaitableTimerExW(
+    static thread_local const std::unique_ptr<void, decltype(&CloseHandle)> waitable_timer(CreateWaitableTimerExW(
         nullptr, nullptr,
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-        TIMER_ALL_ACCESS);
+        TIMER_ALL_ACCESS), &CloseHandle);
     auto remaining = wait_duration;
     auto ticks = remaining.count() / 100;  // 100ns ticks
     while (remaining.count() > 0) {
       LARGE_INTEGER due;
       due.QuadPart = -ticks;
-      SetWaitableTimerEx(WAITABLE_TIMER, &due, 0, nullptr, nullptr, nullptr, 0);
-      WaitForSingleObject(WAITABLE_TIMER, INFINITE);
+      SetWaitableTimerEx(waitable_timer.get(), &due, 0, nullptr, nullptr, nullptr, 0);
+      WaitForSingleObject(waitable_timer.get(), INFINITE);
       remaining = next_time_point - busy_spin_duration - std::chrono::high_resolution_clock::now();
     }
 #else
@@ -759,17 +955,15 @@ static void OnPresent(
 
     // Record the wait latency
     wait_latency_history.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(wait_latency));
-    auto current_size = wait_latency_history.size() + 1;
-    if (current_size > MAX_LATENCY_HISTORY_SIZE) {
+    if (wait_latency_history.size() > max_latency_history_size) {
       wait_latency_history.pop_front();
-      --current_size;
     }
 
     // Calculate the worst 1% latency
-    if (current_size >= MAX_LATENCY_HISTORY_SIZE * 0.10f) {  // Ensure enough data points
+    if (wait_latency_history.size() >= max_latency_history_size / 10) {
       auto sorted_latencies = wait_latency_history;
       std::ranges::sort(sorted_latencies, std::greater<>());
-      auto worst_1_percent = sorted_latencies[current_size * 0.01];
+      auto worst_1_percent = sorted_latencies[sorted_latencies.size() / 100];
       busy_spin_duration = std::chrono::duration_cast<std::chrono::nanoseconds>(worst_1_percent * 1.5);
     }
 
@@ -778,7 +972,7 @@ static void OnPresent(
   } else {
     ++busy_spin_failures;
 
-    if (busy_spin_failures > fps_limit) {
+    if (busy_spin_failures > target_fps) {
       // Full second of failures, try increasing
       busy_spin_failures = 0;
 
@@ -807,16 +1001,40 @@ static void OnPresent(
 }
 }  // namespace internal
 
+// This is the downstream swapchain count, after ReShade's swapchain changes.
+static std::optional<uint32_t> GetDownstreamBackBufferCount(reshade::api::swapchain* swapchain) {
+  const auto* data = data::Get<SwapchainData>(swapchain);
+  if (data == nullptr) return std::nullopt;
+  return data->downstream_back_buffer_count;
+}
+
 static void Use(DWORD fdw_reason) {
   renodx::utils::resource::Use(fdw_reason);
   switch (fdw_reason) {
-    case DLL_PROCESS_ATTACH:
-      if (internal::attached) return;
+    case DLL_PROCESS_ATTACH: {
+      const auto sync_filters = [](internal::SharedData& data) {
+        const std::unique_lock lock(data.mutex);
+        for (const auto& class_name : ignored_window_class_names) {
+          data.ignored_window_class_names.emplace(class_name);
+        }
+        for (const auto device_api : ignored_device_apis) {
+          data.ignored_device_apis.insert(device_api);
+        }
+        if (!bypass_dummy_windows) {
+          data.bypass_dummy_windows = false;
+        }
+      };
+      if (internal::attached) {
+        if (internal::shared.data != nullptr) {
+          sync_filters(*internal::shared.data);
+        }
+        return;
+      }
       internal::attached = true;
 
       reshade::log::message(reshade::log::level::info, "utils::swapchain attached.");
 
-      internal::shared.RegisterModule();
+      internal::shared.RegisterModule(sync_filters);
       internal::shared.RegisterEvent<reshade::addon_event::init_device>(internal::OnInitDevice);
       internal::shared.RegisterEvent<reshade::addon_event::destroy_device>(internal::OnDestroyDevice);
       internal::shared.RegisterEvent<reshade::addon_event::init_swapchain>(internal::OnInitSwapchain);
@@ -830,6 +1048,7 @@ static void Use(DWORD fdw_reason) {
       internal::shared.RegisterEvent<reshade::addon_event::end_render_pass>(internal::OnEndRenderPass);
       reshade::register_event<reshade::addon_event::present>(internal::OnPresent);
       break;
+    }
     case DLL_PROCESS_DETACH:
       if (!internal::attached) return;
       internal::attached = false;

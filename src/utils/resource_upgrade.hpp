@@ -20,8 +20,8 @@
 #include "./cross_addon.hpp"
 #include "./data.hpp"
 #include "./descriptor.hpp"
-#include "./log.hpp"
 #include "./opengl.hpp"
+#include "./platform.hpp"
 #include "./resource.hpp"
 #include "./swapchain.hpp"
 
@@ -48,17 +48,18 @@ struct HeapDescriptorInfo {
   bool is_active;
 };
 
-struct __declspec(uuid("72c2182f-dbf5-42b6-a4d5-ee8de408402d")) DeviceData {
-  std::shared_mutex mutex;
-  std::vector<renodx::utils::resource::ResourceUpgradeInfo> upgrade_infos;
-  std::vector<std::atomic<uint32_t>> upgrade_counts;
-  std::vector<std::atomic<bool>> upgrade_completed;
+struct __declspec(uuid("b8566a39-561b-4d41-a4d4-928912e11da9")) DeviceData {
+  platform::SharedMutex mutex;
+  cross_addon::vector<renodx::utils::resource::ResourceUpgradeInfo> upgrade_infos;
+  cross_addon::vector<std::atomic<uint32_t>> upgrade_counts;
+  cross_addon::vector<std::atomic<bool>> upgrade_completed;
   reshade::api::resource_desc back_buffer_desc;
   std::atomic<bool> resource_upgrade_finished = false;
-  std::unordered_map<uint64_t, std::unordered_map<uint32_t, HeapDescriptorInfo*>> heap_descriptor_infos;
+  cross_addon::unordered_map<uint64_t, cross_addon::unordered_map<uint32_t, HeapDescriptorInfo*>> heap_descriptor_infos;
   bool supports_vulkan_blit = false;
+  cross_addon::parallel_flat_hash_map<uint64_t, bool, platform::SharedMutex> native_backbuffer_copies;
   // Fallbacks keyed by original application texture handle; values are old-format conversion images.
-  cross_addon::parallel_node_hash_map<uint64_t, reshade::api::resource, std::shared_mutex>
+  cross_addon::parallel_node_hash_map<uint64_t, reshade::api::resource, platform::SharedMutex>
       texture_transfer_bridges;
 };
 
@@ -70,7 +71,7 @@ struct __declspec(uuid("0a2b51ad-ef13-4010-81a4-37a4a0f857a6")) CommandListData 
   std::optional<reshade::api::render_pass_depth_stencil_desc> pending_render_pass_depth_stencil;
 };
 
-struct __declspec(uuid("1d1ad3fa-98f4-4496-9a3d-1da0104d62ab")) SharedData {
+struct __declspec(uuid("d59f02a6-0a88-43e4-9134-a94b7b718cae")) SharedData {
   bool use_resource_cloning = false;
   bool use_auto_cloning = false;
   renodx::utils::resource::ResourceUpgradeInfo auto_upgrade_target = {
@@ -399,6 +400,27 @@ inline reshade::api::resource CloneResource(
     std::stringstream s;
     s << "utils::resource::cloning::CloneResource(Failed to clone: ";
     s << PRINT_PTR(resource.handle);
+    s << ", api: " << resource_info->device->get_api();
+    s << ", type: " << resource_info->desc.type;
+    if (new_desc.type != resource_info->desc.type) {
+      s << " => " << new_desc.type;
+    }
+    s << ", flags: 0x" << std::hex << static_cast<uint32_t>(resource_info->desc.flags) << std::dec;
+    s << ", heap: " << std::hex << static_cast<uint32_t>(resource_info->desc.heap)
+      << " => " << static_cast<uint32_t>(new_desc.heap) << std::dec;
+    s << ", usage: 0x" << std::hex << static_cast<uint32_t>(resource_info->desc.usage)
+      << " => 0x" << static_cast<uint32_t>(new_desc.usage) << std::dec;
+    if (is_buffer) {
+      s << ", size: " << resource_info->desc.buffer.size << " => " << new_desc.buffer.size;
+    } else {
+      s << ", format: " << resource_info->desc.texture.format << " => " << new_desc.texture.format;
+      s << ", dimensions: " << resource_info->desc.texture.width
+        << "x" << resource_info->desc.texture.height
+        << "x" << resource_info->desc.texture.depth_or_layers;
+      s << ", levels: " << resource_info->desc.texture.levels;
+      s << ", samples: " << resource_info->desc.texture.samples;
+    }
+    s << ", initial_state: " << resource_info->initial_state;
     s << ")";
     reshade::log::message(reshade::log::level::error, s.str().c_str());
     return {0u};
@@ -873,14 +895,26 @@ inline void FlushDescriptors(reshade::api::command_list* cmd_list) {
   cmd_data->unpushed_updates.clear();
 }
 
+static DeviceData* GetOrCreateDeviceData(reshade::api::device* device) {
+  if (device == nullptr) return nullptr;
+  auto* data = renodx::utils::data::Get<DeviceData>(device);
+  if (data != nullptr) return data;
+  data = renodx::utils::platform::CreateSharedObject<DeviceData>();
+  if (data == nullptr) return nullptr;
+  device->set_private_data(
+      reinterpret_cast<const uint8_t*>(&__uuidof(DeviceData)),
+      reinterpret_cast<uintptr_t>(data));
+  return data;
+}
+
 static bool SetUpgradeInfos(reshade::api::device* device, std::span<renodx::utils::resource::ResourceUpgradeInfo> infos) {
-  auto* private_data = renodx::utils::data::Get<DeviceData>(device);
+  auto* private_data = GetOrCreateDeviceData(device);
   if (private_data == nullptr) return false;
 
   const std::unique_lock lock(private_data->mutex);
   private_data->upgrade_infos.assign(infos.begin(), infos.end());
-  private_data->upgrade_counts = std::vector<std::atomic<uint32_t>>(private_data->upgrade_infos.size());
-  private_data->upgrade_completed = std::vector<std::atomic<bool>>(private_data->upgrade_infos.size());
+  private_data->upgrade_counts = cross_addon::vector<std::atomic<uint32_t>>(private_data->upgrade_infos.size());
+  private_data->upgrade_completed = cross_addon::vector<std::atomic<bool>>(private_data->upgrade_infos.size());
   private_data->resource_upgrade_finished.store(false, std::memory_order_release);
   return true;
 }
@@ -923,7 +957,13 @@ static bool SetUpgradeInfos(reshade::api::device* device, std::span<renodx::util
 // Hooks
 
 static void OnInitDevice(reshade::api::device* device) {
-  auto* data = renodx::utils::data::Create<DeviceData>(device);
+  auto* data = GetOrCreateDeviceData(device);
+  assert(data != nullptr && "utils::resource::upgrade::OnInitDevice failed to allocate DeviceData");
+  if (data == nullptr) {
+    reshade::log::message(reshade::log::level::error,
+                          "utils::resource::upgrade::OnInitDevice(DeviceData allocation failed)");
+    return;
+  }
   if (device->get_api() == reshade::api::device_api::vulkan
       && device->check_capability(reshade::api::device_caps::blit)) {
     data->supports_vulkan_blit = true;
@@ -950,7 +990,8 @@ static void OnDestroyDevice(reshade::api::device* device) {
   for (const auto bridge : bridges) {
     device->destroy_resource(bridge);
   }
-  renodx::utils::data::Delete(device, data);
+  device->set_private_data(reinterpret_cast<const uint8_t*>(&__uuidof(DeviceData)), 0);
+  renodx::utils::platform::DeleteSharedObject(data);
 
 #ifdef DEBUG_LEVEL_0
   std::stringstream s;
@@ -975,13 +1016,25 @@ static void OnDestroyCommandList(reshade::api::command_list* cmd_list) {
 
 static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   auto* device = swapchain->get_device();
+  if (!renodx::utils::swapchain::IsEligibleSwapchain(
+          static_cast<HWND>(swapchain->get_hwnd()),
+          device->get_api())) {
+    return;
+  }
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
   const std::unique_lock lock(data->mutex);
   data->resource_upgrade_finished.store(true, std::memory_order_release);
   data->back_buffer_desc = device->get_resource_desc(swapchain->get_current_back_buffer());
 #ifdef DEBUG_LEVEL_0
-  reshade::log::message(reshade::log::level::debug, "utils::resource::upgrade::OnInitSwapchain(reset resource upgrade)");
+  {
+    std::stringstream s;
+    s << "utils::resource::upgrade::OnInitSwapchain(reset resource upgrade, ";
+    s << data->back_buffer_desc.texture.width << "x" << data->back_buffer_desc.texture.height;
+    s << ", resize: " << (resize ? "true" : "false");
+    s << ")";
+    reshade::log::message(reshade::log::level::debug, s.str().c_str());
+  }
 #endif
   const uint32_t len = data->upgrade_counts.size();
   // Reset
@@ -1003,6 +1056,12 @@ inline CloneUpgradeTargetMatch FindCloneUpgradeTarget(
     const reshade::api::resource_desc& desc,
     const reshade::api::resource_usage initial_state) {
   CloneUpgradeTargetMatch match = {.all_completed = true};
+  constexpr auto shared_flags = reshade::api::resource_flags::shared
+                                | reshade::api::resource_flags::shared_nt_handle;
+  if (renodx::utils::bitwise::HasAnyFlag(desc.flags, shared_flags)) {
+    match.all_completed = false;
+    return match;
+  }
   auto& upgrade_infos = data->upgrade_infos;
   auto& upgrade_counts = data->upgrade_counts;
   auto& upgrade_completed = data->upgrade_completed;
@@ -1449,8 +1508,42 @@ inline void OnInitResourceInfo(renodx::utils::resource::ResourceInfo* resource_i
 #endif
 }
 
+// Called under tracked-info access; OnAfterDestroy drains the scheduled objects
+// after that access ends. This does not destroy the original resource or view.
+inline void ReleaseResourceClone(utils::resource::ResourceInfo* info) {
+  for (const auto view : info->resource_view_handles) {
+    pending_resource_view_clone_states.push_back(view);
+  }
+  if (info->clone.handle != 0u) {
+    pending_resource_destroys.insert({.device = info->device, .resource = info->clone});
+  }
+  info->clone = {};
+  info->clone_desc = {};
+  info->clone_target = nullptr;
+  info->clone_enabled = false;
+  info->clone_can_deactivate = false;
+}
+
+inline void ReleaseResourceViewClone(utils::resource::ResourceViewInfo* info) {
+  if (info->clone.handle != 0u) {
+    pending_resource_view_destroys.insert({.device = info->device, .view = info->clone});
+  }
+  info->clone = {};
+  info->clone_resource = {};
+  info->clone_desc = {};
+  info->clone_target = nullptr;
+  info->clone_enabled = false;
+  info->clone_can_deactivate = false;
+}
+
 inline void OnDestroyResourceInfo(utils::resource::ResourceInfo* info) {
   if (!shared.IsEventHandler()) return;
+
+  if (info->is_swap_chain && info->device != nullptr) {
+    if (auto* data = utils::data::Get<DeviceData>(info->device); data != nullptr) {
+      data->native_backbuffer_copies.erase(info->resource.handle);
+    }
+  }
 
   const auto* transfer_target = info->upgrade_target != nullptr
                                     ? info->upgrade_target
@@ -1483,10 +1576,6 @@ inline void OnDestroyResourceInfo(utils::resource::ResourceInfo* info) {
     }
   }
 
-  for (const auto view_handle : info->resource_view_handles) {
-    pending_resource_view_clone_states.push_back(view_handle);
-  }
-
   if (!info->is_clone && info->fallback.handle != 0u) {
     pending_resource_destroys.insert({
         .device = info->device,
@@ -1494,33 +1583,7 @@ inline void OnDestroyResourceInfo(utils::resource::ResourceInfo* info) {
     });
   }
 
-  if (info->clone.handle != 0u) {
-#ifdef DEBUG_LEVEL_1
-    std::stringstream s;
-    s << "utils::resource::upgrade::OnDestroyResource(destroy cloned resource and views";
-    s << ", resource: " << PRINT_PTR(info->resource.handle);
-    s << ", clone: " << PRINT_PTR(info->clone.handle);
-    s << ")";
-    reshade::log::message(reshade::log::level::debug, s.str().c_str());
-#endif
-
-#ifdef DEBUG_LEVEL_0
-    if (info->proxy_resource.handle != 0u) {
-      std::stringstream s;
-      s << "utils::resource::upgrade::OnDestroyResource(destroy proxy resource";
-      s << ", resource: " << PRINT_PTR(info->resource.handle);
-      s << ", proxy: " << PRINT_PTR(info->proxy_resource.handle);
-      s << ")";
-      reshade::log::message(reshade::log::level::warning, s.str().c_str());
-    }
-#endif
-
-    // Device points to original device (may not be current)
-    pending_resource_destroys.insert({
-        .device = info->device,
-        .resource = info->clone,
-    });
-  }
+  ReleaseResourceClone(info);
 
   if (info->extra_vram != 0u) {
 #ifdef DEBUG_LEVEL_1
@@ -2228,30 +2291,6 @@ inline bool OnCreateResourceView(
   reshade::api::resource_view_desc new_desc = current_desc;
   const auto typeless_resource_format = utils::resource::FormatToTypeless(resource_desc.texture.format);
   const auto typeless_view_format = utils::resource::FormatToTypeless(current_desc.format);
-  bool forced_native_format = false;
-
-  const auto log_unexpected_create_resource_view = [&](const char* reason, bool will_assert) {
-    std::stringstream s;
-    s << "utils::resource::upgrade::OnCreateResourceView(";
-    s << "unexpected";
-    s << ", reason: " << reason;
-    s << ", will_assert: " << (will_assert ? "true" : "false");
-    s << ", forced_native_format: " << (forced_native_format ? "true" : "false");
-    s << ", view type: " << desc.type << " => " << current_desc.type << " => " << new_desc.type;
-    s << ", view format: " << desc.format << " => " << current_desc.format << " => " << new_desc.format;
-    s << ", typeless view/resource: " << typeless_view_format << " => " << typeless_resource_format;
-    s << ", resource: " << PRINT_PTR(resource.handle);
-    s << ", resource width: " << resource_desc.texture.width;
-    s << ", resource height: " << resource_desc.texture.height;
-    s << ", resource format: " << resource_desc.texture.format;
-    s << ", resource usage: " << usage_type;
-    s << ", tracked resource: " << (resource_info_found ? "true" : "false");
-    s << ", is_back_buffer: " << (is_back_buffer ? "true" : "false");
-    s << ", has_upgrade_target: " << (upgrade_target != nullptr ? "true" : "false");
-    s << ", has_clone_target: " << (clone_target != nullptr ? "true" : "false");
-    s << ")";
-    reshade::log::message(reshade::log::level::warning, s.str().c_str());
-  };
 
   if (is_back_buffer) {
     // Back buffers should have their upgrade_target set already
@@ -2268,42 +2307,62 @@ inline bool OnCreateResourceView(
   }
   if (upgrade_target != nullptr) {
     if (!found_upgrade) {
-      log_unexpected_create_resource_view("missing upgrade-target view format remap", false);
+      std::stringstream s;
+      s << "utils::resource::upgrade::OnCreateResourceView(";
+      s << "unexpected";
+      s << ", reason: missing upgrade-target view format remap";
+      s << ", view type: " << desc.type << " => " << current_desc.type << " => " << new_desc.type;
+      s << ", view format: " << desc.format << " => " << current_desc.format << " => " << new_desc.format;
+      s << ", typeless view/resource: " << typeless_view_format << " => " << typeless_resource_format;
+      s << ", resource: " << PRINT_PTR(resource.handle);
+      s << ", resource width: " << resource_desc.texture.width;
+      s << ", resource height: " << resource_desc.texture.height;
+      s << ", resource format: " << resource_desc.texture.format;
+      s << ", resource usage: " << usage_type;
+      s << ", tracked resource: " << (resource_info_found ? "true" : "false");
+      s << ", is_back_buffer: " << (is_back_buffer ? "true" : "false");
+      s << ", has_upgrade_target: true";
+      s << ", has_clone_target: " << (clone_target != nullptr ? "true" : "false");
+      s << ")";
+      reshade::log::message(reshade::log::level::warning, s.str().c_str());
     }
-  } else {
-    // Resource upgrades in general may cause format mismatches
-    // ReShade encodes these Vulkan component mappings as distinct view formats.
-    const bool is_vulkan_component_mapped_view = is_vulkan
-      && ((current_desc.format == reshade::api::format::a8_unorm
-         && resource_desc.texture.format == reshade::api::format::r8_unorm)
-        || (current_desc.format == reshade::api::format::b8g8r8x8_unorm
-          && resource_desc.texture.format == reshade::api::format::b8g8r8a8_unorm)
-        || (current_desc.format == reshade::api::format::b8g8r8x8_unorm_srgb
-          && resource_desc.texture.format == reshade::api::format::b8g8r8a8_unorm_srgb));
-    if (typeless_resource_format != typeless_view_format && !is_vulkan_component_mapped_view) {
-      if (resource_desc.texture.format != typeless_resource_format) {
-        switch (resource_desc.texture.format) {
-          case reshade::api::format::r8g8b8a8_unorm:
-          case reshade::api::format::b8g8r8a8_unorm:
-          case reshade::api::format::r8g8b8a8_unorm_srgb:
-          case reshade::api::format::b8g8r8a8_unorm_srgb:
-          case reshade::api::format::r10g10b10a2_unorm:
-          case reshade::api::format::b10g10r10a2_unorm:
-          case reshade::api::format::r16g16b16a16_float:
-            new_desc.format = resource_desc.texture.format;
-            expected = false;
-            found_upgrade = true;
-            break;
-          default:
-            if (renodx::utils::resource::IsCompressible(current_desc.format, resource_desc.texture.format)) {
-              break;
-            }
-            new_desc.format = resource_desc.texture.format;
-            forced_native_format = true;
-            log_unexpected_create_resource_view("invalid typed view/resource format mismatch", true);
-            assert(false && "utils::resource::upgrade::OnCreateResourceView(invalid typed view/resource format mismatch; coerced to native resource format for post-assert continuation)");
+  } else if (typeless_resource_format != typeless_view_format
+             && resource_desc.texture.format != typeless_resource_format) {
+    // Resource upgrades in general may cause format mismatches.
+    switch (resource_desc.texture.format) {
+      case reshade::api::format::r8g8b8a8_unorm:
+      case reshade::api::format::b8g8r8a8_unorm:
+      case reshade::api::format::r8g8b8a8_unorm_srgb:
+      case reshade::api::format::b8g8r8a8_unorm_srgb:
+      case reshade::api::format::r10g10b10a2_unorm:
+      case reshade::api::format::b10g10r10a2_unorm:
+      case reshade::api::format::r16g16b16a16_float:
+        // ReShade encodes these Vulkan component mappings as distinct view formats.
+        if (is_vulkan
+            && ((current_desc.format == reshade::api::format::b8g8r8x8_unorm
+                 && resource_desc.texture.format == reshade::api::format::b8g8r8a8_unorm)
+                || (current_desc.format == reshade::api::format::b8g8r8x8_unorm_srgb
+                    && resource_desc.texture.format == reshade::api::format::b8g8r8a8_unorm_srgb))) {
+          break;
         }
-      }
+        // D3D12 Relaxed Format Casting (pCastableFormats) and Vulkan mutable-format
+        // views legally cast across legacy typeless families when texel byte widths
+        // match (ReShade does not expose pCastableFormats / VkImageFormatListCreateInfo).
+        if (resource_info_found
+            && !is_back_buffer
+            && (is_vulkan || device->get_api() == reshade::api::device_api::d3d12)) {
+          const auto view_texel_bytes = reshade::api::format_row_pitch(current_desc.format, 1u);
+          if (view_texel_bytes != 0u
+              && view_texel_bytes == reshade::api::format_row_pitch(resource_desc.texture.format, 1u)) {
+            break;
+          }
+        }
+        new_desc.format = resource_desc.texture.format;
+        expected = false;
+        found_upgrade = true;
+        break;
+      default:
+        break;
     }
   }
 
@@ -2322,7 +2381,6 @@ inline bool OnCreateResourceView(
       s << ", back buffer view";
     }
     s << ", expected: " << (expected ? "true" : "false");
-    s << ", forced_native_format: " << (forced_native_format ? "true" : "false");
     s << ", view type: " << desc.type << " => " << current_desc.type;
     s << ", view format: " << desc.format << " => " << current_desc.format << " => " << new_desc.format;
     s << ", typeless view/resource: " << typeless_view_format << " => " << typeless_resource_format;
@@ -2505,23 +2563,11 @@ inline void OnDestroyResourceViewInfo(utils::resource::ResourceViewInfo* resourc
   if (!shared.IsEventHandler()) return;
 
 #ifdef DEBUG_LEVEL_2
-  bool is_swap_chain = false;
-  if (resource_view_info->original_resource.handle != 0u) {
-    utils::resource::GetResourceInfo(resource_view_info->original_resource, [&is_swap_chain](const utils::resource::ResourceInfo& info) {
-      is_swap_chain = info.is_swap_chain && !info.destroyed;
-    });
-  }
-  if (is_swap_chain) {
+  if (resource_view_info->is_swap_chain) {
     reshade::log::message(reshade::log::level::warning, "Destroyed swapchain RTV");
   }
 #endif
-  if (resource_view_info->clone.handle != 0u) {
-    assert(resource_view_info->device != nullptr);
-    pending_resource_view_destroys.insert({
-        .device = resource_view_info->device,
-        .view = resource_view_info->clone,
-    });
-  }
+  ReleaseResourceViewClone(resource_view_info);
 
   if (!resource_view_info->is_clone && resource_view_info->fallback.handle != 0u) {
     assert(resource_view_info->device != nullptr);
@@ -2533,58 +2579,96 @@ inline void OnDestroyResourceViewInfo(utils::resource::ResourceViewInfo* resourc
 }
 
 inline void OnAfterDestroy() {
-  std::vector<uint64_t> resource_view_clone_states;
-  std::set<PendingResourceDestroyKey> resource_destroys;
-  std::set<PendingResourceViewDestroyKey> resource_view_destroys;
-  resource_view_clone_states.swap(pending_resource_view_clone_states);
-  resource_destroys.swap(pending_resource_destroys);
-  resource_view_destroys.swap(pending_resource_view_destroys);
+  static thread_local bool draining = false;
+  if (draining) return;
+  if (pending_resource_view_clone_states.empty()
+      && pending_resource_view_destroys.empty()
+      && pending_resource_destroys.empty()) {
+    return;
+  }
 
-  UpdateResourceViewsCloneState(resource_view_clone_states, false, false);
+  draining = true;
 
-  for (const auto& value : resource_view_destroys) {
-    auto* device = value.device;
-    const auto view = value.view;
-    if (device == nullptr || view.handle == 0u) continue;
-    const bool can_destroy_device_resources = CanDestroyResourcesForDevice(device);
+  static thread_local std::vector<uint64_t> resource_view_clone_states;
+  static thread_local std::set<PendingResourceViewDestroyKey> resource_view_destroys;
+  static thread_local std::set<PendingResourceDestroyKey> resource_destroys;
 
-    bool should_destroy = false;
-    const auto found = utils::resource::UpdateResourceViewInfo(view, [&](utils::resource::ResourceViewInfo* info) {
-      if (info->destroyed) return;
-      if (info->device != nullptr && info->device != device) return;
-
-      if (info->device == nullptr) {
-        info->device = device;
+  while (!pending_resource_view_clone_states.empty()
+         || !pending_resource_view_destroys.empty()
+         || !pending_resource_destroys.empty()) {
+    if (!pending_resource_view_clone_states.empty()) {
+      resource_view_clone_states.swap(pending_resource_view_clone_states);
+      for (const auto view : resource_view_clone_states) {
+        utils::resource::UpdateResourceViewInfo({view}, [](auto* info) {
+          ReleaseResourceViewClone(info);
+        });
       }
+      resource_view_clone_states.clear();
+    }
 
-      info->destroyed = true;
-      should_destroy = true;
-    });
-    if ((!found || should_destroy) && can_destroy_device_resources) {
-      device->destroy_resource_view(view);
+    if (!pending_resource_view_destroys.empty()) {
+      resource_view_destroys.swap(pending_resource_view_destroys);
+      for (const auto& value : resource_view_destroys) {
+        auto* device = value.device;
+        const auto view = value.view;
+        if (device == nullptr || view.handle == 0u) continue;
+        const auto result = utils::resource::TransitionResourceViewToDestroyed(device, view);
+        if ((result == utils::resource::DestroyTrackingResult::UNTRACKED
+             || result == utils::resource::DestroyTrackingResult::DESTROYED)
+            && CanDestroyResourcesForDevice(device)) {
+          device->destroy_resource_view(view);
+        }
+      }
+      resource_view_destroys.clear();
+    }
+
+    if (!pending_resource_view_clone_states.empty() || !pending_resource_view_destroys.empty()) {
+      continue;
+    }
+
+    if (!pending_resource_destroys.empty()) {
+      resource_destroys.swap(pending_resource_destroys);
+      for (const auto& value : resource_destroys) {
+        auto* device = value.device;
+        const auto resource = value.resource;
+        if (device == nullptr || resource.handle == 0u) continue;
+        const auto result = utils::resource::TransitionResourceToDestroyed(device, resource);
+        if ((result == utils::resource::DestroyTrackingResult::UNTRACKED
+             || result == utils::resource::DestroyTrackingResult::DESTROYED)
+            && CanDestroyResourcesForDevice(device)) {
+          device->destroy_resource(resource);
+        }
+      }
+      resource_destroys.clear();
     }
   }
-  for (const auto& value : resource_destroys) {
-    auto* device = value.device;
-    const auto resource = value.resource;
-    if (device == nullptr || resource.handle == 0u) continue;
-    const bool can_destroy_device_resources = CanDestroyResourcesForDevice(device);
+  draining = false;
+}
 
-    bool should_destroy = false;
-    const auto found = utils::resource::UpdateResourceInfo(resource, [&](utils::resource::ResourceInfo* info) {
-      if (info->destroyed) return;
-      if (info->device != nullptr && info->device != device) return;
+// Disable redirection without releasing clone allocations or policy associations.
+inline void DeactivateClone(reshade::api::resource original) {
+  std::vector<uint64_t> views;
+  utils::resource::UpdateResourceInfo(original, [&](auto* info) {
+    if (info->destroyed || info->is_clone) return;
+    info->clone_enabled = false;
+    info->clone_can_deactivate = false;
+    views.assign(info->resource_view_handles.begin(), info->resource_view_handles.end());
+  });
+  UpdateResourceViewsCloneState(views, false, false);
+}
 
-      if (info->device == nullptr) {
-        info->device = device;
-      }
-
-      info->destroyed = true;
-      should_destroy = true;
-    });
-    if ((!found || should_destroy) && can_destroy_device_resources) {
-      device->destroy_resource(resource);
-    }
+// Call after retiring GPU use. Destroy clones and views, not their originals;
+// normal tracked destruction uses the same scheduling and observer notifications.
+inline void DestroyClone(reshade::api::resource original) {
+  bool released = false;
+  utils::resource::UpdateResourceInfo(original, [&](auto* info) {
+    if (info->destroyed || info->is_clone) return;
+    if (info->clone.handle == 0u && info->clone_target == nullptr) return;
+    ReleaseResourceClone(info);
+    released = true;
+  });
+  if (released) {
+    OnAfterDestroy();
   }
 }
 
@@ -2619,11 +2703,13 @@ inline bool OnCopyResource(
   reshade::api::resource_desc dest_desc = {};
   reshade::api::resource_desc dest_clone_desc = {};
   bool destination_clone_enabled = false;
+  bool destination_is_swap_chain = false;
   reshade::api::resource destination_clone_existing = {0u};
   const auto found_destination_info = utils::resource::GetResourceInfo(dest, [&](const utils::resource::ResourceInfo& info) {
     dest_desc = info.desc;
     dest_clone_desc = info.clone_desc;
     destination_clone_enabled = info.clone_enabled;
+    destination_is_swap_chain = info.is_swap_chain;
     destination_clone_existing = info.clone;
   });
   if (!found_destination_info) return false;
@@ -2762,6 +2848,24 @@ inline bool OnCopyResource(
   //   s << ");";
   //   reshade::log::message(reshade::log::level::debug, s.str().c_str());
   // }
+
+  // A presentation copy can originate outside the game's cloned render path.
+  // Preserve a legal full-buffer copy rather than dropping it solely because
+  // the physical backbuffer has a differently formatted clone.
+  if (!can_be_copied
+      && destination_is_swap_chain
+      && cmd_list->get_device()->get_api() == reshade::api::device_api::d3d12
+      && !source_clone_enabled && source_new.handle == source.handle
+      && dest_new.handle != dest.handle
+      && source_desc.texture.format == dest_desc.texture.format
+      && source_desc.texture.width == dest_desc.texture.width
+      && source_desc.texture.height == dest_desc.texture.height) {
+    if (auto* data = utils::data::Get<DeviceData>(cmd_list->get_device());
+        data != nullptr) {
+      data->native_backbuffer_copies.insert_or_assign(dest.handle, true);
+      return false;
+    }
+  }
 
   if (can_be_copied) {
     cmd_list->copy_resource(source_new, dest_new);
@@ -3501,6 +3605,35 @@ inline bool OnResolveTextureRegion(
     source_clone_existing = info.clone;
   });
   if (!found_source_info) return false;
+  if (source_desc.type == reshade::api::resource_type::surface
+      && cmd_list->get_device()->get_api() == reshade::api::device_api::opengl) {
+    reshade::api::resource resolved_clone = {0u};
+    utils::resource::GetResourceInfo(dest, [&](const utils::resource::ResourceInfo& info) {
+      if (info.clone_enabled) {
+        resolved_clone = info.clone;
+      }
+    });
+    if (resolved_clone.handle == 0u) return false;
+
+    // GL multisample resolves require matching formats. Resolve at the game's
+    // format before the single-sample blit converts into the presentation clone.
+    cmd_list->resolve_texture_region(
+        source, source_subresource, source_box,
+        dest, dest_subresource, dest_x, dest_y, dest_z, format);
+    const reshade::api::subresource_box resolved_box = {
+        .left = dest_x,
+        .top = dest_y,
+        .front = dest_z,
+        .right = dest_x + (source_box != nullptr ? source_box->width() : source_desc.texture.width),
+        .bottom = dest_y + (source_box != nullptr ? source_box->height() : source_desc.texture.height),
+        .back = dest_z + (source_box != nullptr ? source_box->depth() : 1u),
+    };
+    cmd_list->copy_texture_region(
+        dest, dest_subresource, &resolved_box,
+        resolved_clone, dest_subresource, &resolved_box,
+        reshade::api::filter_mode::min_mag_mip_point);
+    return true;
+  }
   if (source_desc.type != reshade::api::resource_type::texture_2d
       && source_desc.type != reshade::api::resource_type::texture_3d) {
     return false;
@@ -3643,23 +3776,10 @@ inline bool OnResolveTextureRegion(
     // Vulkan event format is always unknown
     if (new_format == reshade::api::format::unknown) {
       new_format = dest_desc_new.texture.format;
-    } else if (utils::resource::FormatToTypeless(source_desc_new.texture.format) != source_desc_new.texture.format) {
+    } else if (!reshade::api::format_is_typeless(source_desc_new.texture.format)) {
       new_format = source_desc_new.texture.format;
-    } else {
-      switch (source_desc_new.texture.format) {
-        case reshade::api::format::r16g16b16a16_typeless:
-          new_format = reshade::api::format::r16g16b16a16_float;
-          break;
-        case reshade::api::format::b8g8r8a8_typeless:
-          new_format = reshade::api::format::b8g8r8a8_unorm;
-          break;
-        case reshade::api::format::r8g8b8a8_typeless:
-          new_format = reshade::api::format::r8g8b8a8_unorm;
-          break;
-        default:
-          assert(false);
-          break;
-      }
+    } else if (utils::resource::FormatToTypeless(format) != source_desc_new.texture.format) {
+      new_format = reshade::api::format_to_default_typed(source_desc_new.texture.format);
     }
 
     cmd_list->resolve_texture_region(
@@ -3696,7 +3816,6 @@ inline void OnBarrier(
     const reshade::api::resource_usage* old_states,
     const reshade::api::resource_usage* new_states) {
   if (count == 0u) return;
-  if (cmd_list->get_device()->get_api() == reshade::api::device_api::d3d12) return;
   const bool is_vulkan = cmd_list->get_device()->get_api() == reshade::api::device_api::vulkan;
 
   if (count == 1u) {
@@ -3785,10 +3904,6 @@ inline bool OnCopyTextureRegion(
     source_clone_existing = info.clone;
   });
   if (!found_source_info) return false;
-  if (source_desc.type != reshade::api::resource_type::texture_2d
-      && source_desc.type != reshade::api::resource_type::texture_3d) {
-    return false;
-  }
   reshade::api::resource_desc dest_desc = {};
   reshade::api::resource_desc dest_clone_desc = {};
   bool destination_clone_enabled = false;
@@ -3800,7 +3915,28 @@ inline bool OnCopyTextureRegion(
     destination_clone_existing = info.clone;
   });
   if (!found_destination_info) return false;
-  if (dest_desc.type != source_desc.type) return false;
+  if ((source_desc.type != reshade::api::resource_type::texture_2d
+       && source_desc.type != reshade::api::resource_type::texture_3d)
+      || dest_desc.type != source_desc.type) {
+    if (source_clone_enabled || destination_clone_enabled) {
+      std::stringstream s;
+      s << "utils::resource::upgrade::OnCopyTextureRegion(active clone redirection rejected by resource type";
+      s << ", api=" << cmd_list->get_device()->get_api();
+      s << ", source=" << PRINT_PTR(source.handle);
+      s << ", source_type=" << source_desc.type;
+      s << ", source_format=" << source_desc.texture.format;
+      s << ", source_clone_enabled=" << source_clone_enabled;
+      s << ", source_clone=" << PRINT_PTR(source_clone_existing.handle);
+      s << ", destination=" << PRINT_PTR(dest.handle);
+      s << ", destination_type=" << dest_desc.type;
+      s << ", destination_format=" << dest_desc.texture.format;
+      s << ", destination_clone_enabled=" << destination_clone_enabled;
+      s << ", destination_clone=" << PRINT_PTR(destination_clone_existing.handle);
+      s << ")";
+      reshade::log::message(reshade::log::level::warning, s.str().c_str());
+    }
+    return false;
+  }
   auto source_new = source;
   auto dest_new = dest;
   auto source_desc_new = source_desc;
@@ -4049,8 +4185,8 @@ static void Use(DWORD fdw_reason) {
             on_render_pass_command,
             {
                 .command_types = renodx::utils::command_action::COMMAND_TYPE_DIRECT_DRAW
-                       | renodx::utils::command_action::COMMAND_TYPE_DISPATCH_MESH
-                       | renodx::utils::command_action::COMMAND_TYPE_INDIRECT,
+                                 | renodx::utils::command_action::COMMAND_TYPE_DISPATCH_MESH
+                                 | renodx::utils::command_action::COMMAND_TYPE_INDIRECT,
             });
         renodx::utils::command_action::Use(fdw_reason);
       }
@@ -4062,7 +4198,7 @@ static void Use(DWORD fdw_reason) {
       shared.RegisterEvent<reshade::addon_event::clear_unordered_access_view_uint>(OnClearUnorderedAccessViewUint, use_non_dx12_resource_cloning_events);
       shared.RegisterEvent<reshade::addon_event::clear_unordered_access_view_float>(OnClearUnorderedAccessViewFloat, use_non_dx12_resource_cloning_events);
 
-      shared.RegisterEvent<reshade::addon_event::barrier>(OnBarrier, use_non_dx12_resource_cloning_events);
+      shared.RegisterEvent<reshade::addon_event::barrier>(OnBarrier, use_resource_cloning_any);
       shared.RegisterEvent<reshade::addon_event::copy_buffer_to_texture>(OnCopyBufferToTexture);
       shared.RegisterEvent<reshade::addon_event::copy_texture_to_buffer>(OnCopyTextureToBuffer);
 

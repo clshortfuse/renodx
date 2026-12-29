@@ -22,9 +22,9 @@
 #include <span>
 #include <sstream>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
+#include <gtl/phmap.hpp>
 #include <include/reshade.hpp>
 
 #include "./bitwise.hpp"
@@ -36,6 +36,7 @@
 #include "./log.hpp"
 #include "./pipeline.hpp"
 #include "./pipeline_layout.hpp"
+#include "./platform.hpp"
 #include "./state.hpp"
 
 namespace renodx::utils::shader {
@@ -90,12 +91,12 @@ static void AddShaderReplacement(
 }
 
 using DeviceShaderKey = std::pair<reshade::api::device*, uint32_t>;
-using ShaderBytecodeMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, std::span<const uint8_t>, std::shared_mutex>;
-using ShaderPipelineHandleSet = cross_addon::unordered_set<uint64_t>;
-using ShaderPipelineHandlesMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, ShaderPipelineHandleSet, std::shared_mutex>;
+using ShaderBytecodeMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, std::span<const uint8_t>, platform::SharedMutex>;
+using ShaderPipelineHandleSet = cross_addon::flat_hash_set<uint64_t>;
+using ShaderPipelineHandlesMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, ShaderPipelineHandleSet, platform::SharedMutex>;
 
 namespace internal {
-struct __declspec(uuid("5034968b-31f6-401d-a43b-68841aa55dec")) SharedData {
+struct __declspec(uuid("4a8f1c7e-92d3-4b65-a108-7e3d5c92b41f")) SharedData {
   ShaderBytecodeMap compile_time_replacements;
   ShaderBytecodeMap runtime_replacements;
   bool use_replace_on_create = true;
@@ -582,11 +583,11 @@ inline void ApplyDrawReplacements(reshade::api::command_list* cmd_list, [[maybe_
 }
 
 namespace internal {
-static data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, std::shared_mutex> compile_time_replacements;
-static data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, std::shared_mutex> initial_runtime_replacements;
-static std::unordered_map<reshade::api::device_api, data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, std::shared_mutex>>
+static data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, platform::SharedMutex> compile_time_replacements;
+static data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, platform::SharedMutex> initial_runtime_replacements;
+static std::unordered_map<reshade::api::device_api, data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, platform::SharedMutex>>
     device_based_compile_time_replacements;
-static std::unordered_map<reshade::api::device_api, data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, std::shared_mutex>>
+static std::unordered_map<reshade::api::device_api, data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, platform::SharedMutex>>
     device_based_initial_runtime_replacements;
 }  // namespace internal
 
@@ -600,7 +601,7 @@ static void UpdateReplacements(
     const std::unordered_map<uint32_t, std::span<const uint8_t>> replacements,
     bool compile_time = true,
     bool initial_runtime = true,
-    const std::unordered_set<reshade::api::device_api>& devices = {}) {
+    const gtl::flat_hash_set<reshade::api::device_api>& devices = {}) {
   if (!compile_time && !initial_runtime) return;
 
   auto update = [&](auto& compile_list, auto& runtime_list) {
@@ -672,7 +673,7 @@ static void AddRuntimeReplacement(
   }
 }
 
-static void RemoveRuntimeReplacements(reshade::api::device* device, const std::unordered_set<uint32_t>& filter = {}) {
+static void RemoveRuntimeReplacements(reshade::api::device* device, const gtl::flat_hash_set<uint32_t>& filter = {}) {
   std::vector<uint32_t> hashes_to_remove;
   std::vector<reshade::api::pipeline> replacements_to_destroy;
   ForEachRuntimeReplacement(device, [&](uint32_t shader_hash, std::span<const uint8_t> bytecode) {
@@ -743,7 +744,7 @@ static void OnInitDevice(reshade::api::device* device) {
   reshade::log::message(reshade::log::level::debug, s.str().c_str());
 
   auto insert_shaders = [device](
-                            const data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, std::shared_mutex>& source,
+                            const data::ParallelFlatHashMap<uint32_t, std::span<const uint8_t>, platform::SharedMutex>& source,
                             ShaderBytecodeMap& dest,
                             const std::string& type = "") {
     for (const auto& [shader_hash, replacement] : source) {
@@ -884,6 +885,10 @@ static void OnInitPipeline(
       {pipeline_info->shader_details.data(), pipeline_info->shader_details.size()},
       {pipeline_info->replaced_shader_subobject_indexes.data(), pipeline_info->replaced_shader_subobject_indexes.size()});
 
+  // Identity is available without bytecode caching and may outlive the live record.
+  details.subobject_shaders.assign(
+      pipeline_info->shader_details.begin(), pipeline_info->shader_details.end());
+
   if (pipeline::internal::shared.data->cache_subobjects && subobject_count != 0u) {
     reshade::api::pipeline_subobject* subobjects_clone = renodx::utils::pipeline::ClonePipelineSubObjects(subobjects, subobject_count);
 
@@ -891,15 +896,6 @@ static void OnInitPipeline(
     details.subobjects.assign(
         subobjects_clone,
         subobjects_clone + subobject_count);
-
-    // The shader bytecode cache may outlive the pipeline's live identity record.
-    for (const auto& identity : pipeline_info->shader_details) {
-      details.subobject_shaders.push_back({
-          .subobject_index = identity.subobject_index,
-          .shader_hash = identity.shader_hash,
-          .stage = identity.stage,
-      });
-    }
 
     delete[] subobjects_clone;
   }

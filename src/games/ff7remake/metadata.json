@@ -7,6 +7,13 @@
   ],
   "status": "stable",
   "deploy": {
-    "steam_appid": 1462040
+    "game_exe": "ff7remake_.exe",
+    "process_name": "ff7remake_",
+    "api": "d3d12",
+    "steam_appid": 1462040,
+    "architecture": [
+      "x64"
+    ],
+    "platform": "steam"
   }
 }

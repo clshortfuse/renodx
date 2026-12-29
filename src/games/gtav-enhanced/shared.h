@@ -69,6 +69,7 @@ struct ShaderInjectData {
   float custom_corona;
   float custom_vignette;
   float custom_random;
+  float swap_chain_output_preset;
 };
 
 #ifndef __cplusplus
@@ -110,6 +111,7 @@ cbuffer shader_injection : register(b13) {
 #define CUSTOM_COLOR_GRADE_HUE_CORRECTION           shader_injection.color_grade_hue_correction
 #define CUSTOM_COLOR_GRADE_SATURATION_CORRECTION    shader_injection.color_grade_saturation_correction
 #define CUSTOM_COLOR_GRADE_BLOWOUT_RESTORATION      shader_injection.color_grade_blowout_restoration
+#define RENODX_SWAP_CHAIN_OUTPUT_PRESET             shader_injection.swap_chain_output_preset
 #define RENODX_TONE_MAP_CLAMP_COLOR_SPACE           renodx::color::convert::COLOR_SPACE_AP1
 #define RENODX_SWAP_CHAIN_CLAMP_COLOR_SPACE         color::convert::COLOR_SPACE_BT2020
 #define RENODX_SWAP_CHAIN_ENCODING                  renodx::draw::ENCODING_PQ

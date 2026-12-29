@@ -17,6 +17,7 @@
 #include <include/reshade.hpp>
 
 #include "./cross_addon.hpp"
+#include "./platform.hpp"
 
 namespace renodx::utils::random {
 
@@ -27,8 +28,8 @@ namespace internal {
 
 using FloatRandomizer = std::pair<float*, std::mt19937>;
 
-struct __declspec(uuid("b9c38ad7-3b9a-4fa9-94a7-18e9214bc9a6")) SharedData {
-  std::mutex mutex;
+struct __declspec(uuid("e8b363f3-9a0c-461e-8e45-dee3129b6d1f")) SharedData {
+  platform::Mutex mutex;
   cross_addon::vector<FloatRandomizer> binds;
 };
 
@@ -46,7 +47,7 @@ static void OnPresent(
   auto* data = shared.data;
   if (data == nullptr) return;
 
-  std::lock_guard lock(data->mutex);
+  std::scoped_lock lock(data->mutex);
   for (auto& [value, generator] : data->binds) {
     if (value == nullptr) continue;
 
@@ -60,7 +61,7 @@ static bool AddBinding(float* bind) {
   if (internal::shared.data == nullptr) {
     binds.push_back(bind);
   } else {
-    std::lock_guard lock(internal::shared.data->mutex);
+    std::scoped_lock lock(internal::shared.data->mutex);
     auto& shared_binds = internal::shared.data->binds;
     if (std::ranges::any_of(shared_binds, [bind](const internal::FloatRandomizer& item) {
           return item.first == bind;
@@ -82,7 +83,7 @@ static bool RemoveBinding(float* bind) {
       return true;
     }
   } else {
-    std::lock_guard lock(internal::shared.data->mutex);
+    std::scoped_lock lock(internal::shared.data->mutex);
     auto& shared_binds = internal::shared.data->binds;
     auto it = std::ranges::find_if(shared_binds, [bind](const internal::FloatRandomizer& item) {
       return item.first == bind;

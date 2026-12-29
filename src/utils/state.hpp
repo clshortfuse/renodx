@@ -29,6 +29,7 @@
 #include "./bitwise.hpp"
 #include "./cross_addon.hpp"
 #include "./data.hpp"
+#include "./descriptor.hpp"
 #include "./flagged_array.hpp"
 #include "./flagged_vector.hpp"
 #include "./pipeline.hpp"
@@ -852,9 +853,13 @@ struct CommandListSnapshotData {
   template <typename F>
   void ForEachPipelineBind(PipelineBindPoint bind_point, F&& callback) const {
     for (const auto& bind : pipeline_binds) {
+      // Only the compute slot records D3D12 binds with unknown PSO classification.
+      const auto replay_bind_point = (device_api == reshade::api::device_api::d3d12
+                                     && bind.bind_point == PipelineBindPoint::UNKNOWN
+                                         ? PipelineBindPoint::COMPUTE : bind.bind_point);
       if (bind_point != PipelineBindPoint::UNKNOWN
-          && bind.bind_point != PipelineBindPoint::UNKNOWN
-          && bind.bind_point != bind_point) {
+          && replay_bind_point != PipelineBindPoint::UNKNOWN
+          && replay_bind_point != bind_point) {
         continue;
       }
       callback(bind);
@@ -2951,7 +2956,21 @@ struct CommandListState {
           case PipelineBindPoint::RAY_TRACING:
             bound_pipelines.set(2u, bind);
             break;
-          default: assert(false); break;
+          case PipelineBindPoint::UNKNOWN:
+            // A native full PSO bind can carry compute bytecode alongside
+            // graphics fixed-function descriptors, without a graphics shader.
+            if (stages == reshade::api::pipeline_stage::all) {
+              pipeline::GetPipelineInfo(pipeline, [&](const pipeline::PipelineInfo& info) {
+                if (!info.shader_details.empty()
+                    && std::ranges::all_of(info.shader_details, [](const auto& shader) {
+                         return shader.stage == reshade::api::pipeline_stage::compute_shader;
+                       })) {
+                  bound_pipelines.set(1u, bind);
+                  snapshot.bound_pipeline_infos[COMPUTE_ROOT_DOMAIN] = nullptr;
+                }
+              });
+            }
+            break;
         }
         return;
       } else if constexpr (Api == reshade::api::device_api::vulkan) {
@@ -3377,6 +3396,64 @@ inline CommandListSnapshotData* GetTrackedSnapshotData(
 }
 }  // namespace internal
 
+struct DepthAttachmentState {
+  reshade::api::resource_view view = {0u};
+  std::optional<bool> depth_enable;
+  std::optional<bool> depth_write_enable;
+  std::optional<reshade::api::compare_op> depth_compare_op;
+};
+
+/**
+ * Reads tracked attachment/dynamic metadata without copying replay storage.
+ * @param pipeline_depth Static descriptor of the currently bound depth pipeline, if known.
+ * @param dynamic_states Dynamic states declared by that pipeline; override its static fields.
+ * Unknown fields stay disengaged. Requires render-target and dynamic-state tracking.
+ */
+[[nodiscard]] inline DepthAttachmentState GetDepthAttachmentState(
+    reshade::api::command_list* cmd_list,
+    const reshade::api::depth_stencil_desc* pipeline_depth = nullptr,
+    std::span<const reshade::api::dynamic_state> dynamic_states = {}) {
+  DepthAttachmentState result;
+  const auto* handle = internal::GetCommandListStateHandle(cmd_list);
+  if (handle == nullptr) return result;
+  internal::WithCommandListState(handle, [&](const auto& state) {
+    result.view = state.snapshot.depth_stencil;
+    if (pipeline_depth != nullptr) {
+      result.depth_enable = pipeline_depth->depth_enable;
+      result.depth_write_enable = pipeline_depth->depth_write_mask;
+      result.depth_compare_op = pipeline_depth->depth_func;
+    }
+    const bool dynamic_enable = pipeline_depth == nullptr
+                                || std::ranges::find(dynamic_states, reshade::api::dynamic_state::depth_enable) != dynamic_states.end();
+    const bool dynamic_write = pipeline_depth == nullptr
+                               || std::ranges::find(dynamic_states, reshade::api::dynamic_state::depth_write_mask) != dynamic_states.end();
+    const bool dynamic_compare = pipeline_depth == nullptr
+                                 || std::ranges::find(dynamic_states, reshade::api::dynamic_state::depth_func) != dynamic_states.end();
+    if (dynamic_enable) {
+      result.depth_enable.reset();
+      if (const auto value = state.snapshot.dynamic_states.find(reshade::api::dynamic_state::depth_enable);
+          value != state.snapshot.dynamic_states.end()) {
+        result.depth_enable = value->second != 0u;
+      }
+    }
+    if (dynamic_write) {
+      result.depth_write_enable.reset();
+      if (const auto value = state.snapshot.dynamic_states.find(reshade::api::dynamic_state::depth_write_mask);
+          value != state.snapshot.dynamic_states.end()) {
+        result.depth_write_enable = value->second != 0u;
+      }
+    }
+    if (dynamic_compare) {
+      result.depth_compare_op.reset();
+      if (const auto value = state.snapshot.dynamic_states.find(reshade::api::dynamic_state::depth_func);
+          value != state.snapshot.dynamic_states.end()) {
+        result.depth_compare_op = static_cast<reshade::api::compare_op>(value->second);
+      }
+    }
+  });
+  return result;
+}
+
 inline reshade::api::pipeline GetBoundShaderPipeline(
     reshade::api::command_list* cmd_list,
     reshade::api::pipeline_stage stage,
@@ -3642,6 +3719,97 @@ static void OnResetCommandList(reshade::api::command_list* cmd_list) {
   });
 }
 
+namespace internal {
+
+[[nodiscard]] inline std::optional<descriptor::DescriptorHeapSlot> CopyBoundTableSlot(
+    reshade::api::command_list* cmd_list, reshade::api::shader_stage stage,
+    reshade::api::descriptor_type type, uint32_t slot, uint32_t space) {
+  auto* device = cmd_list->get_device();
+  auto* descriptor_data = data::Get<descriptor::DeviceData>(device);
+  if (descriptor_data == nullptr) return std::nullopt;
+  const auto tables = CopyBoundDescriptorTables(cmd_list,
+      (bitwise::HasAnyFlag(stage, reshade::api::shader_stage::all_graphics) ? PipelineBindPoint::GRAPHICS : PipelineBindPoint::COMPUTE));
+  if (!tables.has_value() || !tables->known) return std::nullopt;
+  const auto binding_type = GetResourceViewBindingType(type);
+  std::optional<descriptor::DescriptorHeapSlot> result;
+  const auto resolve_ranges = [&](const auto& ranges, reshade::api::descriptor_table table) {
+    for (const auto& range : ranges) {
+      if (GetResourceViewBindingType(range.type) != binding_type
+          || !bitwise::HasAnyFlag(range.visibility, stage)
+          || range.dx_register_space != space || slot < range.dx_register_index
+          || slot - range.dx_register_index >= range.count) continue;
+      reshade::api::descriptor_heap heap = {};
+      uint32_t offset = 0u;
+      device->get_descriptor_heap_offset(table, range.binding + (slot - range.dx_register_index), 0u, &heap, &offset);
+      const std::shared_lock lock(descriptor_data->mutex);
+      const auto found = descriptor_data->heaps.find(heap.handle);
+      if (found == descriptor_data->heaps.end() || offset >= found->second.size()) continue;
+      const auto& binding = found->second[offset];
+      if (GetResourceViewBindingType(binding.type) == binding_type) {
+        result = binding;
+        return;
+      }
+    }
+  };
+  pipeline_layout::GetPipelineLayoutData(tables->layout, [&](const auto* layout_data) {
+    for (const auto& [parameter, table] : tables->tables.entries()) {
+      if (parameter >= layout_data->params.size() || table.handle == 0u) continue;
+      const auto& param = layout_data->params[parameter];
+      if (param.type == reshade::api::pipeline_layout_param_type::descriptor_table) {
+        resolve_ranges(std::span(param.descriptor_table.ranges, param.descriptor_table.count), table);
+      } else if (param.type == reshade::api::pipeline_layout_param_type::descriptor_table_with_static_samplers) {
+        resolve_ranges(std::span(param.descriptor_table_with_static_samplers.ranges,
+                           param.descriptor_table_with_static_samplers.count), table);
+      }
+      if (result.has_value()) return;
+    }
+  });
+  return result;
+}
+}  // namespace internal
+
+[[nodiscard]] inline std::optional<reshade::api::buffer_range> CopyBoundConstantBuffer(
+    reshade::api::command_list* cmd_list,
+    reshade::api::shader_stage stage,
+    uint32_t slot,
+    uint32_t space = 0u) {
+  const auto* state = internal::GetTrackedSnapshotData(cmd_list, nullptr);
+  if (state == nullptr || state->device_api != reshade::api::device_api::d3d12) return std::nullopt;
+  const auto domain = (bitwise::HasAnyFlag(stage, reshade::api::shader_stage::all_graphics)
+                           ? GRAPHICS_ROOT_DOMAIN : COMPUTE_ROOT_DOMAIN);
+  std::optional<reshade::api::buffer_range> result;
+  pipeline_layout::GetPipelineLayoutData(
+      domain == GRAPHICS_ROOT_DOMAIN ? state->graphics_root_pipeline_layout : state->compute_root_pipeline_layout,
+      [&](const auto* layout_data) {
+        for (const auto& [parameter, descriptor] : state->root_descriptor_banks[domain].entries()) {
+          if (parameter >= layout_data->params.size()
+              || descriptor.type != reshade::api::descriptor_type::constant_buffer) continue;
+          const auto location = pipeline_layout::FindDescriptorLocation(
+              layout_data->params[parameter], reshade::api::device_api::d3d12,
+              {.count = 1u, .type = descriptor.type, .descriptors = &descriptor.buffer}, 0u);
+          if (location && location->register_slot == slot && location->register_space == space) {
+            result = descriptor.buffer;
+            break;
+          }
+        }
+      });
+  if (result.has_value()) return result;
+  const auto binding = internal::CopyBoundTableSlot(cmd_list, stage, reshade::api::descriptor_type::constant_buffer, slot, space);
+  if (!binding.has_value()) return std::nullopt;
+  return binding->buffer_range;
+}
+
+[[nodiscard]] inline std::optional<ShaderStagePushState> CopyShaderStagePushState(
+    reshade::api::command_list* cmd_list,
+    reshade::api::shader_stage stage,
+    CommandListStateCache* cache = nullptr) {
+  const auto* state = internal::GetTrackedSnapshotData(cmd_list, cache);
+  if (state == nullptr) return std::nullopt;
+  const auto* push_state = state->GetShaderStagePushState(stage);
+  if (push_state == nullptr) return std::nullopt;
+  return *push_state;
+}
+
 [[nodiscard]] inline reshade::api::resource_view GetBoundResourceView(
     reshade::api::command_list* cmd_list,
     reshade::api::shader_stage stage,
@@ -3745,7 +3913,12 @@ static void OnResetCommandList(reshade::api::command_list* cmd_list) {
 
   const auto* state = internal::GetTrackedSnapshotData(cmd_list, cache);
   if (state == nullptr) return {0u};
-  return state->GetBoundResourceView(stage, type, slot, space);
+  const auto view = state->GetBoundResourceView(stage, type, slot, space);
+  if (view.handle == 0u && device_api == reshade::api::device_api::d3d12
+      && GetSingleTrackedShaderStageIndex(stage) < TRACKED_SHADER_STAGE_COUNT && IsResourceViewDescriptorType(type)) {
+    if (const auto binding = internal::CopyBoundTableSlot(cmd_list, stage, type, slot, space)) return binding->resource_view;
+  }
+  return view;
 }
 
 [[nodiscard]] inline reshade::api::resource_view GetRenderTarget(

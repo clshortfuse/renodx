@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.27)
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tool-versions.cmake)
 
+option(RENODX_REQUIRE_EXACT_TOOL_VERSIONS "Require managed shader tool versions exactly" OFF)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -22,8 +24,9 @@ find_program(DXC_BIN dxc.exe
   ${CMAKE_WINDOWS_KITS_10_DIR}/bin/${CMAKE_SYSTEM_VERSION}/x64/
   REQUIRED)
 message("DXC_BIN: " ${DXC_BIN})
-renodx_check_minimum_tool_version(
+renodx_check_tool_version(
   "DirectX Shader Compiler" "${DXC_BIN}" "${RENODX_DXC_MIN_VERSION}"
+  "${RENODX_DXC_EXACT_VERSION}"
   "${RENODX_DXC_VERSION_REGEX}"
   --version)
 
@@ -32,8 +35,9 @@ find_program(SLANGC_BIN slangc.exe
   ${CMAKE_CURRENT_SOURCE_DIR}/bin/
   REQUIRED)
 message("SLANGC_BIN: " ${SLANGC_BIN})
-renodx_check_minimum_tool_version(
+renodx_check_tool_version(
   "Slang" "${SLANGC_BIN}" "${RENODX_SLANG_MIN_VERSION}"
+  "${RENODX_SLANG_EXACT_VERSION}"
   "${RENODX_SLANG_VERSION_REGEX}"
   -version)
 
@@ -54,6 +58,14 @@ endif()
 
 project(renodx VERSION 0.1.0 LANGUAGES CXX)
 
+option(RENODX_REPRODUCIBLE_BUILDS "Enable deterministic release/relwithdebinfo linker settings" OFF)
+if(MSVC AND RENODX_REPRODUCIBLE_BUILDS)
+  add_link_options(
+    "$<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/BREPRO>"
+    "$<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/PDBALTPATH:%_PDB%>"
+    "$<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/INCREMENTAL:NO>")
+endif()
+
 option(RENODX_BUILD_TESTS "Build D3D12 regression tests" OFF)
 if(RENODX_BUILD_TESTS)
   enable_testing()
@@ -66,6 +78,48 @@ add_executable(assemble_shader src/assemble_shader.cpp)
 target_compile_definitions(assemble_shader PRIVATE NOMINMAX)
 # Helper executable that analyzes shader #include dependencies and outputs .d files
 add_executable(analyze_shader_deps src/analyze_shader_deps.cpp)
+
+function(compute_shader_tool_fingerprint OUT_VARIABLE COMPILER)
+  file(SHA256 "${COMPILER}" FINGERPRINT_MATERIAL)
+  cmake_path(GET COMPILER PARENT_PATH COMPILER_DIRECTORY)
+  foreach(SIDECAR_NAME IN LISTS ARGN)
+    set(SIDECAR_PATH "${COMPILER_DIRECTORY}/${SIDECAR_NAME}")
+    if(EXISTS "${SIDECAR_PATH}")
+      file(SHA256 "${SIDECAR_PATH}" SIDECAR_HASH)
+      string(APPEND FINGERPRINT_MATERIAL ":${SIDECAR_NAME}:${SIDECAR_HASH}")
+    endif()
+  endforeach()
+  string(SHA256 TOOL_FINGERPRINT "${FINGERPRINT_MATERIAL}")
+  set(${OUT_VARIABLE} "${TOOL_FINGERPRINT}" PARENT_SCOPE)
+endfunction()
+
+compute_shader_tool_fingerprint(FXC_FINGERPRINT "${FXC_BIN}")
+compute_shader_tool_fingerprint(DXC_FINGERPRINT "${DXC_BIN}" dxcompiler.dll dxil.dll)
+
+function(add_cached_shader_command)
+  cmake_parse_arguments(SHADER "" "OUTPUT;INPUT;DEPFILE;COMPILER;TOOL_FINGERPRINT" "ARGS" ${ARGN})
+  set(DEPENDENCY_MANIFEST "${SHADER_DEPFILE}.inputs")
+  add_custom_command(
+    OUTPUT "${SHADER_OUTPUT}"
+    BYPRODUCTS "${DEPENDENCY_MANIFEST}"
+    COMMAND $<TARGET_FILE:analyze_shader_deps>
+      "${SHADER_INPUT}" "${SHADER_OUTPUT}" "${SHADER_DEPFILE}" "${DEPENDENCY_MANIFEST}"
+    COMMAND ${CMAKE_COMMAND}
+      "-DINPUT=${SHADER_INPUT}"
+      "-DOUTPUT=${SHADER_OUTPUT}"
+      "-DDEPENDENCY_MANIFEST=${DEPENDENCY_MANIFEST}"
+      "-DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+      "-DTOOL_FINGERPRINT=${SHADER_TOOL_FINGERPRINT}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/shader-cache.cmake"
+      -- "${SHADER_COMPILER}" ${SHADER_ARGS}
+    DEPENDS
+      "${SHADER_INPUT}"
+      "${SHADER_COMPILER}"
+      analyze_shader_deps
+      "${CMAKE_CURRENT_SOURCE_DIR}/cmake/shader-cache.cmake"
+    DEPFILE "${SHADER_DEPFILE}"
+    VERBATIM)
+endfunction()
 add_executable(decomp ./src/decompiler/cli.cpp)
 add_executable(mcp_bridge src/apps/mcp_bridge/main.cpp)
 
@@ -137,8 +191,19 @@ END
 
 endfunction()
 
+function(exclude_hidden_paths LIST_VARIABLE)
+  set(FILTERED_PATHS ${${LIST_VARIABLE}})
+  list(FILTER FILTERED_PATHS EXCLUDE REGEX "(^|[/\\\\])\\.[^/\\\\]+([/\\\\]|$)")
+  set(${LIST_VARIABLE} ${FILTERED_PATHS} PARENT_SCOPE)
+endfunction()
+
 function(build_shader_target ADDON ADDON_PATH)
-  set(EMBED_FOLDER ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/embed)
+  cmake_parse_arguments(BUILD_SHADER "" "EMBED_RELATIVE_DIR" "" ${ARGN})
+  if(NOT BUILD_SHADER_EMBED_RELATIVE_DIR)
+    set(BUILD_SHADER_EMBED_RELATIVE_DIR embed)
+  endif()
+  set(EMBED_FOLDER ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/${BUILD_SHADER_EMBED_RELATIVE_DIR})
+  file(MAKE_DIRECTORY ${EMBED_FOLDER})
   unset(SHADER_BINARIES)
   macro(add_stage_spirv_shader OUTPUT_STEM)
     list(FIND SHADER_BINARIES ${EMBED_FOLDER}/${OUTPUT_STEM}.spv SHADER_BINARY_INDEX)
@@ -166,6 +231,8 @@ function(build_shader_target ADDON ADDON_PATH)
     list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${OUTPUT_STEM}.cso)
   endmacro()
   file(GLOB_RECURSE SHADER_HLSL_SOURCES CONFIGURE_DEPENDS ${ADDON_PATH}/*.hlsl)
+  exclude_hidden_paths(SHADER_HLSL_SOURCES)
+  list(REMOVE_DUPLICATES SHADER_HLSL_SOURCES)
   foreach(FILE ${SHADER_HLSL_SOURCES})
     cmake_path(GET FILE FILENAME FILENAME)
     cmake_path(GET FILE PARENT_PATH TARGET_PATH)
@@ -204,23 +271,23 @@ function(build_shader_target ADDON ADDON_PATH)
 
         if(SHADER_HASH)
           set(DEPFILE_DX11 ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_HASH}_dx11.d)
-          add_custom_command(
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_HASH}_dx11.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_HASH}_dx11.cso ${DEPFILE_DX11}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET_TYPE}_5_0 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}_dx11.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE_DX11}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${FXC_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET_TYPE}_5_0 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}_dx11.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_HASH}_dx11.cso)
         else()
           set(DEPFILE_DX11 ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_NAME}_dx11.d)
-          add_custom_command(
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_NAME}_dx11.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_NAME}_dx11.cso ${DEPFILE_DX11}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET_TYPE}_5_0 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}_dx11.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE_DX11}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${FXC_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET_TYPE}_5_0 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}_dx11.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_NAME}_dx11.cso)
         endif()
 
@@ -234,23 +301,23 @@ function(build_shader_target ADDON ADDON_PATH)
 
         if(SHADER_HASH)
           set(DEPFILE_DX12 ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_HASH}_dx12.d)
-          add_custom_command(
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_HASH}_dx12.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_HASH}_dx12.cso ${DEPFILE_DX12}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET_TYPE}_5_1 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}_dx12.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE_DX12}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${FXC_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET_TYPE}_5_1 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}_dx12.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_HASH}_dx12.cso)
         else()
           set(DEPFILE_DX12 ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_NAME}_dx12.d)
-          add_custom_command(
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_NAME}_dx12.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_NAME}_dx12.cso ${DEPFILE_DX12}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET_TYPE}_5_1 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}_dx12.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE_DX12}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${FXC_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET_TYPE}_5_1 ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}_dx12.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_NAME}_dx12.cso)
         endif()
 
@@ -284,23 +351,33 @@ function(build_shader_target ADDON ADDON_PATH)
         if(SHADER_HASH)
           # message("Registering: " ${FILE} " => " ${EMBED_FOLDER}/${SHADER_HASH}.cso)
           set(DEPFILE ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_HASH}.d)
-          add_custom_command(
+          if(SHADER_TARGET_MAJOR GREATER_EQUAL "6")
+            set(SHADER_TOOL_FINGERPRINT ${DXC_FINGERPRINT})
+          else()
+            set(SHADER_TOOL_FINGERPRINT ${FXC_FINGERPRINT})
+          endif()
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_HASH}.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_HASH}.cso ${DEPFILE}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET} ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${SHADER_TOOL_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET} ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_HASH}.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_HASH}.cso)
         else()
           set(DEPFILE ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/${SHADER_NAME}.d)
-          add_custom_command(
+          if(SHADER_TARGET_MAJOR GREATER_EQUAL "6")
+            set(SHADER_TOOL_FINGERPRINT ${DXC_FINGERPRINT})
+          else()
+            set(SHADER_TOOL_FINGERPRINT ${FXC_FINGERPRINT})
+          endif()
+          add_cached_shader_command(
             OUTPUT ${EMBED_FOLDER}/${SHADER_NAME}.cso
-            COMMAND $<TARGET_FILE:analyze_shader_deps> ${FILE} ${EMBED_FOLDER}/${SHADER_NAME}.cso ${DEPFILE}
-            COMMAND ${SHADER_COMPILER} ${FILE} -T ${SHADER_TARGET} ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}.cso
-            DEPENDS ${FILE} analyze_shader_deps
+            INPUT ${FILE}
             DEPFILE ${DEPFILE}
-          )
+            COMPILER ${SHADER_COMPILER}
+            TOOL_FINGERPRINT ${SHADER_TOOL_FINGERPRINT}
+            ARGS ${FILE} -T ${SHADER_TARGET} ${SHADER_FLAGS} /nologo /O3 /Qstrip_reflect -E main -Fo ${EMBED_FOLDER}/${SHADER_NAME}.cso)
           list(APPEND SHADER_BINARIES ${EMBED_FOLDER}/${SHADER_NAME}.cso)
         endif()
       endif()
@@ -308,6 +385,8 @@ function(build_shader_target ADDON ADDON_PATH)
   endforeach()
 
   file(GLOB_RECURSE SHADER_SLANG_SOURCES CONFIGURE_DEPENDS ${ADDON_PATH}/*.slang)
+  exclude_hidden_paths(SHADER_SLANG_SOURCES)
+  list(REMOVE_DUPLICATES SHADER_SLANG_SOURCES)
   foreach(FILE ${SHADER_SLANG_SOURCES})
     cmake_path(GET FILE FILENAME FILENAME)
     cmake_path(GET FILE PARENT_PATH TARGET_PATH)
@@ -424,6 +503,8 @@ function(build_shader_target ADDON ADDON_PATH)
   endforeach()
 
   file(GLOB_RECURSE SHADER_CSO_FILES CONFIGURE_DEPENDS ${ADDON_PATH}/*.cso)
+  exclude_hidden_paths(SHADER_CSO_FILES)
+  list(REMOVE_DUPLICATES SHADER_CSO_FILES)
   foreach(FILE ${SHADER_CSO_FILES})
     cmake_path(GET FILE FILENAME FILENAME)
     cmake_path(GET FILE PARENT_PATH TARGET_PATH)
@@ -451,6 +532,7 @@ function(build_shader_target ADDON ADDON_PATH)
   endforeach()
 
   file(GLOB_RECURSE SHADER_GLSL_FILES CONFIGURE_DEPENDS ${ADDON_PATH}/*.glsl)
+  exclude_hidden_paths(SHADER_GLSL_FILES)
   unset(GLSL_OUTPUT_STEMS)
   foreach(FILE ${SHADER_GLSL_FILES})
     cmake_path(GET FILE FILENAME FILENAME)
@@ -512,8 +594,9 @@ function(build_shader_target ADDON ADDON_PATH)
         $ENV{VULKAN_SDK}/Bin
         REQUIRED)
       message("GLSLANG_BIN: " ${GLSLANG_BIN})
-      renodx_check_minimum_tool_version(
+      renodx_check_tool_version(
         "glslang" "${GLSLANG_BIN}" "${RENODX_GLSLANG_MIN_VERSION}"
+        "${RENODX_GLSLANG_EXACT_VERSION}"
         "${RENODX_GLSLANG_VERSION_REGEX}"
         --version)
     endif()
@@ -541,7 +624,60 @@ function(build_shader_target ADDON ADDON_PATH)
     endif()
   endforeach()
 
+  # SPIR-V assembly sources
+  file(GLOB_RECURSE SHADER_SPVASM_SOURCES CONFIGURE_DEPENDS "${ADDON_PATH}/*.spvasm")
+  exclude_hidden_paths(SHADER_SPVASM_SOURCES)
+  set(SHADER_SPVASM_OUTPUTS "")
+  if(SHADER_SPVASM_SOURCES)
+    set(RENODX_SPIRV_TARGET_ENV "vulkan1.3" CACHE STRING
+      "SPIRV-Tools target environment for textual SPIR-V assembly and validation")
+    set(RENODX_SPIRV_VALIDATOR_FLAGS "--uniform-buffer-standard-layout" CACHE STRING
+      "Additional spirv-val flags for Vulkan features enabled by the target application")
+    find_program(SPIRV_AS_BIN NAMES spirv-as.exe spirv-as
+      HINTS "${CMAKE_SOURCE_DIR}/bin" "$ENV{VULKAN_SDK}/Bin")
+    find_program(SPIRV_VAL_BIN NAMES spirv-val.exe spirv-val
+      HINTS "${CMAKE_SOURCE_DIR}/bin" "$ENV{VULKAN_SDK}/Bin")
+    if(NOT SPIRV_AS_BIN OR NOT SPIRV_VAL_BIN)
+      message(FATAL_ERROR
+        "SPIR-V assembly requires spirv-as and spirv-val from SPIRV-Tools. Run scripts/setup-dev-env.ps1 -Update -Tools spirv-tools, or set SPIRV_AS_BIN and SPIRV_VAL_BIN.")
+    endif()
+    foreach(SPIRV_TOOL IN ITEMS SPIRV_AS_BIN SPIRV_VAL_BIN)
+      renodx_check_tool_version(
+        "SPIRV-Tools" "${${SPIRV_TOOL}}" "${RENODX_SPIRV_TOOLS_MIN_VERSION}"
+        "${RENODX_SPIRV_TOOLS_EXACT_VERSION}" "${RENODX_SPIRV_TOOLS_VERSION_REGEX}"
+        --version)
+    endforeach()
+  endif()
+  foreach(FILE IN LISTS SHADER_SPVASM_SOURCES)
+    cmake_path(GET FILE FILENAME FILENAME)
+    string(REGEX MATCH "^(.+)\\.(frag|vert|comp)\\.spvasm$" _ "${FILENAME}")
+    set(SPVASM_OUTPUT_STEM "${CMAKE_MATCH_1}")
+    if(NOT SPVASM_OUTPUT_STEM)
+      message(FATAL_ERROR "Invalid SPIR-V assembly filename: ${FILE}; expected name.frag.spvasm, name.vert.spvasm, or name.comp.spvasm")
+    endif()
+    string(REGEX MATCH "0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$" SPVASM_HASH "${SPVASM_OUTPUT_STEM}")
+    if(SPVASM_HASH)
+      set(SPVASM_OUTPUT_STEM "${SPVASM_HASH}")
+    endif()
+    set(SPVASM_OUTPUT "${EMBED_FOLDER}/${SPVASM_OUTPUT_STEM}.spv")
+    if(SPVASM_OUTPUT IN_LIST SHADER_BINARIES)
+      message(FATAL_ERROR "Duplicate shader output for ${FILE}: ${SPVASM_OUTPUT}")
+    endif()
+    add_custom_command(
+      OUTPUT "${SPVASM_OUTPUT}"
+      COMMAND "${SPIRV_AS_BIN}" --preserve-numeric-ids --target-env "${RENODX_SPIRV_TARGET_ENV}"
+        "${FILE}" -o "${SPVASM_OUTPUT}.unvalidated"
+      COMMAND "${SPIRV_VAL_BIN}" --target-env "${RENODX_SPIRV_TARGET_ENV}"
+        ${RENODX_SPIRV_VALIDATOR_FLAGS} "${SPVASM_OUTPUT}.unvalidated"
+      COMMAND "${CMAKE_COMMAND}" -E rename "${SPVASM_OUTPUT}.unvalidated" "${SPVASM_OUTPUT}"
+      DEPENDS "${FILE}" "${SPIRV_AS_BIN}" "${SPIRV_VAL_BIN}"
+      VERBATIM)
+    list(APPEND SHADER_BINARIES "${SPVASM_OUTPUT}")
+    list(APPEND SHADER_SPVASM_OUTPUTS "${SPVASM_OUTPUT}")
+  endforeach()
+
   file(GLOB_RECURSE SHADER_SPV_FILES CONFIGURE_DEPENDS ${ADDON_PATH}/*.spv)
+  exclude_hidden_paths(SHADER_SPV_FILES)
   foreach(FILE ${SHADER_SPV_FILES})
     cmake_path(GET FILE FILENAME FILENAME)
     cmake_path(GET FILE PARENT_PATH TARGET_PATH)
@@ -566,6 +702,9 @@ function(build_shader_target ADDON ADDON_PATH)
     endif()
 
     list(FIND SHADER_BINARIES ${EMBED_FOLDER}/${SPV_OUTPUT_STEM}.spv SHADER_BINARY_INDEX)
+    if("${EMBED_FOLDER}/${SPV_OUTPUT_STEM}.spv" IN_LIST SHADER_SPVASM_OUTPUTS)
+      message(FATAL_ERROR "Precompiled shader conflicts with SPIR-V assembly source: ${FILE}")
+    endif()
     if(NOT SHADER_BINARY_INDEX EQUAL -1)
       continue()
     endif()
@@ -581,6 +720,8 @@ function(build_shader_target ADDON ADDON_PATH)
   list(REMOVE_DUPLICATES SHADER_BINARIES)
 
   set(SHADERS_H_OUTPUT "#pragma once\n")
+  set(ANY_VERSION_SHADERS_LENGTH 0)
+  set(DX11_DX12_INTERSECT_LENGTH 0)
   list(LENGTH SHADER_BINARIES SHADER_BINARIES_LENGTH)
   if(SHADER_BINARIES_LENGTH GREATER 0)
 
@@ -666,6 +807,10 @@ function(build_shader_target ADDON ADDON_PATH)
   endif()
 
 
+  if(ANY_VERSION_SHADERS_LENGTH EQUAL 0 AND DX11_DX12_INTERSECT_LENGTH EQUAL 0)
+    string(APPEND SHADERS_H_OUTPUT "#define __ALL_CUSTOM_SHADERS\n")
+  endif()
+
   set(SHADERS_H_FILE ${EMBED_FOLDER}/shaders.h)
   file(GENERATE OUTPUT ${SHADERS_H_FILE} CONTENT "${SHADERS_H_OUTPUT}")
 
@@ -735,7 +880,23 @@ block(SCOPE_FOR VARIABLES)
 endblock()
 
 
+add_library(renodx-nvngx-host INTERFACE)
+target_link_libraries(renodx-nvngx-host INTERFACE
+  "${CMAKE_CURRENT_SOURCE_DIR}/external/DLSS/lib/Windows_x86_64/x64/nvsdk_ngx_s$<$<CONFIG:Debug>:_dbg>.lib")
+
 file(GLOB ADDON_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/**/**/addon.cpp)
+file(GLOB GAME_CMAKE_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/games/*/CMakeLists.txt")
+build_shader_target(renodx-mod-streamline ${CMAKE_CURRENT_SOURCE_DIR}/src/mods/streamline EMBED_RELATIVE_DIR renodx/mods/streamline/embed)
+find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+string(REPLACE ";" "\n" ADDON_ENTRY_POINTS "${ADDON_FILES}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/addon-entry-points.txt" "${ADDON_ENTRY_POINTS}")
+set(STREAMLINE_SCANNER "${CMAKE_CURRENT_SOURCE_DIR}/cmake/find-streamline-consumers.py")
+set(STREAMLINE_SCAN_INPUTS "${CMAKE_CURRENT_BINARY_DIR}/streamline-scan-inputs.txt")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${STREAMLINE_SCANNER}" "${CMAKE_CURRENT_SOURCE_DIR}" "${STREAMLINE_SCAN_INPUTS}"
+  INPUT_FILE "${CMAKE_CURRENT_BINARY_DIR}/addon-entry-points.txt"
+  OUTPUT_VARIABLE STREAMLINE_CONSUMERS OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${STREAMLINE_SCAN_INPUTS}" STREAMLINE_HEADERS)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${STREAMLINE_SCANNER}" ${STREAMLINE_HEADERS})
 set(SKIPPED_ADDON_TARGETS "")
 foreach(FILE ${ADDON_FILES})
   cmake_path(GET FILE PARENT_PATH ADDON_PATH)
@@ -769,16 +930,21 @@ foreach(FILE ${ADDON_FILES})
       continue()
     endif()
   endif()
-  add_compile_options(/bigobj)
-  add_compile_definitions(NOMINMAX)
   add_library(${ADDON} MODULE ${FILE})
   if(ADDON STREQUAL "doom2016")
     target_include_directories(doom2016 SYSTEM PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/external/DLSS/NVIDIAImageScaling/samples/third_party/glfw/deps")
   endif()
+  if("${ADDON_PATH}/CMakeLists.txt" IN_LIST GAME_CMAKE_FILES)
+    add_subdirectory("${ADDON_PATH}" "games/${ADDON}")
+  endif()
   build_shader_target(${ADDON} ${ADDON_PATH})
   generate_resource_rc(${ADDON})
   add_dependencies(${ADDON} ${ADDON}-shaders)
+  if(FILE IN_LIST STREAMLINE_CONSUMERS)
+    add_dependencies(${ADDON} renodx-mod-streamline-shaders)
+    target_include_directories(${ADDON} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/renodx-mod-streamline.include)
+  endif()
   add_dependencies(${ADDON} detours)
   target_link_libraries(${ADDON} PRIVATE detours minhook)
   target_include_directories(${ADDON} SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/external/Detours/include)
@@ -790,6 +956,8 @@ foreach(FILE ${ADDON_FILES})
   target_include_directories(${ADDON} SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/external/DLSS/include)
   target_include_directories(${ADDON} SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/external/reshade)
   target_include_directories(${ADDON} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include)
+  target_compile_options(${ADDON} PRIVATE /bigobj)
+  target_compile_definitions(${ADDON} PRIVATE NOMINMAX)
   #target_compile_definitions(${ADDON} PRIVATE _UNICODE)
   set_target_properties(${ADDON}
     PROPERTIES

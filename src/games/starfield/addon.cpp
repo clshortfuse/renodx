@@ -1270,7 +1270,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       } else if (renodx::utils::settings::FindSetting("FrameGenSupport")->GetValue() == 2.f) {
         ConfigureDlssHookPaths();
         DetectDlssFrameGenLoadMode(h_module);
-        renodx::utils::streamline::v2::override_dlssg_set_options = &OverrideDlssgOptions;
+        renodx::utils::dlss::streamline::v2::override_dlssg_set_options = &OverrideDlssgOptions;
         renodx::utils::dlss_hook::Use(DLL_PROCESS_ATTACH);
 
         dlss_hooks_attached = true;
@@ -1284,6 +1284,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           .new_format = reshade::api::format::r16g16b16a16_typeless,
           .use_resource_view_cloning = true,
           .aspect_ratio = renodx::utils::resource::ResourceUpgradeInfo::BACK_BUFFER,
+          // Starfield rounds the tonemap target to 3840x2120 for a 3840x2122 window.
+          .aspect_ratio_tolerance = 0.002f,
           .usage_include = reshade::api::resource_usage::render_target,
           // .usage_exclude = reshade::api::resource_usage::unordered_access,
           .name = "Starfield RGBA8 Resource Pool and Render",
@@ -1318,7 +1320,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
       if (dlss_hooks_attached) {
-        renodx::utils::streamline::v2::override_dlssg_set_options = nullptr;
         renodx::utils::dlss_hook::Use(DLL_PROCESS_DETACH);
         dlss_hooks_attached = false;
       }

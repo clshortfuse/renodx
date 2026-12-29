@@ -7,6 +7,14 @@
   ],
   "status": "stable",
   "deploy": {
-    "steam_appid": 208650
+    "game_exe": "BatmanAK.exe",
+    "process_name": "BatmanAK.exe",
+    "api": "d3d11",
+    "steam_appid": 208650,
+    "architecture": [
+      "x64"
+    ],
+    "platform": "steam",
+    "reshade_preferred_name": "dxgi.dll"
   }
 }

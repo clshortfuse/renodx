@@ -16,6 +16,10 @@ The design is intentionally split into layers:
 
 ## Architecture
 
+The stdio bridge forwards one backend request at a time. While a tool call or tool listing is pending, overlapping requests receive JSON-RPC error `-32001` (`Backend is busy`); `ping` remains available. A matching `notifications/cancelled` drops the pending response and closes the backend connection. This stops the bridge waiting, but does not guarantee that the backend undid an operation. Closing stdin shuts down the bridge; keep stdin open until you receive any reply you need.
+
+To verify cancellation without a game or GPU, run the [serial bridge regression](../../../../test/mcp_bridge/serial.ps1) from the repository root: `pwsh -File test\mcp_bridge\serial.ps1 -Bridge build\Debug\renodx-mcp-bridge.exe`. It uses an isolated Windows named pipe and a backend that intentionally never replies to the tool call.
+
 ```mermaid
 flowchart LR
     Client["MCP Client"]
@@ -81,6 +85,7 @@ This keeps tool definitions readable without building large raw JSON blobs by ha
 | [`resource_analysis.hpp`](/C:/Mods/renodx/src/addons/devkit/mcp/resource_analysis.hpp) | Resource readback, preview, EXR/PNG dump, and hash-named dump handlers. |
 | [`resource_clone.hpp`](/C:/Mods/renodx/src/addons/devkit/mcp/resource_clone.hpp) | Clone hotswap toggle tool handler. |
 | [`texture_replace.hpp`](/C:/Mods/renodx/src/addons/devkit/mcp/texture_replace.hpp) | Texture replacement rule, observation, dump, and enable-state tool handlers. |
+| [`virtual_input.hpp`](/C:/Mods/renodx/src/addons/devkit/mcp/virtual_input.hpp) | Focus-free in-process virtual keyboard, Raw Input mouse, XInput gamepad, and scoped focus-spoof tool handlers (`devkit_send_input`, `devkit_clear_input`). |
 
 ## Runtime Flow
 
@@ -109,6 +114,7 @@ sequenceDiagram
 - `renodx_list_connections` includes `bridgeInfo` so MCP clients can inspect the active bridge version/build.
 - `devkit_status` includes `serverInfo` so MCP clients can inspect the connected devkit backend version/build.
 - Snapshot-backed inspection tools stay empty until a frame snapshot is queued and captured with `devkit_queue_snapshot`.
+- `snapshotGeneration` is per device. It starts at zero and advances when capture starts and replaces the previous draw list, not when capture is queued, finishes, or the UI rebuilds rows.
 - `devkit_set_tools_path` should usually point at the repo `bin` directory for the DirectX and Vulkan shader tools, especially when a game ships conflicting binaries.
 - Default devkit content folders live under `renodx-dev/`:
   `live/`, `dump/`, and `boot/`.
@@ -116,6 +122,8 @@ sequenceDiagram
 - Boot texture replacement is create-time only; it does not scan `live/` for runtime hotswap replacements.
 - Use `devkit_dump_texture_replace_observation` with `outputPath` set to the `boot/` directory to create the canonical replacement filename, edit that PNG, then reload with `devkit_reload_texture_replace_boot_cache` or restart the game.
 - Use resource clone tools for immediate live hotswap comparison.
+- `devkit_search_shaders` searches tracked shader disassembly for a case-insensitive literal match. It accepts an optional shader stage and result limit, and reports shaders whose disassembly was unavailable.
+- `devkit_send_input` lazily installs in-process `user32.dll` Raw Input / key-state / focus-spoof hooks and XInput detours (preferring the `System32` copy when a proxy DLL is loaded) without calling OS-global `SendInput` or stealing foreground focus. Holds release automatically on timeout, request cancellation, client disconnect, `devkit_clear_input`, or addon detach. Pass a `sequence` array of up to 64 steps (sharing top-level defaults such as `delivery`, `holdMs`, `holdFrames`, `waitAfterMs`, `waitAfterFrames`, `gamepadUserIndex`, `gamepadKeepConnected`, `spoofFocus`, and `steps`) to execute multi-step input scripts in one call; all steps are pre-validated before execution. Frame-counted holds/waits (`holdFrames`, `waitAfterFrames`) track `OnPresent` count (`telemetry.presentCount`), `clear: true` steps call `ClearAll()`, and `timeoutMs` (default `60000`, max `120000`) bounds total call duration.
 - Shader decompilation is best-effort. Disassembly is generally available first. DXBC SM4/5 decompilation uses `cmd_Decompiler.exe` from the configured tools path; DXIL SM6 decompilation uses the internal DXC decompiler path.
 
 ## Why `ToolContext` Exists
@@ -160,6 +168,18 @@ Keep the split consistent:
 
 ## Draw Search via `devkit_list_draws`
 
+Draw summaries include `commandListDrawIndex` (the tracked index within the recording) and `submissionOrder` (zero when no submission was observed). These are capture metadata, not GPU completion timestamps.
+
+`commandListHandle` identifies the ReShade command list that recorded the row. `commandQueueHandle` identifies the queue where DevKit first observed its submission. Unavailable handles are `null`; neither handle identifies a native API object or a unique recording across resets.
+
+`commandListRecordingId` identifies one tracked recording during this DevKit session. Rows recorded on the same list share an ID until the list is reset. Zero means no tracked recording was available. Resource-history metadata carries the same ID; it does not indicate submission or GPU execution order.
+
+`recordSequence` is the one-based order in which DevKit appended rows to this snapshot, before sorting by submission. Use it to reconstruct capture order across command lists, including unsubmitted recordings. It is not GPU execution order or a cross-snapshot identifier.
+
+Depth/stencil clears recorded during a snapshot appear as `ClearDepthStencil` rows in `devkit_list_draws` and `devkit_get_draw`. The `depthStencil` field identifies the view; `depthClear` gives the cleared aspects (an absent aspect is `null`) and any rectangles exposed by ReShade. Vulkan rows set `rangeKnown` to `false` because the event does not expose the exact cleared range.
+
+Draws with a tracked depth/stencil view also report `depthStencil` and `depthState`. Unavailable depth-test, write-enable, and comparison values are `null`.
+
 `devkit_list_draws` now supports optional filtering so MCP clients can narrow large snapshots before paging.
 
 Supported filter fields:
@@ -197,3 +217,11 @@ Response additions:
 - `bridgeInfo` contains `name`, `title`, `version`, and when available `sourceDateEpoch` and `buildTimestampUtc`.
 - `serverInfo` contains the same fields for the connected devkit backend.
 - Agents can compare `version` and optionally `sourceDateEpoch` or `buildTimestampUtc` to detect an older bridge or backend.
+
+## Snapshot graph
+
+`devkit_get_snapshot_graph` returns Mermaid source for recorded draws, shaders and resource bindings. Set `includeUnusedBindings` to keep bindings not referenced by a reflected shader, or `includeReadOnlyResources` to include shader reads of resources with no recorded output binding. Edges describe captured bindings and clear/copy commands, not proof of execution or per-pixel access.
+
+`devkit_get_resource_history` lists the captured bindings, clears and copies for a resource handle in snapshot order. It supports `offset` and `limit` and returns draw indexes for `devkit_get_draw`. Access labels reflect the recorded operation or binding, not proven per-pixel access.
+
+Each event's metadata includes the same `commandListHandle` and `commandQueueHandle` as its draw. An unavailable handle is `null`; in particular, an unsubmitted recording has no submitting queue.

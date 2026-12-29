@@ -73,6 +73,7 @@ struct Tool {
   std::string description;
   InputSchema input_schema = {};
   ToolAnnotations annotations = {};
+  bool deferred_response = false;
   std::function<ToolResult(const json& arguments)> handler;
 };
 

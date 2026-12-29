@@ -1,0 +1,18 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "hellokittyislandadventure",
+  "title": "Hello Kitty Island Adventure",
+  "status": "experimental",
+  "summary": "SDR and HDR10 output with optional PsychoV-35. Experimental DLAA and frame generation require a locally generated character motion bundle.",
+  "tags": [
+    "graphics",
+    "hdr",
+    "tone-mapping"
+  ],
+  "deploy": {
+    "game_exe": "Hello Kitty.exe",
+    "api": "d3d11",
+    "architecture": ["x64"],
+    "steam_appid": 2495100
+  }
+}

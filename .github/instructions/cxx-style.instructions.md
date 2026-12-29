@@ -4,9 +4,9 @@ applyTo: "src/**/*.{cpp,hpp,h,cc,cxx}"
 
 # RenoDX C++ style guide
 
-Before planning, reviewing, creating, or editing any matching RenoDX C++ file,
-read `docs/CXX_STYLE.md` in full and follow it. Do not rely on a summary, prior
-knowledge, or the fact that another instruction merely references the guide.
+Scope: excludes `src/games/**` (use game-local guidance and domain review there).
 
-The guide applies to RenoDX-authored C++ under `src/`. Vendored code under
-`external/` follows its upstream project.
+Before planning, reviewing, creating, or editing matching RenoDX C++ files,
+read `docs/CXX_STYLE.md` in full and apply its review evidence gate (including
+the P0 structural/function-inventory gate) via `.agents/skills/review-code/SKILL.md`.
+Vendored code under `external/` follows its upstream project.

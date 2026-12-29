@@ -13,21 +13,47 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../templates/hdr10_output.hpp"
 #include "../../utils/date.hpp"
 #include "../../utils/settings.hpp"
+#include "../../mods/dlss_settings.hpp"
+#include "./dlss/runtime.hpp"
 #include "./shared.h"
 
 namespace {
 
+namespace output = renodx::templates::hdr10_output;
+
 ShaderInjectData shader_injection;
 
 thread_local uint64_t g_current_uav0 = 0;
+thread_local reshade::api::resource tonemap_clone = {};
 
 bool OnToneMapDraw(reshade::api::command_list* cmd_list) {
   reshade::api::resource_view current_uav0 = {g_current_uav0};
-  if (!renodx::mods::swapchain::ActivateCloneHotSwap(cmd_list->get_device(), current_uav0)) return true;
-  renodx::mods::swapchain::FlushDescriptors(cmd_list);  // Not implemented yet, will fix next draw
+  if (renodx::mods::swapchain::ActivateCloneHotSwap(cmd_list->get_device(), current_uav0)) {
+    renodx::mods::swapchain::FlushDescriptors(cmd_list);
+  }
+  tonemap_clone = {};
+  if (batmanak::dlss::frame_generation::IsActive() && batmanak::dlss::frame_generation::IsRequested()) {
+    renodx::utils::resource::GetLiveResourceViewInfo(current_uav0, [](const auto& info) {
+      if (info.clone_enabled) tonemap_clone = info.clone_resource;
+    });
+  }
   return true;
+}
+
+renodx::mods::shader::CustomShader CreateTonemapShader(uint32_t hash, std::span<const uint8_t> code) {
+  auto shader = renodx::mods::shader::CreateCallbackShader(hash, code, &OnToneMapDraw);
+  shader.on_drawn = [](reshade::api::command_list* list) {
+    const auto source = std::exchange(tonemap_clone, {});
+    if (source.handle != 0) batmanak::dlss::frame_generation::CaptureHudlessColor(list, source, batmanak::dlss::g_present_count,
+        renodx::mods::streamline::MakeHudlessConstants(shader_injection, {
+            .gamma_correction = shader_injection.gamma_correction,
+            .swap_chain_clamp_color_space = renodx::mods::streamline::COLOR_SPACE_BT2020,
+        }));
+  };
+  return shader;
 }
 
 #define UpgradeRTVReplaceShader(value)                                                                         \
@@ -52,9 +78,19 @@ bool OnToneMapDraw(reshade::api::command_list* cmd_list) {
   }
 
 renodx::mods::shader::CustomShaders custom_shaders = {
+    {0x44283FF8, renodx::mods::shader::CreateCallbackShader(0x44283FF8, {}, &batmanak::dlss::CaptureExposure)},
+    {0xB2A276FD, renodx::mods::shader::CreateCallbackShader(0xB2A276FD, {}, &batmanak::dlss::EvaluateBoundary)},
+    {batmanak::dlss::MOTION_CAPTURE_SHADER, renodx::mods::shader::CreateCallbackShader(
+        batmanak::dlss::MOTION_CAPTURE_SHADER, {}, &batmanak::dlss::CaptureMotion)},
     CustomShaderEntryCallback(0x2C2D0899, [](reshade::api::command_list* cmd_list) {
       shader_injection.custom_has_drawn_menu = 1.f;
-      return &renodx::utils::swapchain::HasBackBufferRenderTarget;
+      if (batmanak::dlss::g_native_swapchain == nullptr && cmd_list->get_device() == batmanak::dlss::g_device) {
+        const auto targets = renodx::utils::swapchain::GetRenderTargets(cmd_list);
+        if (!targets.empty() && targets.front().handle != 0u) {
+          batmanak::dlss::g_native_ui_target = cmd_list->get_device()->get_resource_from_view(targets.front());
+        }
+      }
+      return true;
     }),
     CustomSwapchainShader(0x5DAD9473),                      // ui
                                                             // CustomSwapchainShader(0x311E0BDA),  // ui
@@ -78,10 +114,10 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomSwapchainShader(0xCD1E0E4C),                      // unknown video
                                                             // CustomSwapchainShader(0xDB45CCFE),  // unknown
     CustomSwapchainShader(0x12200F17),                      // video
-    CustomShaderEntryCallback(0xB6B56605, &OnToneMapDraw),  // tonemap
-    CustomShaderEntryCallback(0x978BFB09, &OnToneMapDraw),  // tonemap + motionblur
-    CustomShaderEntryCallback(0xF01CCC7E, &OnToneMapDraw),  // tonemap + fx
-    CustomShaderEntryCallback(0x3A4E0B90, &OnToneMapDraw),  // tonemap + fx + motionblur
+    {0xB6B56605, CreateTonemapShader(0xB6B56605, __0xB6B56605)},  // tonemap
+    {0x978BFB09, CreateTonemapShader(0x978BFB09, __0x978BFB09)},  // tonemap + motionblur
+    {0xF01CCC7E, CreateTonemapShader(0xF01CCC7E, __0xF01CCC7E)},  // tonemap + fx
+    {0x3A4E0B90, CreateTonemapShader(0x3A4E0B90, __0x3A4E0B90)},  // tonemap + fx + motionblur
     CustomShaderEntry(0xB42A7F40),                          // lens flare
 
     // LUTbuilders
@@ -104,37 +140,10 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the tone mapper type",
         .labels = {"Vanilla", "None", "ACES", "RenoDRT"},
     },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapPeakNits",
-        .binding = &shader_injection.peak_white_nits,
-        .default_value = 1000.f,
-        .label = "Peak Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of peak white in nits",
-        .min = 48.f,
-        .max = 4000.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapGameNits",
-        .binding = &shader_injection.diffuse_white_nits,
-        .default_value = 203.f,
-        .label = "Game Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of 100% white in nits",
-        .min = 48.f,
-        .max = 500.f,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapUINits",
-        .binding = &shader_injection.graphics_white_nits,
-        .default_value = 203.f,
-        .label = "UI Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the brightness of UI and HUD elements in nits",
-        .min = 48.f,
-        .max = 500.f,
-    },
+    &output::mode,
+    output::peak.get(),
+    output::game.get(),
+    output::ui.get(),
     new renodx::utils::settings::Setting{
         .key = "ToneMapGammaCorrection",
         .binding = &shader_injection.gamma_correction,
@@ -419,6 +428,8 @@ renodx::utils::settings::Settings settings = {
 
 void OnPresetOff() {
   renodx::utils::settings::UpdateSettings({
+      {"DlaaEnabled", 0.f},
+      {"DlssFrameGeneration", 0.f},
       {"ToneMapType", 0.f},
       {"ToneMapPeakNits", 203.f},
       {"ToneMapGameNits", 203.f},
@@ -444,15 +455,9 @@ void OnPresetOff() {
   });
 }
 
-bool fired_on_init_swapchain = false;
-
-void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
-  if (fired_on_init_swapchain) return;
-  fired_on_init_swapchain = true;
-  auto peak = renodx::utils::swapchain::GetPeakNits(swapchain);
-  if (peak.has_value()) {
-    settings[1]->default_value = peak.value();
-    settings[1]->can_reset = true;
+void OnInitSwapchain(reshade::api::swapchain* swapchain, bool) {
+  if (swapchain->get_device()->get_api() == reshade::api::device_api::d3d11) {
+    batmanak::projection_jitter::TryAttach();
   }
 }
 
@@ -462,16 +467,10 @@ inline void OnPushDescriptors(
     reshade::api::pipeline_layout layout,
     uint32_t layout_param,
     const reshade::api::descriptor_table_update& update) {
-  if (update.count == 0u) return;
-
-  for (uint32_t i = 0; i < update.count; i++) {
-    if (update.type != reshade::api::descriptor_type::texture_unordered_access_view) continue;
-    // Optimized: Use hardcoded Reshade DX11 psuedo-layout values
-    if (layout_param != 3) continue;          // Only UAVs
-    if ((update.binding + i) != 0) continue;  // Only for slot 0
-    g_current_uav0 = static_cast<const reshade::api::resource_view*>(update.descriptors)[i].handle;
-    return;
-  }
+  if ((stages & reshade::api::shader_stage::compute) == 0 || layout_param != 3u
+      || update.type != reshade::api::descriptor_type::texture_unordered_access_view
+      || update.count == 0u || update.binding != 0u) return;
+  g_current_uav0 = static_cast<const reshade::api::resource_view*>(update.descriptors)[0].handle;
 }
 
 }  // namespace
@@ -484,7 +483,18 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
 
+      for (auto* setting : renodx::mods::dlss::reconstruction::CreateDlaaSettings(
+               &batmanak::dlss::dlaa_setting, &batmanak::dlss::model_setting, &batmanak::dlss::requested_preset)) {
+        settings.push_back(setting);
+      }
+
       shader_injection.custom_has_drawn_menu = 0;
+      {
+        namespace fg = batmanak::dlss::frame_generation;
+        auto controls = renodx::mods::dlss::CreateFrameGenerationSettings(&fg::request, true);
+        controls.front()->on_change = &fg::OnSettingChanged;
+        settings.insert(settings.end(), controls.begin(), controls.end());
+      }
       renodx::mods::shader::trace_unmodified_shaders = true;
       renodx::mods::swapchain::force_borderless = false;
       renodx::mods::swapchain::prevent_full_screen = true;
@@ -509,25 +519,57 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       renodx::mods::swapchain::use_resource_cloning = true;
       renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
+      output::hdr_preset = output::PRESET_NONE;
+      output::detect_peak = true;
+      output::peak->can_reset = true;
+      output::peak->is_enabled = [] { return output::IsHdrEnabled() && shader_injection.tone_map_type != 0.f; };
       renodx::mods::swapchain::SetUseHDR10();
-      renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __swap_chain_proxy_vertex_shader;
-      renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __swap_chain_proxy_pixel_shader;
+      renodx::mods::swapchain::expected_constant_buffer_index = 13;
+      renodx::mods::swapchain::swap_chain_proxy_shaders = {
+          {reshade::api::device_api::d3d11,
+           {.vertex_shader = __swap_chain_proxy_vertex_shader_dx11,
+            .pixel_shader = __swap_chain_proxy_pixel_shader_dx11}},
+          {reshade::api::device_api::d3d12,
+           {.vertex_shader = __swap_chain_proxy_vertex_shader_dx12,
+            .pixel_shader = __swap_chain_proxy_pixel_shader_dx12}},
+      };
 
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      reshade::register_event<reshade::addon_event::present>(batmanak::dlss::OnPresent);
+      reshade::register_event<reshade::addon_event::destroy_swapchain>(batmanak::dlss::OnDestroySwapchain);
+      reshade::register_event<reshade::addon_event::destroy_device>(batmanak::dlss::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::push_descriptors>(OnPushDescriptors);
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      reshade::unregister_event<reshade::addon_event::present>(batmanak::dlss::OnPresent);
+      reshade::unregister_event<reshade::addon_event::destroy_swapchain>(batmanak::dlss::OnDestroySwapchain);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(batmanak::dlss::OnDestroyDevice);
+      batmanak::dlss::OnDestroyDevice(batmanak::dlss::g_device);
       reshade::unregister_event<reshade::addon_event::push_descriptors>(OnPushDescriptors);
-      reshade::unregister_addon(h_module);
       break;
   }
 
+  batmanak::projection_jitter::Use(fdw_reason, lpv_reserved, {
+      .is_temporal_processing_enabled = &batmanak::dlss::NeedsTemporalInputs,
+      .is_jitter_enabled = []() {
+        return batmanak::dlss::IsDlaaEnabled()
+               && batmanak::dlss::reconstructed_last_present.load(std::memory_order_relaxed);
+      },
+  });
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+  output::Use<shader_injection>(fdw_reason);
+
+  if (fdw_reason == DLL_PROCESS_ATTACH) batmanak::dlss::frame_generation::ConfigureStartup();
+  if (fdw_reason == DLL_PROCESS_DETACH) batmanak::dlss::frame_generation::Use(fdw_reason);
 
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
+  if (fdw_reason == DLL_PROCESS_ATTACH) batmanak::dlss::frame_generation::Use(fdw_reason);
 
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
+  if (fdw_reason == DLL_PROCESS_DETACH) {
+    reshade::unregister_addon(h_module);
+  }
   return TRUE;
 }

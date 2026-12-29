@@ -23,6 +23,10 @@
 #include "../../utils/shader.hpp"
 #include "../../utils/swapchain.hpp"
 #include "./shared.h"
+#ifdef _WIN64
+#include "./dlss/reconstruction.hpp"
+namespace dlaa = ff7remake::reconstruction;
+#endif
 
 namespace {
 
@@ -31,7 +35,12 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomDirectXShaders(0x4D6F937E),
     CustomDirectXShaders(0xD950DA01),
     CustomDirectXShaders(0xE87D13A1),
-    {0xF68D39B5, {}}  // SDR
+#ifdef _WIN64
+    {0x37CC1C0E, {.crc32 = 0x37CC1C0E, .on_draw = [](auto* list) { return dlaa::CaptureJitter(list, 0); }}},
+    {0xBE8F73B4, {.crc32 = 0xBE8F73B4, .on_draw = [](auto* list) { return dlaa::CaptureJitter(list, 1); }}},
+    {0x4729683B, {.crc32 = 0x4729683B, .on_drawn = dlaa::AfterSceneTaa}},
+#endif
+    {0xF68D39B5, {.crc32 = 0xF68D39B5}}  // SDR
 };
 
 ShaderInjectData shader_injection;
@@ -328,6 +337,9 @@ renodx::utils::settings::Settings settings = {
 };
 
 void OnPresetOff() {
+#ifdef _WIN64
+  renodx::utils::settings::UpdateSetting("DlaaEnabled", 0.f);
+#endif
   renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
   renodx::utils::settings::UpdateSetting("ToneMapPeakNits", 1000.f);
   renodx::utils::settings::UpdateSetting("ToneMapGameNits", 250.f);
@@ -383,8 +395,37 @@ extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Final Fantasy 7 REMAKE INTEGRADE";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
+  // Process termination can stop GPU workers and unload NGX before addon detach.
+  if (fdw_reason == DLL_PROCESS_DETACH && lpv_reserved != nullptr) return TRUE;
   if (fdw_reason == DLL_PROCESS_ATTACH && !reshade::register_addon(h_module)) return FALSE;
 
+#ifdef _WIN64
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    renodx::utils::state::use_snapshot = true;
+    renodx::utils::descriptor::trace_descriptor_tables = true;
+    auto controls = renodx::mods::dlss::reconstruction::CreateDlaaSettings(&dlaa::enabled, &dlaa::model, &dlaa::preset);
+    controls.front()->parse = [](float value) {
+      const std::scoped_lock lock(dlaa::mutex);
+      if (dlaa::requested.exchange(value == 1.f) != (value == 1.f)) {
+        dlaa::jitter.reset();
+        dlaa::stable_frames = 0;
+        dlaa::scene_targets = {};
+      }
+      return value;
+    };
+    settings.insert(settings.end(), controls.begin(), controls.end());
+    reshade::register_event<reshade::addon_event::execute_command_list>(dlaa::OnExecute);
+    reshade::register_event<reshade::addon_event::destroy_command_queue>(dlaa::OnDestroyQueue);
+    reshade::register_event<reshade::addon_event::present>(dlaa::OnPresent);
+    reshade::register_event<reshade::addon_event::destroy_device>(dlaa::Destroy);
+  } else if (fdw_reason == DLL_PROCESS_DETACH) {
+    reshade::unregister_event<reshade::addon_event::execute_command_list>(dlaa::OnExecute);
+    reshade::unregister_event<reshade::addon_event::destroy_command_queue>(dlaa::OnDestroyQueue);
+    reshade::unregister_event<reshade::addon_event::present>(dlaa::OnPresent);
+    reshade::unregister_event<reshade::addon_event::destroy_device>(dlaa::Destroy);
+    dlaa::Destroy(nullptr);
+  }
+#endif
   renodx::utils::shader::Use(fdw_reason);
   renodx::utils::swapchain::Use(fdw_reason);
 
@@ -405,15 +446,19 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
-      reshade::unregister_addon(h_module);
       break;
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
-  if (renodx::utils::settings::FindSetting("ProcessingForceHDR")->GetValue() == 1.f) {
+  static bool use_swapchain = false;
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    use_swapchain = renodx::utils::settings::FindSetting("ProcessingForceHDR")->GetValue() == 1.f;
+  }
+  if (use_swapchain) {
     renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   }
+  if (fdw_reason == DLL_PROCESS_DETACH) reshade::unregister_addon(h_module);
 
   return TRUE;
 }

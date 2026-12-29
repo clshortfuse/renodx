@@ -27,6 +27,9 @@ package is downloaded and extracted when the test suite is built.
   Vulkan SPIR-V and both remain available through `__ALL_CUSTOM_SHADERS`.
 - `render_pass_behavior` verifies automatic, legacy mutable, and caller-owned
   descriptor-table paths with deterministic GPU readback.
+- `bound_table_view_d3d12` rebinds a compute descriptor table between dispatches.
+  GPU readback and the addon's `GetBoundResourceView` lookup must both report
+  texture widths 13 then 29 for `t2, space3`; the lookup in space 4 must stay empty.
 - `resource_upgrade_transfer` verifies RGBA8 and RGB10A2 upload/readback through
   cloned RGBA16F resources. Vulkan controls first verify native packed transfer
   behavior, then independently validate application-visible readback and the
@@ -40,3 +43,22 @@ package is downloaded and extracted when the test suite is built.
   Direct3D and OpenGL, the safe Vulkan descriptor-set 0 interpretation,
   explicit Vulkan descriptor sets, descriptor mapping, and pipeline-layout
   destruction.
+
+### DevKit panel: native D3D11 pixel test
+
+From the repository root in an x64 Visual Studio Developer PowerShell, with the
+usual DevKit build dependencies installed, run the standalone fixture build.
+Supply the x64 DLL from ReShade 6.8.0 **with add-on support**; the runner checks
+its SHA-256 before loading it.
+
+```powershell
+cmake -S test\devkit_panel -B build\panel-test -G Ninja -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Debug '-DRESHADE_DLL=C:\path\to\ReShade64.dll'
+cmake --build build\panel-test --target panel_host devkit
+ctest --test-dir build\panel-test -R '^devkit_panel_d3d11$' --output-on-failure
+```
+
+The test selects the diagnostic tab and activates Capture programmatically. It
+checks native readback from the SRV submitted to ImGui for depth, changed-range
+recapture, motion direction, and magnitude, then checks runtime cleanup. A
+negative control substitutes the first capture for the second and requires the
+pixel check to reject it. This tests the D3D11 rendering path, not mouse input.

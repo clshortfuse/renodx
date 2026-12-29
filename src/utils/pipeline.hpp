@@ -23,6 +23,7 @@
 #include "./cstring.hpp"
 #include "./hash.hpp"
 #include "./pipeline_layout.hpp"
+#include "./platform.hpp"
 
 namespace renodx::utils::pipeline {
 
@@ -140,9 +141,9 @@ using CallbackList = cross_addon::vector<Callback>;
 using PipelineInfoMap = cross_addon::parallel_node_hash_map<
     uint64_t,  // reshade::api::pipeline::handle
     PipelineInfo,
-    std::shared_mutex>;
+    platform::SharedMutex>;
 namespace internal {
-struct __declspec(uuid("a92dff63-bb92-4543-80aa-3948b089f964")) SharedData {
+struct __declspec(uuid("ad4b7aa0-b008-4e87-bac6-6b4c37dac5d4")) SharedData {
   PipelineInfoMap pipeline_infos;
   CallbackList<InitCallback> on_init_callbacks;
   CallbackList<BindCallback> on_bind_callbacks;

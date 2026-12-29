@@ -165,13 +165,12 @@ static bool OnUpdateBufferRegion(
 
   shared.data->buffer_range_data.modify_if(resource.handle, [&](std::pair<const uint64_t, BufferRangeData>& pair) {
     if (size == UINT64_MAX) {
-      pair.second.cache.resize(0);
-      return;
+      size = device->get_resource_desc(resource).buffer.size - offset;
     }
     if (pair.second.cache.size() < offset + size) {
       pair.second.cache.resize(offset + size, 0);
     }
-    memcpy(pair.second.cache.data() + offset, static_cast<const uint8_t*>(buffer_data) + offset, size);
+    memcpy(pair.second.cache.data() + offset, buffer_data, size);
   });
 
   return false;

@@ -20,9 +20,10 @@
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <sstream>
 #include <string>
+#include <variant>
 #include <vector>
-
 
 #include "./cstring.hpp"
 #include "./path.hpp"
@@ -371,6 +372,7 @@ inline std::vector<uint8_t> CompileShaderFromFileFXC(
     const D3D_SHADER_MACRO* defines = nullptr) {
   ID3DBlobPtr out_blob;
 
+  std::unique_lock lock(mutex_fxc_compiler);
   if (fxc_compiler_library == nullptr) {
     std::stringstream s;
     s << "CompileShaderFromFileFXC(Loading D3DCompiler_47.dll)";
@@ -398,7 +400,6 @@ inline std::vector<uint8_t> CompileShaderFromFileFXC(
   // Create a new Custom D3DInclude that supports relative imports
   auto custom_include = FxcD3DInclude(file_path);
 
-  std::unique_lock lock(mutex_fxc_compiler);
   ID3DBlobPtr error_blob;
   if (FAILED(d3d_compilefromfile(
           file_path,
@@ -423,15 +424,28 @@ inline std::vector<uint8_t> CompileShaderFromFileFXC(
           reinterpret_cast<uint8_t*>(out_blob->GetBufferPointer()) + out_blob->GetBufferSize()};
 }
 
+inline std::variant<std::shared_lock<std::shared_mutex>, std::unique_lock<std::shared_mutex>>
+LockDXCompilerShared() {
+  std::shared_lock shared(mutex_dxc_compiler);
+  if (dxc_compiler_library != nullptr) {
+    return shared;
+  }
+
+  shared.unlock();
+  std::unique_lock unique(mutex_dxc_compiler);
+  if (dxc_compiler_library == nullptr && LoadDXCompiler() == nullptr) {
+    throw std::exception("Could not load dxcompiler.dll.");
+  }
+  return unique;
+}
+
 inline std::vector<uint8_t> CompileShaderFromFileDXC(
     LPCWSTR file_path,
     LPCSTR shader_target,
     const D3D_SHADER_MACRO* defines = nullptr) {
-  std::vector<uint8_t> result;
-
+  const auto lock = LockDXCompilerShared();
   ID3DBlobPtr out_blob;
   ID3DBlobPtr error_blob;
-  std::unique_lock lock(mutex_dxc_compiler);
   if (FAILED(internal::BridgeD3DCompileFromFile(
           file_path,
           defines,
@@ -453,6 +467,7 @@ inline std::vector<uint8_t> CompileShaderFromFileDXC(
 }
 
 inline std::string DisassembleShaderFXC(std::span<uint8_t> blob) {
+  std::unique_lock lock(mutex_fxc_compiler);
   if (fxc_compiler_library == nullptr) {
     fxc_compiler_library = LoadLibraryW(L"D3DCompiler_47.dll");
   }
@@ -463,8 +478,6 @@ inline std::string DisassembleShaderFXC(std::span<uint8_t> blob) {
 
   if (d3d_disassemble == nullptr) throw std::exception("Could not to load D3DDisassemble in D3DCompiler_47.dll");
 
-  // Function may not be thread-safe
-  std::unique_lock lock(mutex_fxc_compiler);
   ID3DBlobPtr out_blob;
   if (FAILED(d3d_disassemble(
           blob.data(),
@@ -481,13 +494,13 @@ inline std::string DisassembleShaderFXC(std::span<uint8_t> blob) {
 }
 
 inline std::string DisassembleShaderDXC(std::span<uint8_t> blob) {
+  const auto lock = LockDXCompilerShared();
   IDxcLibraryPtr library;
   IDxcCompilerPtr compiler;
   IDxcBlobEncodingPtr source;
   IDxcBlobEncodingPtr disassembly_text;
   ID3DBlobPtr disassembly;
 
-  std::unique_lock lock(mutex_dxc_compiler);
   if (FAILED(internal::CreateLibrary(&library))) throw std::exception("Could not create library.");
   if (FAILED(library->CreateBlobWithEncodingFromPinned(blob.data(), blob.size(), CP_ACP, &source))) throw std::exception("Could not prepare blob.");
   if (FAILED(internal::CreateCompiler(&compiler))) throw std::exception("Could not create compiler object.");

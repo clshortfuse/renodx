@@ -11,8 +11,11 @@
 
 #include <concepts>
 #include <cstddef>
+#include <exception>
 #include <ranges>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <tuple>
 #include <type_traits>
@@ -90,8 +93,13 @@ void Install(Slot<FunctionPointer>* slot) {
     throw std::invalid_argument("invalid vtable slot function");
   }
 
-  internal::Replace(address, original, replacement);
   *slot->original = reinterpret_cast<FunctionPointer>(original);
+  try {
+    internal::Replace(address, original, replacement);
+  } catch (...) {
+    *slot->original = nullptr;
+    throw;
+  }
   slot->installed_address = address;
 }
 
@@ -118,6 +126,89 @@ void Uninstall(Slot<FunctionPointer>* slot) {
       reinterpret_cast<void*>(*slot->original));
   *slot->original = nullptr;
   slot->installed_address = nullptr;
+}
+
+struct Item {
+  void* slot = nullptr;
+  bool (*available)(void*) = nullptr;
+  bool (*installed)(void*) = nullptr;
+  void (*install)(void*) = nullptr;
+  void (*uninstall)(void*) = nullptr;
+
+  template <typename FunctionPointer>
+  Item(Slot<FunctionPointer>* value)
+      : slot(value),
+        available([](void* target) {
+          return static_cast<Slot<FunctionPointer>*>(target)->object != nullptr;
+        }),
+        installed([](void* target) {
+          return static_cast<Slot<FunctionPointer>*>(target)->installed_address != nullptr;
+        }),
+        install([](void* target) { Install(static_cast<Slot<FunctionPointer>*>(target)); }),
+        uninstall([](void* target) { Uninstall(static_cast<Slot<FunctionPointer>*>(target)); }) {
+    if (value == nullptr) throw std::invalid_argument("invalid vtable slot");
+  }
+};
+
+struct InstallResult {
+  std::size_t installed = 0u;
+  std::size_t already_installed = 0u;
+  std::size_t unavailable = 0u;
+  std::size_t failed = 0u;
+  std::string error;
+};
+
+/// Installs each available, uninstalled slot in order and summarizes per-slot outcomes.
+/// Per-slot installation errors are captured in the returned result without stopping remaining items.
+[[nodiscard]] inline InstallResult Install(std::span<const Item> items) {
+  InstallResult result;
+  for (const auto& item : items) {
+    if (item.installed(item.slot)) {
+      ++result.already_installed;
+    } else if (!item.available(item.slot)) {
+      ++result.unavailable;
+    } else {
+      try {
+        item.install(item.slot);
+        ++result.installed;
+      } catch (const std::exception& exception) {
+        ++result.failed;
+        if (result.error.empty()) {
+          result.error = exception.what();
+        } else {
+          log::e("vtable::Install(", exception.what(), ")");
+        }
+      }
+    }
+  }
+  return result;
+}
+
+/// Uninstalls all installed slots in reverse order.
+/// Continues attempting remaining slots if one fails and rethrows the first exception.
+inline void Uninstall(std::span<const Item> items) {
+  std::exception_ptr first_error;
+  for (auto item = items.rbegin(); item != items.rend(); ++item) {
+    if (!item->installed(item->slot)) continue;
+    try {
+      item->uninstall(item->slot);
+    } catch (const std::exception& exception) {
+      if (first_error == nullptr) {
+        first_error = std::current_exception();
+      } else {
+        log::e("vtable::Uninstall(", exception.what(), ")");
+      }
+    } catch (...) {
+      if (first_error == nullptr) {
+        first_error = std::current_exception();
+      } else {
+        log::e("vtable::Uninstall(unknown exception)");
+      }
+    }
+  }
+  if (first_error != nullptr) {
+    std::rethrow_exception(first_error);
+  }
 }
 
 using HookItem [[deprecated("vtable::HookItem resolves exports and installs detours; use detour::Export")]] =

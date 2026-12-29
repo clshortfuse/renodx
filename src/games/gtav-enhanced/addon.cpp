@@ -7,13 +7,19 @@
 
 #define DEBUG_LEVEL_0
 
+#include <windows.h>
+#include <optional>
+#include <string>
+#include <vector>
+
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 
 #include <embed/shaders.h>
 
 #include "../../mods/shader.hpp"
-#include "../../mods/swapchain.hpp"
+#include "../../mods/streamline.hpp"
+#include "../../mods/swapchain.hpp"  // IWYU pragma: keep
 #include "../../utils/platform.hpp"
 #include "../../utils/random.hpp"
 #include "../../utils/settings.hpp"
@@ -24,9 +30,111 @@ namespace {
 
 renodx::mods::shader::CustomShaders custom_shaders = {__ALL_CUSTOM_SHADERS};
 
+constexpr uint32_t DLSS_FG_HUDLESS_MODE_PQ_REPLACE = 0u;
+constexpr uint32_t DLSS_FG_HUDLESS_MODE_BLOCK_TAG = 1u;
+
 ShaderInjectData shader_injection;
 
 float current_settings_mode = 0;
+bool dlss_hooks_attached = false;
+float dlss_fg_hudless_mode = static_cast<float>(DLSS_FG_HUDLESS_MODE_PQ_REPLACE);
+renodx::utils::settings::Setting* output_mode_setting = nullptr;
+renodx::utils::settings::Setting* tone_map_peak_nits_setting = nullptr;
+renodx::utils::settings::Setting* tone_map_game_nits_setting = nullptr;
+renodx::utils::settings::Setting* tone_map_ui_nits_setting = nullptr;
+std::optional<reshade::api::color_space> next_color_space = std::nullopt;
+std::optional<reshade::api::color_space> current_color_space = std::nullopt;
+reshade::api::swapchain* last_swapchain = nullptr;
+
+bool IsDlssFrameGenSelected() {
+  return renodx::utils::settings::FindSetting("FrameGenSupport")->GetValue() == 1.f;
+}
+
+inline bool IsSdrOutputSelected() {
+  return output_mode_setting != nullptr && output_mode_setting->GetValue() == 0.f;
+}
+
+bool IsHDREnabled() { return !IsSdrOutputSelected(); }
+
+reshade::api::color_space GetSelectedSwapChainColorSpace() {
+  const bool is_hdr10 = renodx::mods::swapchain::target_format == reshade::api::format::r10g10b10a2_unorm;
+
+  if (IsSdrOutputSelected()) {
+    return is_hdr10
+        ? reshade::api::color_space::srgb_nonlinear
+        : reshade::api::color_space::extended_srgb_linear;
+  }
+
+  return is_hdr10
+      ? reshade::api::color_space::hdr10_st2084
+      : reshade::api::color_space::extended_srgb_linear;
+}
+
+renodx::mods::streamline::HudlessMode GetStreamlineHudlessMode() {
+  return static_cast<uint32_t>(dlss_fg_hudless_mode) == DLSS_FG_HUDLESS_MODE_BLOCK_TAG
+             ? renodx::mods::streamline::HudlessMode::BLOCK_TAG
+             : renodx::mods::streamline::HudlessMode::PQ_REPLACEMENT;
+}
+
+bool IsStreamlineHudlessActive() {
+  return IsDlssFrameGenSelected() && !IsSdrOutputSelected()
+      && renodx::mods::swapchain::target_format == reshade::api::format::r10g10b10a2_unorm;
+}
+
+renodx::mods::streamline::Constants GetStreamlineConstants() {
+  return renodx::mods::streamline::MakeHudlessConstants(
+      shader_injection,
+      {
+          .gamma_correction = shader_injection.gamma_correction,
+          .swap_chain_clamp_color_space = renodx::mods::streamline::COLOR_SPACE_BT2020,
+      });
+}
+
+void SyncSwapChainOutputPreset() {
+  auto queue_color_space = [](reshade::api::color_space color_space) {
+    if (current_color_space.has_value() && current_color_space.value() == color_space) {
+      next_color_space = std::nullopt;
+      return;
+    }
+    next_color_space = color_space;
+  };
+
+  const bool is_hdr10 = renodx::mods::swapchain::target_format == reshade::api::format::r10g10b10a2_unorm;
+  if (!IsSdrOutputSelected()) {
+    shader_injection.peak_white_nits = tone_map_peak_nits_setting->GetValue();
+    shader_injection.diffuse_white_nits = tone_map_game_nits_setting->GetValue();
+    shader_injection.graphics_white_nits = tone_map_ui_nits_setting->GetValue();
+    shader_injection.swap_chain_output_preset = is_hdr10 ? 1.f : 2.f;
+    queue_color_space(GetSelectedSwapChainColorSpace());
+    return;
+  }
+
+  shader_injection.peak_white_nits = 1.f;
+  shader_injection.diffuse_white_nits = 1.f;
+  shader_injection.graphics_white_nits = 1.f;
+  shader_injection.swap_chain_output_preset = is_hdr10 ? 0.f : 2.f;
+  queue_color_space(GetSelectedSwapChainColorSpace());
+}
+
+bool ApplySwapChainColorSpace(reshade::api::swapchain* swapchain, reshade::api::color_space color_space) {
+  bool changed = false;
+  bool synced_streamline_swapchain = false;
+  if (swapchain != nullptr) {
+    changed = renodx::utils::swapchain::ChangeColorSpace(swapchain, color_space);
+    synced_streamline_swapchain = renodx::utils::dlss::streamline::v2::SyncSwapChainColorSpace(swapchain, color_space);
+  }
+
+  if (changed || synced_streamline_swapchain) {
+    current_color_space = color_space;
+  }
+
+  return changed || synced_streamline_swapchain;
+}
+
+void QueueDlssgOptionsRestart() {
+  if (!dlss_hooks_attached) return;
+  renodx::mods::streamline::QueueDLSSGOptionsRestart();
+}
 
 renodx::utils::settings::Setting* CreateDefault50PercentSetting(const renodx::utils::settings::Setting& setting) {
   auto* new_setting = new renodx::utils::settings::Setting(setting);
@@ -59,6 +167,57 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Simple", "Intermediate", "Advanced"},
         .is_global = true,
     },
+    output_mode_setting = new renodx::utils::settings::Setting{
+        .key = "OutputMode",
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = false,
+        .label = "Output Mode",
+        .section = "Output",
+        .tooltip = "Controls the swapchain output path."
+                   "\nSDR uses 10-bit sRGB and BT.709."
+                   "\nHDR uses 10-bit PQ and BT.2020.",
+        .labels = {"SDR", "HDR"},
+        .on_change_value = [](float, float) {
+          SyncSwapChainOutputPreset();
+          QueueDlssgOptionsRestart();
+        },
+    },
+    tone_map_peak_nits_setting = new renodx::utils::settings::Setting{
+        .key = "ToneMapPeakNits",
+        .binding = &shader_injection.peak_white_nits,
+        .default_value = 1000.f,
+        .can_reset = false,
+        .label = "Peak Brightness",
+        .section = "Output",
+        .tooltip = "Sets the value of peak white in nits",
+        .min = 48.f,
+        .max = 10000.f,
+        .is_enabled = &IsHDREnabled,
+        .is_logarithmic = true,
+    },
+    tone_map_game_nits_setting = new renodx::utils::settings::Setting{
+        .key = "ToneMapGameNits",
+        .binding = &shader_injection.diffuse_white_nits,
+        .default_value = 203.f,
+        .label = "Game Brightness",
+        .section = "Output",
+        .tooltip = "Sets the value of 100% white in nits",
+        .min = 48.f,
+        .max = 500.f,
+        .is_enabled = &IsHDREnabled,
+    },
+    tone_map_ui_nits_setting = new renodx::utils::settings::Setting{
+        .key = "ToneMapUINits",
+        .binding = &shader_injection.graphics_white_nits,
+        .default_value = 203.f,
+        .label = "UI Brightness",
+        .section = "Output",
+        .tooltip = "Sets the brightness of UI and HUD elements in nits",
+        .min = 48.f,
+        .max = 500.f,
+        .is_enabled = &IsHDREnabled,
+    },
     new renodx::utils::settings::Setting{
         .key = "ToneMapType",
         .binding = &shader_injection.tone_map_type,
@@ -71,38 +230,6 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Vanilla", "RenoDRT", "PsychoV-22"},
         .parse = [](float value) { return value * 3.f; },
         .is_visible = []() { return current_settings_mode >= 1; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapPeakNits",
-        .binding = &shader_injection.peak_white_nits,
-        .default_value = 1000.f,
-        .can_reset = false,
-        .label = "Peak Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of peak white in nits",
-        .min = 48.f,
-        .max = 10000.f,
-        .is_logarithmic = true,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapGameNits",
-        .binding = &shader_injection.diffuse_white_nits,
-        .default_value = 203.f,
-        .label = "Game Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of 100% white in nits",
-        .min = 48.f,
-        .max = 500.f,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapUINits",
-        .binding = &shader_injection.graphics_white_nits,
-        .default_value = 203.f,
-        .label = "UI Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the brightness of UI and HUD elements in nits",
-        .min = 48.f,
-        .max = 500.f,
     },
     new renodx::utils::settings::Setting{
         .key = "GammaCorrection",
@@ -359,6 +486,32 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.02f; },
     },
     new renodx::utils::settings::Setting{
+        .key = "FrameGenSupport",
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "DLSS Frame Generation",
+        .section = "Options",
+        .tooltip = "Enables HDR HUD-less resource handling for DLSS Frame Generation.",
+        .labels = {"Off", "DLSS FG"},
+        .on_change_value = [](float, float) { QueueDlssgOptionsRestart(); },
+        .is_global = true,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "DLSSFGHUDLessMode",
+        .binding = &dlss_fg_hudless_mode,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = static_cast<float>(DLSS_FG_HUDLESS_MODE_PQ_REPLACE),
+        .label = "DLSS FG HUDLess Handling",
+        .section = "Options",
+        .tooltip = "Controls Streamline HUDLessColor handling for DLSS Frame Generation."
+                   "\nPQ Replacement sends an HDR10/PQ RGB10A2 side-copy to DLSS Frame Generation."
+                   "\nBlock HUDLess drops the HUDLessColor tag before forwarding to Streamline.",
+        .labels = {"PQ Replacement", "Block HUDLess"},
+        .on_change_value = [](float, float) { QueueDlssgOptionsRestart(); },
+        .is_global = true,
+        .is_visible = []() { return IsDlssFrameGenSelected() && current_settings_mode >= 2; },
+    },
+    new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
         .label = "Reset All",
         .section = "Options",
@@ -420,18 +573,50 @@ void OnPresetOff() {
       {"FxDithering", 0.f},
 
   });
+  SyncSwapChainOutputPreset();
 }
 
 bool fired_on_init_swapchain = false;
 
+void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (last_swapchain == swapchain) {
+    last_swapchain = nullptr;
+    current_color_space = std::nullopt;
+  }
+}
+
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  last_swapchain = swapchain;
+  current_color_space = std::nullopt;
+
+  SyncSwapChainOutputPreset();
+
   if (fired_on_init_swapchain) return;
   fired_on_init_swapchain = true;
   auto peak = renodx::utils::swapchain::GetPeakNits(swapchain);
   if (peak.has_value()) {
-    settings[2]->default_value = peak.value();
-    settings[2]->can_reset = true;
+    tone_map_peak_nits_setting->default_value = peak.value();
+    tone_map_peak_nits_setting->can_reset = true;
   }
+}
+
+void OnPresent(
+    reshade::api::command_queue* queue,
+    reshade::api::swapchain* swapchain,
+    const reshade::api::rect* source_rect,
+    const reshade::api::rect* dest_rect,
+    uint32_t dirty_rect_count,
+    const reshade::api::rect* dirty_rects) {
+  if (swapchain == nullptr) return;
+  last_swapchain = swapchain;
+
+  SyncSwapChainOutputPreset();
+  if (next_color_space.has_value()) {
+    const auto pending_color_space = next_color_space.value();
+    ApplySwapChainColorSpace(swapchain, pending_color_space);
+    next_color_space = std::nullopt;
+  }
+
 }
 
 bool initialized = false;
@@ -442,6 +627,10 @@ extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for GTA:V Enhanced";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
+  bool attach_dlss_hooks = false;
+  bool detach_dlss_hooks = false;
+  bool sync_swap_chain_output = false;
+
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
@@ -453,15 +642,21 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         renodx::mods::shader::allow_multiple_push_constants = true;
 
         renodx::mods::swapchain::SetUseHDR10(true);
+        // GTA V Enhanced manages swapchain color space locally via Output Mode and OnPresent.
+        renodx::mods::swapchain::set_color_space = false;
         renodx::mods::swapchain::expected_constant_buffer_index = 13;
         renodx::mods::swapchain::expected_constant_buffer_space = 50;
         renodx::mods::swapchain::use_resource_cloning = true;
+        renodx::mods::swapchain::use_resource_cloning_dx12_only = true;
+        renodx::mods::swapchain::use_streamline = true;
+        renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
         renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __swap_chain_proxy_vertex_shader;
         renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __swap_chain_proxy_pixel_shader;
         renodx::mods::swapchain::ignored_window_class_names = {"RGSCD3D12_TEMPWINDOW"};
 
         renodx::mods::swapchain::force_borderless = true;
         renodx::mods::swapchain::prevent_full_screen = true;
+        renodx::mods::swapchain::block_focus_loss = true;
 
         renodx::mods::swapchain::resource_upgrade_infos.push_back({
             .old_format = reshade::api::format::b8g8r8a8_unorm,
@@ -472,21 +667,57 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         });
       }
 
+      sync_swap_chain_output = true;
+      attach_dlss_hooks = true;
+
       initialized = true;
 
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::register_event<reshade::addon_event::present>(OnPresent);
 
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-      reshade::unregister_addon(h_module);
+      reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      if (dlss_hooks_attached) {
+        detach_dlss_hooks = true;
+      }
+      next_color_space = std::nullopt;
+      current_color_space = std::nullopt;
+      last_swapchain = nullptr;
+      renodx::mods::swapchain::set_color_space = true;
       break;
   }
 
   renodx::utils::random::Use(fdw_reason, {&shader_injection.custom_random});
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+  if (sync_swap_chain_output) SyncSwapChainOutputPreset();
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
+
+  if (attach_dlss_hooks) {
+    renodx::mods::streamline::RegisterHudlessPolicy({
+        .get_mode = &GetStreamlineHudlessMode,
+        .is_active = &IsStreamlineHudlessActive,
+        .get_constants = &GetStreamlineConstants,
+    });
+    renodx::mods::streamline::Use(DLL_PROCESS_ATTACH);
+    dlss_hooks_attached = true;
+  } else if (detach_dlss_hooks) {
+    renodx::mods::streamline::Use(DLL_PROCESS_DETACH);
+    renodx::mods::streamline::UnregisterHudlessPolicy({
+        .get_mode = &GetStreamlineHudlessMode,
+        .is_active = &IsStreamlineHudlessActive,
+        .get_constants = &GetStreamlineConstants,
+    });
+    dlss_hooks_attached = false;
+  }
+
+  if (fdw_reason == DLL_PROCESS_DETACH) {
+    reshade::unregister_addon(h_module);
+  }
 
   return TRUE;
 }

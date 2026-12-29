@@ -15,6 +15,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../../../utils/mcp/arguments.hpp"
 #include "../../../utils/mcp/types.hpp"
 #include "shader_hash.hpp"
 #include "shader_summary.hpp"
@@ -87,6 +88,10 @@ inline void to_json(json& j, const TextSectionSummary& value) {
 
 struct ToolContext {
   std::function<std::uint32_t(const json& arguments)> resolve_device_index;
+  std::function<std::vector<shader_summary::TrackedShaderSummary>(
+      std::uint32_t device_index,
+      const std::optional<std::string>& stage_filter)>
+      list_shaders;
   std::function<shader_summary::TrackedShaderSummary(std::uint32_t device_index, std::uint32_t shader_hash)>
       get_shader_summary;
   std::function<TextSection(std::uint32_t device_index, std::uint32_t shader_hash)> get_disassembly;
@@ -243,14 +248,6 @@ inline ToolResult HandleGetShaderTool(const json& arguments, const ToolContext& 
   const auto shader_hash = shader_hash::GetRequired(arguments, "shaderHash");
   const auto view_mode = internal::GetRequestedViewMode(arguments);
   const auto max_text_length = internal::GetOptionalMaxTextLength(arguments, "maxTextLength");
-  auto shader_summary = context.get_shader_summary(device_index, shader_hash);
-
-  json result = {
-      {"deviceIndex", device_index},
-      {"view", internal::GetViewModeName(view_mode)},
-      {"views", internal::GetViewSectionNames(view_mode)},
-      {"shader", shader_summary},
-  };
 
   json sections = json::object();
   std::vector<std::string_view> section_names;
@@ -284,6 +281,12 @@ inline ToolResult HandleGetShaderTool(const json& arguments, const ToolContext& 
     append_section("decompilation", context.get_decompilation);
   }
 
+  json result = {
+      {"deviceIndex", device_index},
+      {"view", internal::GetViewModeName(view_mode)},
+      {"views", internal::GetViewSectionNames(view_mode)},
+      {"shader", context.get_shader_summary(device_index, shader_hash)},
+  };
   if (!sections.empty()) {
     result["sections"] = sections;
   }
@@ -301,6 +304,98 @@ inline ToolResult HandleGetShaderTool(const json& arguments, const ToolContext& 
 
   return ToolResult{
       .text = text,
+      .structured_content = result,
+  };
+}
+
+inline ToolResult HandleSearchShadersTool(const json& arguments, const ToolContext& context) {
+  const auto query = renodx::utils::mcp::arguments::GetRequired<std::string>(arguments, "query");
+  if (query.empty()) {
+    throw std::runtime_error("query must not be empty.");
+  }
+  const auto stage_filter = renodx::utils::mcp::arguments::GetOptional<std::string>(arguments, "stage");
+  const auto max_results = renodx::utils::mcp::arguments::ValidateRange(
+      "maxResults",
+      renodx::utils::mcp::arguments::GetOptional<std::uint32_t>(arguments, "maxResults").value_or(100u),
+      1u,
+      1000u);
+  const auto device_index = context.resolve_device_index(arguments);
+  const auto lower_ascii = [](std::string_view value) {
+    std::string lowered(value);
+    for (auto& character : lowered) {
+      if (character >= 'A' && character <= 'Z') {
+        character += 'a' - 'A';
+      }
+    }
+    return lowered;
+  };
+  const auto query_lower = lower_ascii(query);
+  const auto shaders = context.list_shaders(device_index, stage_filter);
+
+  json matches = json::array();
+  std::size_t searched_shaders = 0u;
+  std::size_t unavailable_shaders = 0u;
+  bool limit_reached = false;
+  for (const auto& shader : shaders) {
+    ++searched_shaders;
+    const auto disassembly = context.get_disassembly(device_index, shader.hash_value);
+    if (!disassembly.available) {
+      ++unavailable_shaders;
+      continue;
+    }
+
+    const std::string_view text = disassembly.text;
+    std::size_t line_start = 0u;
+    std::size_t line_number = 1u;
+    while (line_start <= text.size()) {
+      const auto newline = text.find('\n', line_start);
+      const auto line_end = (newline == std::string_view::npos ? text.size() : newline);
+      auto line = text.substr(line_start, line_end - line_start);
+      if (!line.empty() && line.back() == '\r') {
+        line.remove_suffix(1u);
+      }
+
+      if (lower_ascii(line).find(query_lower) != std::string::npos) {
+        matches.push_back({
+            {"shader", shader},
+            {"lineNumber", line_number},
+            {"line", line},
+        });
+        if (matches.size() >= max_results) {
+          limit_reached = true;
+          break;
+        }
+      }
+
+      if (newline == std::string_view::npos) break;
+      line_start = newline + 1u;
+      ++line_number;
+    }
+    if (limit_reached) break;
+  }
+
+  json result = {
+      {"deviceIndex", device_index},
+      {"query", query},
+      {"maxResults", max_results},
+      {"trackedShaders", shaders.size()},
+      {"searchedShaders", searched_shaders},
+      {"unavailableShaders", unavailable_shaders},
+      {"returned", matches.size()},
+      {"limitReached", limit_reached},
+      {"matches", matches},
+  };
+  if (stage_filter.has_value()) {
+    result["stage"] = stage_filter.value();
+  }
+
+  return ToolResult{
+      .text = std::format(
+          "Returned {} disassembly match(es) across {} searched shader(s) on device #{}{}.",
+          matches.size(),
+          searched_shaders,
+          device_index,
+          limit_reached ? " (result limit reached)" : ""),
       .structured_content = result,
   };
 }

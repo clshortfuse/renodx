@@ -76,12 +76,14 @@ struct PipelineBindSummary {
   std::string pipeline_handle;
   std::string stage;
   std::vector<std::string> shader_hashes;
+  std::optional<std::string> name;
 };
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 inline void to_json(json& j, const PipelineBindSummary& value) {
   j = {
       {"pipelineHandle", value.pipeline_handle},
+      {"name", value.name.has_value() ? json(*value.name) : json(nullptr)},
       {"stage", value.stage},
       {"shaderHashes", value.shader_hashes},
   };
@@ -135,6 +137,21 @@ inline void to_json(json& j, const BlendStateSummary& value) {
   };
 }
 
+struct DepthStateSummary {
+  std::optional<bool> depth_enable;
+  std::optional<bool> depth_write_enable;
+  std::optional<std::string> depth_compare_op;
+};
+
+// NOLINTNEXTLINE(readability-identifier-naming)
+inline void to_json(json& j, const DepthStateSummary& value) {
+  j = {
+      {"depthEnable", (value.depth_enable.has_value() ? json(*value.depth_enable) : json(nullptr))},
+      {"depthWriteEnable", (value.depth_write_enable.has_value() ? json(*value.depth_write_enable) : json(nullptr))},
+      {"depthCompareOp", (value.depth_compare_op.has_value() ? json(*value.depth_compare_op) : json(nullptr))},
+  };
+}
+
 struct RenderTargetSummary {
   std::uint32_t rtv_index = 0u;
   resource_view_summary::ResourceViewSummary resource_view;
@@ -154,6 +171,13 @@ struct DrawSummary {
   std::size_t index = 0u;
   std::string method;
   std::int64_t timestamp_ms = 0;
+  std::optional<std::string> command_queue_handle = std::nullopt;
+  std::optional<std::string> command_list_handle = std::nullopt;
+  std::uint32_t command_list_draw_index = 0u;
+  std::uint64_t command_list_recording_id = 0u;
+  std::uint64_t record_sequence = 0u;
+  json vendor_event = nullptr;
+  std::uint32_t submission_order = 0u;
   std::size_t srv_count = 0u;
   std::size_t uav_count = 0u;
   std::size_t constant_count = 0u;
@@ -170,6 +194,10 @@ struct DrawSummary {
   std::optional<std::vector<PipelineBindSummary>> pipelines = std::nullopt;
   std::optional<std::vector<ResourceBindSummary>> shader_resource_binds = std::nullopt;
   std::optional<BlendStateSummary> blend_state = std::nullopt;
+  std::optional<resource_view_summary::ResourceViewSummary> depth_stencil = std::nullopt;
+  json depth_clear = nullptr;
+  json copy_region = nullptr;
+  std::optional<DepthStateSummary> depth_state;
 };
 
 // NOLINTNEXTLINE(readability-identifier-naming)
@@ -178,6 +206,12 @@ inline void to_json(json& j, const DrawSummary& value) {
       {"index", value.index},
       {"method", value.method},
       {"timestampMs", value.timestamp_ms},
+      {"commandQueueHandle", value.command_queue_handle.has_value() ? json(*value.command_queue_handle) : json(nullptr)},
+      {"commandListHandle", value.command_list_handle.has_value() ? json(*value.command_list_handle) : json(nullptr)},
+      {"commandListDrawIndex", value.command_list_draw_index},
+      {"commandListRecordingId", value.command_list_recording_id},
+      {"recordSequence", value.record_sequence},
+      {"submissionOrder", value.submission_order},
       {"srvCount", value.srv_count},
       {"uavCount", value.uav_count},
       {"constantCount", value.constant_count},
@@ -185,6 +219,9 @@ inline void to_json(json& j, const DrawSummary& value) {
       {"pipelineCount", value.pipeline_count},
       {"shaderHashes", value.shader_hashes},
   };
+  if (!value.vendor_event.is_null()) {
+    j["vendorEvent"] = value.vendor_event;
+  }
   if (value.copy_source_handle.has_value()) {
     j["copySourceHandle"] = value.copy_source_handle.value();
   }
@@ -214,6 +251,16 @@ inline void to_json(json& j, const DrawSummary& value) {
   }
   if (value.blend_state.has_value()) {
     j["blendState"] = value.blend_state.value();
+  }
+  if (value.depth_stencil.has_value()) {
+    j["depthStencil"] = *value.depth_stencil;
+  }
+  if (!value.depth_clear.is_null()) {
+    j["depthClear"] = value.depth_clear;
+  }
+  if (!value.copy_region.is_null()) j["copyRegion"] = value.copy_region;
+  if (value.depth_state.has_value()) {
+    j["depthState"] = *value.depth_state;
   }
 }
 

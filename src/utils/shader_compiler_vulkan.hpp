@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "./path.hpp"
+#include "./platform.hpp"
 
 namespace renodx::utils::shader::compiler::vulkan {
 
@@ -37,15 +38,15 @@ enum class GlslTargetEnvironment {
 
 namespace internal {
 
-inline std::shared_mutex mutex_tools_path;
+inline platform::SharedMutex mutex_tools_path;
 inline std::filesystem::path tools_path;
-inline std::shared_mutex mutex_slangc_path;
+inline platform::SharedMutex mutex_slangc_path;
 inline std::filesystem::path cached_slangc_path;
-inline std::shared_mutex mutex_glslang_path;
+inline platform::SharedMutex mutex_glslang_path;
 inline std::filesystem::path cached_glslang_path;
-inline std::shared_mutex mutex_spirv_dis_path;
+inline platform::SharedMutex mutex_spirv_dis_path;
 inline std::optional<std::filesystem::path> cached_spirv_dis;
-inline std::shared_mutex mutex_spirv_cross_path;
+inline platform::SharedMutex mutex_spirv_cross_path;
 inline std::optional<std::filesystem::path> cached_spirv_cross;
 inline std::atomic_uint32_t compile_counter = 0;
 

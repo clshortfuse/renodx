@@ -417,29 +417,24 @@ inline std::uint64_t RecordObservation(
     return 0u;
   }
 
-  const auto layout = texture_upload::GetLayout(destination_desc, source_data, context.dest_subresource);
-  if (!layout) return 0u;
-  // Samples and CRCs use packed logical rows; ignore padding and slice_pitch.
-  const auto row_pitch = layout->row_bytes;
-  const auto slice_pitch = layout->packed_size;
-  const auto source_size = static_cast<std::uint64_t>(slice_pitch);
+  const auto signature = BuildUploadSignature(destination_desc, source_data, context.dest_subresource, ResourceUploadSource::UNKNOWN);
+  if (!signature.has_value()) return 0u;
   const auto* bytes = static_cast<const std::uint8_t*>(source_data.data);
-  const auto crc32 = texture_upload::ComputeCRC32(bytes, *layout);
 
   std::unique_lock lock(device_data->mutex);
   const auto existing = FindObservationIndex(
       device_data,
       context.upload_path,
       context.dest_subresource,
-      crc32,
+      signature->crc32,
       source_heap.has_value(),
       source_heap.value_or(reshade::api::memory_heap::unknown),
       destination_desc.texture.format,
       destination_desc.texture.width,
       destination_desc.texture.height,
       destination_desc.texture.depth_or_layers,
-      row_pitch,
-      slice_pitch);
+      signature->row_pitch,
+      signature->slice_pitch);
   if (existing.has_value()) {
     auto& item = device_data->observations[existing.value()];
     item.hit_count += 1u;
@@ -455,28 +450,24 @@ inline std::uint64_t RecordObservation(
       .id = device_data->next_observation_id++,
       .upload_path = context.upload_path,
       .subresource = context.dest_subresource,
-      .crc32 = crc32,
+      .crc32 = signature->crc32,
       .has_source_heap = source_heap.has_value(),
       .source_heap = source_heap.value_or(reshade::api::memory_heap::unknown),
       .format = destination_desc.texture.format,
       .width = destination_desc.texture.width,
       .height = destination_desc.texture.height,
       .depth_or_layers = destination_desc.texture.depth_or_layers,
-      .row_pitch = row_pitch,
-      .slice_pitch = slice_pitch,
-      .source_size = source_size,
+      .row_pitch = signature->row_pitch,
+      .slice_pitch = signature->slice_pitch,
+      .source_size = signature->source_size,
       .hit_count = 1u,
       .replacement_count = replacement_applied ? 1u : 0u,
       .last_source_handle = context.source.handle,
       .last_destination_handle = context.destination.handle,
       .has_sample = false,
   };
-  if (source_size <= MAX_CAPTURE_BYTES) {
-    item.sample_bytes.resize(static_cast<std::size_t>(source_size));
-    for (uint32_t row = 0; row < layout->rows; ++row) {
-      std::copy_n(bytes + static_cast<std::size_t>(row) * layout->row_pitch,
-          layout->row_bytes, item.sample_bytes.data() + static_cast<std::size_t>(row) * layout->row_bytes);
-    }
+  if (signature->source_size <= MAX_CAPTURE_BYTES) {
+    item.sample_bytes.assign(bytes, bytes + static_cast<std::size_t>(signature->source_size));
     item.has_sample = true;
   }
   const auto observation_id = item.id;

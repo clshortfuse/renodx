@@ -1,9 +1,9 @@
 #pragma once
 
-#include <shared_mutex>
+#include "./platform.hpp"
 
 namespace renodx::utils::mutex {
 
-static std::shared_mutex global_mutex;
+static platform::SharedMutex global_mutex;
 
 }  // namespace renodx::utils::mutex

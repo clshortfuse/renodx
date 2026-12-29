@@ -66,6 +66,15 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         },
     },
     {
+        "devkit_get_reconstruction_debug",
+        {
+            .title = "Get Reconstruction Debug",
+            .description = "List published reconstruction inputs and optional DLAA and frame generation status for the selected device.",
+            .input_schema = {.properties = {{"deviceIndex", {.types = {"integer"}, .minimum = 0}}}},
+            .annotations = {.read_only_hint = true},
+        },
+    },
+    {
         "devkit_select_device",
         {
             .title = "Select Device",
@@ -132,6 +141,25 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         },
     },
     {
+        "devkit_search_shaders",
+        {
+            .title = "Search Shaders",
+            .description = "Case-insensitively search disassembly text across tracked shaders and return matching shader metadata and lines.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"query", {.types = {"string"}}},
+                    {"stage", {.types = {"string"}}},
+                    {"maxResults", {.types = {"integer"}, .minimum = 1, .maximum = 1000}},
+                },
+                .required = {"query"},
+            },
+            .annotations = {
+                .read_only_hint = true,
+            },
+        },
+    },
+    {
         "devkit_set_tools_path",
         {
             .title = "Set Tools Path",
@@ -164,6 +192,21 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
                 .properties = {
                     {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
                 },
+            },
+        },
+    },
+    {
+        "devkit_reload_live_shader",
+        {
+            .title = "Reload One Live Shader",
+            .description = "Compile and activate exactly one tracked shader without scanning the live directory. Optional absolute path selects a new file; otherwise reload its existing disk file. Compilation failure preserves the active replacement.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"shaderHash", MakeFlexibleHandleProperty()},
+                    {"path", {.types = {"string"}}},
+                },
+                .required = {"shaderHash"},
             },
         },
     },
@@ -222,16 +265,57 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
         },
     },
     {
+        "devkit_get_resource_history",
+        {
+            .title = "Get Resource History",
+            .description = "Return the ordered SRV, UAV, render-target, depth/stencil, and copy usage history for a resource in the selected device's current snapshot cache.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"resourceHandle", MakeFlexibleHandleProperty()},
+                    {"limit", {.types = {"integer"}, .minimum = 1, .maximum = 5000}},
+                    {"offset", {.types = {"integer"}, .minimum = 0}},
+                },
+                .required = {"resourceHandle"},
+            },
+            .annotations = {
+                .read_only_hint = true,
+            },
+        },
+    },
+    {
+        "devkit_get_snapshot_graph",
+        {
+            .title = "Get Snapshot Graph",
+            .description = "Build a Mermaid flowchart of the selected device's current snapshot, deduplicating shared shaders and resources while tracing shader bindings, render targets, depth/stencil, and copies.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"includeUnusedBindings", {.types = {"boolean"}}},
+                    {"includeReadOnlyResources", {.types = {"boolean"}}},
+                },
+            },
+            .annotations = {
+                .read_only_hint = true,
+            },
+        },
+    },
+    {
         "devkit_analyze_resource",
         {
             .title = "Analyze Resource",
-            .description = "Copy a tracked resource view, or its instantiated clone when requested, into a temporary readback texture, summarize its current contents, and optionally save a PNG preview or RGBA16F EXR dump.",
+            .description = "Read a tracked resource view or its clone. Save a PNG preview, RGBA16F EXR, or tightly packed binary dump. D3D11 volume views require binary output.",
             .input_schema = {
                 .properties = {
                     {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
                     {"resourceViewHandle", MakeFlexibleHandleProperty()},
                     {"outputPath", {.types = {"string"}}},
                     {"previewMode", {.types = {"string"}, .enum_values = {"clamped", "neutwo"}}},
+                    {"diagnosticDisplay", {.types = {"string"}, .enum_values = {"color", "depth", "motionMagnitude", "motionDirection"}}},
+                    {"motionScaleX", {.types = {"number"}}},
+                    {"motionScaleY", {.types = {"number"}}},
+                    {"displayMinimum", {.types = {"number"}}},
+                    {"displayMaximum", {.types = {"number"}}},
                     {"preferClone", {.types = {"boolean"}}},
                 },
                 .required = {"resourceViewHandle"},
@@ -407,6 +491,78 @@ inline const renodx::utils::mcp::ToolCatalog METADATA = {
                     {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
                 },
             },
+        },
+    },
+    {
+        "devkit_send_input",
+        {
+            .title = "Send Virtual Input",
+            .description = "Inject focus-free in-process keyboard, mouse (Raw Input), or XInput gamepad input into the target game without stealing OS focus or moving the cursor. Supports single steps or multi-step sequence playback with millisecond or Present-frame holds, waits, and clear steps.",
+            .input_schema = {
+                .properties = {
+                    {"deviceIndex", {.types = {"integer"}, .minimum = 0}},
+                    {"keys", {.types = {"array"}, .item_types = {"string"}}},
+                    {"delivery", {.types = {"string"}, .enum_values = {"raw_input", "window_message", "both"}}},
+                    {"mouseDeltaX", {.types = {"integer"}}},
+                    {"mouseDeltaY", {.types = {"integer"}}},
+                    {"mouseWheel", {.types = {"integer"}}},
+                    {"mouseButtons", {.types = {"array"}, .item_types = {"string"}, .item_enum_values = {"left", "right", "middle", "x1", "x2"}}},
+                    {"gamepadUserIndex", {.types = {"integer"}, .minimum = 0, .maximum = 3}},
+                    {"gamepadButtons", {.types = {"array"}, .item_types = {"string"}, .item_enum_values = {"A", "B", "X", "Y", "LB", "RB", "Back", "Start", "LS", "RS", "DPadUp", "DPadDown", "DPadLeft", "DPadRight"}}},
+                    {"leftStickX", {.types = {"number"}, .minimum = -1, .maximum = 1}},
+                    {"leftStickY", {.types = {"number"}, .minimum = -1, .maximum = 1}},
+                    {"rightStickX", {.types = {"number"}, .minimum = -1, .maximum = 1}},
+                    {"rightStickY", {.types = {"number"}, .minimum = -1, .maximum = 1}},
+                    {"leftTrigger", {.types = {"number"}, .minimum = 0, .maximum = 1}},
+                    {"rightTrigger", {.types = {"number"}, .minimum = 0, .maximum = 1}},
+                    {"gamepadKeepConnected", {.types = {"boolean"}}},
+                    {"holdMs", {.types = {"integer"}, .minimum = 0, .maximum = 10000}},
+                    {"holdFrames", {.types = {"integer"}, .minimum = 0, .maximum = 600}},
+                    {"waitAfterMs", {.types = {"integer"}, .minimum = 0, .maximum = 30000}},
+                    {"waitAfterFrames", {.types = {"integer"}, .minimum = 0, .maximum = 1800}},
+                    {"steps", {.types = {"integer"}, .minimum = 1, .maximum = 200}},
+                    {"spoofFocus", {.types = {"boolean"}}},
+                    {"clear", {.types = {"boolean"}}},
+                    {"wait", {.types = {"boolean"}}},
+                    {"timeoutMs", {.types = {"integer"}, .minimum = 100, .maximum = 120000}},
+                    {"sequence", {
+                                     .types = {"array"},
+                                     .item_types = {"object"},
+                                     .item_properties = {
+                                         {"keys", {.types = {"array"}, .item_types = {"string"}}},
+                                         {"delivery", {.types = {"string"}, .enum_values = {"raw_input", "window_message", "both"}}},
+                                         {"mouseDeltaX", {.types = {"integer"}}},
+                                         {"mouseDeltaY", {.types = {"integer"}}},
+                                         {"mouseWheel", {.types = {"integer"}}},
+                                         {"mouseButtons", {.types = {"array"}, .item_types = {"string"}, .item_enum_values = {"left", "right", "middle", "x1", "x2"}}},
+                                         {"gamepadUserIndex", {.types = {"integer"}, .minimum = 0, .maximum = 3}},
+                                         {"gamepadButtons", {.types = {"array"}, .item_types = {"string"}, .item_enum_values = {"A", "B", "X", "Y", "LB", "RB", "Back", "Start", "LS", "RS", "DPadUp", "DPadDown", "DPadLeft", "DPadRight"}}},
+                                         {"leftStickX", {.types = {"number"}, .minimum = -1, .maximum = 1}},
+                                         {"leftStickY", {.types = {"number"}, .minimum = -1, .maximum = 1}},
+                                         {"rightStickX", {.types = {"number"}, .minimum = -1, .maximum = 1}},
+                                         {"rightStickY", {.types = {"number"}, .minimum = -1, .maximum = 1}},
+                                         {"leftTrigger", {.types = {"number"}, .minimum = 0, .maximum = 1}},
+                                         {"rightTrigger", {.types = {"number"}, .minimum = 0, .maximum = 1}},
+                                         {"gamepadKeepConnected", {.types = {"boolean"}}},
+                                         {"holdMs", {.types = {"integer"}, .minimum = 0, .maximum = 10000}},
+                                         {"holdFrames", {.types = {"integer"}, .minimum = 0, .maximum = 600}},
+                                         {"waitAfterMs", {.types = {"integer"}, .minimum = 0, .maximum = 30000}},
+                                         {"waitAfterFrames", {.types = {"integer"}, .minimum = 0, .maximum = 1800}},
+                                         {"steps", {.types = {"integer"}, .minimum = 1, .maximum = 200}},
+                                         {"spoofFocus", {.types = {"boolean"}}},
+                                         {"clear", {.types = {"boolean"}}},
+                                     },
+                                     .item_additional_properties = false,
+                                 }},
+                },
+            },
+        },
+    },
+    {
+        "devkit_clear_input",
+        {
+            .title = "Clear Virtual Input",
+            .description = "Release all active in-process virtual key, mouse button, gamepad, and focus-spoof states.",
         },
     },
 };

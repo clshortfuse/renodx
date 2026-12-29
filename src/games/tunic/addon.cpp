@@ -7,17 +7,158 @@
 
 #define DEBUG_LEVEL_0
 
+#include <atomic>
+
 #include <deps/imgui/imgui.h>
+#include <DirectXMath.h>
 #include <include/reshade.hpp>
 
 #include <embed/shaders.h>
 
 #include "../../mods/shader.hpp"
+#include "../../mods/dlss_settings.hpp"
+#include "../../mods/dlss/frame_generation_d3d11.hpp"
+#include "../../mods/dlss/unity_dlaa.hpp"
+#include "../../mods/dlss/unity_frame_capture.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../templates/hdr10_output.hpp"
+#include "../../utils/dlss/capture.hpp"
+#include "../../utils/dlss/temporal.hpp"
+#include "../../utils/unity.hpp"
 #include "../../utils/settings.hpp"
 #include "./shared.h"
 
 namespace {
+
+namespace output = renodx::templates::hdr10_output;
+
+ShaderInjectData shader_injection;
+renodx::mods::dlss::reconstruction::UnityDlaa dlaa;
+renodx::mods::dlss::frame_generation::D3D11Integration fg_request;
+bool fg_startup_proxy = false;
+uint64_t temporal_frame_index = 1;
+uint64_t camera_constants_frame = 0;
+uint64_t raster_constants_frame = 0;
+uint64_t motion_capture_frame = 0;
+std::array<float, 16> motion_view_projection = {};
+std::array<float, 16> raster_view_projection = {};
+renodx::utils::dlss::capture::D3D11PixelConstants pixel_constants;
+renodx::utils::dlss::capture::D3D11Texture captured_depth;
+renodx::utils::dlss::capture::D3D11Texture captured_motion;
+reshade::api::swapchain* camera_host = nullptr;
+renodx::utils::dlss::temporal::FrameState fg_temporal;
+std::array<float, 16> captured_fg_vp = {};
+std::array<float, 16> previous_fg_vp = {};
+uint64_t previous_fg_frame = 0;
+renodx::mods::streamline::Constants fg_conversion = {};
+
+bool IsFrameGenerationEnabled() {
+  return fg_startup_proxy && fg_request.IsRequested();
+}
+
+// NGX shutdown can call into modules that Streamline releases with the proxy.
+void ResetReconstruction() {
+  dlaa.ResetDevice();
+}
+
+renodx::mods::dlss::frame_generation::D3D11Capture GetFrameCapture() {
+  // The proxy may resolve before OnPresent advances the camera history.
+  if (!IsFrameGenerationEnabled() || !fg_temporal.frame_index || captured_depth.FrameIndex() != fg_temporal.frame_index
+      || motion_capture_frame != fg_temporal.frame_index) return {};
+  return renodx::mods::dlss::unity_frame_capture::CopyCapture({
+      .depth = captured_depth.View(),
+      .motion = captured_motion.View(),
+      .temporal = fg_temporal,
+      .conversion = fg_conversion,
+      .motion_scale = {-1.f, 1.f},
+      .reflect_y = true,
+      .reflect_color_y = true,
+  });
+}
+
+bool IsTemporalRequested() {
+  return dlaa.IsRequested() || IsFrameGenerationEnabled();
+}
+
+bool OnCameraMotionDraw(reshade::api::command_list* commands) {
+  shader_injection.camera_orthographic_motion_enabled = 0.f;
+  if (!IsTemporalRequested() || !camera_host || commands->get_device() != camera_host->get_device()) return true;
+  camera_constants_frame = 0;
+  try {
+    if (captured_depth.CaptureShaderResource(commands, reshade::api::shader_stage::pixel, 0, temporal_frame_index)
+        && pixel_constants.Copy(commands, 0, 8, motion_view_projection)) {
+      camera_constants_frame = temporal_frame_index;
+      if (raster_constants_frame == temporal_frame_index
+          && renodx::utils::unity::CopyMainCameraStateForD3D11OrthographicViewProjection(
+              motion_view_projection, captured_depth.Width(), captured_depth.Height())
+          && std::isfinite(raster_view_projection[12]) && std::isfinite(raster_view_projection[13])) {
+        shader_injection.camera_jitter_ndc_x = raster_view_projection[12] - motion_view_projection[12];
+        shader_injection.camera_jitter_ndc_y = raster_view_projection[13] - motion_view_projection[13];
+        shader_injection.camera_orthographic_motion_enabled = 1.f;
+      }
+    }
+  } catch (const std::exception& error) {
+    reshade::log::message(reshade::log::level::error, error.what());
+  }
+  return true;
+}
+
+bool OnObjectMotionDraw(reshade::api::command_list* commands) {
+  if (!IsTemporalRequested() || !camera_host || commands->get_device() != camera_host->get_device()) return true;
+  raster_constants_frame = 0;
+  if (pixel_constants.Copy(commands, 2, 68, raster_view_projection, reshade::api::shader_stage::vertex)) {
+    raster_constants_frame = temporal_frame_index;
+  }
+  return true;
+}
+
+void OnMotionDrawn(reshade::api::command_list* commands) {
+  if (!IsTemporalRequested() || !camera_host || commands->get_device() != camera_host->get_device()) return;
+  motion_capture_frame = 0;
+  try {
+    if (captured_motion.CaptureRenderTarget(commands, 0, temporal_frame_index)) motion_capture_frame = temporal_frame_index;
+  } catch (const std::exception& error) {
+    reshade::log::message(reshade::log::level::error, error.what());
+  }
+}
+
+std::optional<renodx::utils::unity::MainCameraState> MatchCamera(uint32_t width, uint32_t height) {
+  if (camera_constants_frame != temporal_frame_index || raster_constants_frame != temporal_frame_index
+      || motion_capture_frame != temporal_frame_index || captured_depth.FrameIndex() != temporal_frame_index
+      || width != captured_depth.Width() || width != captured_motion.Width()
+      || height != captured_depth.Height() || height != captured_motion.Height()) return std::nullopt;
+  for (size_t i = 0; i < 16; ++i) {
+    if (!std::isfinite(raster_view_projection[i]) || !std::isfinite(motion_view_projection[i])) return std::nullopt;
+    if (i != 12 && i != 13 && std::abs(raster_view_projection[i] - motion_view_projection[i]) > 0.00001f) return std::nullopt;
+  }
+  return renodx::utils::unity::CopyMainCameraStateForD3D11OrthographicViewProjection(motion_view_projection, width, height);
+}
+
+bool OnBeforeDepthOfField(reshade::api::command_list* commands) {
+  if (!dlaa.IsRequested() || dlaa.HasOutput(temporal_frame_index) || camera_host == nullptr
+      || camera_host->get_device() != commands->get_device()) return true;
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(commands->get_native()));
+  if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return true;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+  context->PSGetShaderResources(0, 1, &srv);
+  if (!srv) return true;
+  Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+  srv->GetResource(&resource);
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> scene;
+  if (FAILED(resource.As(&scene))) return true;
+  D3D11_TEXTURE2D_DESC desc;
+  scene->GetDesc(&desc);
+  if (desc.MipLevels != 1 || desc.ArraySize != 1 || desc.SampleDesc.Count != 1 || !MatchCamera(desc.Width, desc.Height)) return true;
+  const float width = static_cast<float>(desc.Width);
+  const float height = static_cast<float>(desc.Height);
+  dlaa.TryEvaluate(commands, scene.Get(), desc, captured_depth.Resource(), captured_motion.Resource(),
+                   {.frame_index = temporal_frame_index,
+                    .jitter_offset = {(raster_view_projection[12] - motion_view_projection[12]) * width * 0.5f,
+                                      (raster_view_projection[13] - motion_view_projection[13]) * height * -0.5f},
+                    .motion_vector_scale = {-width, -height}},
+                   "823405a8-6bcf-40b7-9e60-e4a732cda096", "2020.3.17");
+  return true;
+}
 
 bool UpgradeRTVShader(reshade::api::command_list* cmd_list) {
   auto rtvs = renodx::utils::swapchain::GetRenderTargets(cmd_list);
@@ -33,18 +174,85 @@ bool UpgradeRTVShader(reshade::api::command_list* cmd_list) {
 }
 
 const renodx::mods::shader::CustomShaders custom_shaders = {
+    CustomShaderEntry(0x16EA43C2),
+    {0x25693184, {.crc32 = 0x25693184, .code = __0x25693184, .on_draw = &OnBeforeDepthOfField}},
+    {0x8BCBB918, {.crc32 = 0x8BCBB918, .code = __0x8BCBB918, .on_draw = &OnCameraMotionDraw, .on_drawn = &OnMotionDrawn}},
+    {0x942C12D2, {.crc32 = 0x942C12D2, .on_draw = &OnObjectMotionDraw}},
+    {0x949E4014, {.crc32 = 0x949E4014, .on_draw = &OnObjectMotionDraw}},
+    {0x9875C305, {.crc32 = 0x9875C305, .on_draw = &OnObjectMotionDraw}},
+    {0x67F6DD7A, {.crc32 = 0x67F6DD7A, .on_draw = &OnObjectMotionDraw, .on_drawn = &OnMotionDrawn}},
     CustomShaderEntry(0xEEFE9737),                             // LUT
     CustomShaderEntry(0xAA66A0B6),                             // LUT + Noise
-    CustomShaderEntryCallback(0x4AC5CC39, &UpgradeRTVShader),  // glow
+    {0x4AC5CC39, {.crc32 = 0x4AC5CC39, .code = __0x4AC5CC39, .on_draw = &UpgradeRTVShader,
+                  .on_drawn = [](reshade::api::command_list* commands) {
+                    if (!IsFrameGenerationEnabled() || camera_host == nullptr || commands->get_device() != camera_host->get_device()) return;
+                    fg_temporal = {};
+                    try {
+                      renodx::mods::dlss::unity_frame_capture::CaptureGlow(commands, temporal_frame_index);
+                      const auto& scene = renodx::mods::dlss::unity_frame_capture::capture;
+                      if (!scene.awaiting_copy || scene.frame != temporal_frame_index) return;
+                      const auto camera = MatchCamera(scene.desc.texture.width, scene.desc.texture.height);
+                      if (!camera) return;
+                      const auto load = [](const std::array<float, 16>& values) {
+                        DirectX::XMFLOAT4X4 matrix;
+                        std::memcpy(&matrix, values.data(), sizeof(matrix));
+                        return DirectX::XMLoadFloat4x4(&matrix);
+                      };
+                      const auto store = [](DirectX::FXMMATRIX matrix, std::array<float, 16>* values) {
+                        DirectX::XMFLOAT4X4 data;
+                        DirectX::XMStoreFloat4x4(&data, matrix);
+                        std::memcpy(values->data(), &data, sizeof(data));
+                        return std::ranges::all_of(*values, [](float v) { return std::isfinite(v); });
+                      };
+                      const bool consecutive = previous_fg_frame != 0 && previous_fg_frame + 1 == temporal_frame_index;
+                      const auto vp = load(motion_view_projection);
+                      const auto projection = load(camera->camera_to_world) * vp;
+                      const auto clip_to_previous = DirectX::XMMatrixInverse(nullptr, vp) * (consecutive ? load(previous_fg_vp) : vp);
+                      const auto& m = camera->camera_to_world;
+                      const float width = static_cast<float>(scene.desc.texture.width), height = static_cast<float>(scene.desc.texture.height);
+                      renodx::utils::dlss::temporal::FrameState frame = {
+                          .frame_index = temporal_frame_index, .render_width = scene.desc.texture.width, .render_height = scene.desc.texture.height,
+                          .camera = {.right = {m[0], m[1], m[2]}, .up = {m[4], m[5], m[6]}, .forward = {-m[8], -m[9], -m[10]},
+                                     .position = {m[12], m[13], m[14]}, .position_valid = true},
+                          .jitter_offset = {(raster_view_projection[12] - motion_view_projection[12]) * width * 0.5f,
+                                            (raster_view_projection[13] - motion_view_projection[13]) * height * -0.5f},
+                          .camera_fov = DirectX::XMConvertToRadians(camera->field_of_view_degrees), .camera_aspect_ratio = width / height,
+                          .camera_near = camera->near_plane, .camera_far = camera->far_plane,
+                          .depth_inverted = true, .camera_motion_included = true, .reset = !consecutive, .orthographic_projection = true};
+                      frame.camera_matrices_valid = renodx::utils::dlss::temporal::OrthonormalizeCamera(&frame.camera);
+                      frame.projection_valid = store(projection, &frame.camera_view_to_clip)
+                          && store(DirectX::XMMatrixInverse(nullptr, projection), &frame.clip_to_camera_view)
+                          && store(clip_to_previous, &frame.clip_to_prev_clip)
+                          && store(DirectX::XMMatrixInverse(nullptr, clip_to_previous), &frame.prev_clip_to_clip);
+                      if (frame.camera_matrices_valid && frame.projection_valid) {
+                        captured_fg_vp = motion_view_projection;
+                        fg_temporal = frame;
+                        fg_conversion = renodx::mods::streamline::MakeHudlessConstants(
+                            shader_injection, {.gamma_correction = shader_injection.gamma_correction});
+                      }
+                    } catch (const std::exception& error) {
+                      renodx::mods::dlss::unity_frame_capture::Reset(commands->get_device());
+                      reshade::log::message(reshade::log::level::error, error.what());
+                    }
+                  }}},
     {
         0x49E25D6C,
         {
             .crc32 = 0x49E25D6C,
-            .on_draw = &UpgradeRTVShader,
+            .on_draw = [](reshade::api::command_list* commands) {
+              UpgradeRTVShader(commands);
+              if (IsFrameGenerationEnabled()) {
+                renodx::mods::dlss::unity_frame_capture::BeforeCopy(commands, temporal_frame_index);
+              }
+              return true;
+            },
+            .on_drawn = [](reshade::api::command_list* commands) {
+              if (IsFrameGenerationEnabled()) {
+                renodx::mods::dlss::unity_frame_capture::AfterCopy(commands);
+              }
+            },
         },
     }};
-
-ShaderInjectData shader_injection;
 
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
@@ -68,37 +276,10 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Vanilla", "None", "ACES", "RenoDRT"},
         .is_visible = []() { return settings[0]->GetValue() >= 1; },
     },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapPeakNits",
-        .binding = &RENODX_PEAK_WHITE_NITS,
-        .default_value = 1000.f,
-        .can_reset = false,
-        .label = "Peak Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of peak white in nits",
-        .min = 48.f,
-        .max = 4000.f,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapGameNits",
-        .binding = &RENODX_DIFFUSE_WHITE_NITS,
-        .default_value = 203.f,
-        .label = "Game Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the value of 100% white in nits",
-        .min = 48.f,
-        .max = 500.f,
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapUINits",
-        .binding = &RENODX_GRAPHICS_WHITE_NITS,
-        .default_value = 203.f,
-        .label = "UI Brightness",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the brightness of UI and HUD elements in nits",
-        .min = 48.f,
-        .max = 500.f,
-    },
+    &output::mode,
+    output::peak.get(),
+    output::game.get(),
+    output::ui.get(),
     new renodx::utils::settings::Setting{
         .key = "ToneMapHueProcessor",
         .binding = &RENODX_TONE_MAP_HUE_PROCESSOR,
@@ -293,6 +474,15 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.02f; },
     },
     new renodx::utils::settings::Setting{
+        .key = "FxBloom",
+        .binding = &shader_injection.bloom_reduction,
+        .default_value = 100.f,
+        .label = "Bloom",
+        .section = "Effects",
+        .max = 100.f,
+        .parse = [](float value) { return 1.f - value * 0.01f; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "FxScreenGlow",
         .binding = &CUSTOM_SCREEN_GLOW,
         .default_value = 100.f,
@@ -310,6 +500,15 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
         .is_visible = []() { return settings[0]->GetValue() >= 1; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "FxDepthOfField",
+        .binding = &shader_injection.custom_depth_of_field,
+        .default_value = 100.f,
+        .label = "Depth of Field",
+        .section = "Effects",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
@@ -363,6 +562,8 @@ renodx::utils::settings::Settings settings = {
 };
 
 void OnPresetOff() {
+  renodx::utils::settings::UpdateSetting("DlaaEnabled", 0.f);
+  renodx::utils::settings::UpdateSetting("DlssFrameGeneration", 0.f);
   renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
   renodx::utils::settings::UpdateSetting("ToneMapPeakNits", 203.f);
   renodx::utils::settings::UpdateSetting("ToneMapGameNits", 203.f);
@@ -386,19 +587,81 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("ColorGradeLUTSampling", 0.f);
   renodx::utils::settings::UpdateSetting("FxNoise", 50.f);
   renodx::utils::settings::UpdateSetting("FxScreenGlow", 100.f);
+  renodx::utils::settings::UpdateSetting("FxBloom", 100.f);
   renodx::utils::settings::UpdateSetting("FxMotionBlur", 100.f);
+  renodx::utils::settings::UpdateSetting("FxDepthOfField", 100.f);
 }
 
-bool fired_on_init_swapchain = false;
+HHOOK camera_install_hook = nullptr;
+std::atomic_bool camera_installed = false;
 
-void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
-  if (fired_on_init_swapchain) return;
-  fired_on_init_swapchain = true;
-  auto peak = renodx::utils::swapchain::GetPeakNits(swapchain);
-  if (peak.has_value()) {
-    settings[2]->default_value = peak.value();
-    settings[2]->can_reset = true;
+LRESULT CALLBACK OnCameraThreadMessage(int code, WPARAM wparam, LPARAM lparam) {
+  static std::atomic_flag installing_or_finished = ATOMIC_FLAG_INIT;
+  if (code == HC_ACTION && IsTemporalRequested() && !installing_or_finished.test(std::memory_order_relaxed)
+      && !installing_or_finished.test_and_set()) {
+    try {
+      if (renodx::utils::unity::InstallMainCameraMotionControl(IsTemporalRequested)
+          == renodx::utils::unity::CameraControlState::WAITING_FOR_CAMERA) {
+        installing_or_finished.clear();
+      } else {
+        camera_installed = true;
+      }
+    } catch (const std::exception& error) {
+      reshade::log::message(reshade::log::level::error, error.what());
+    }
   }
+  return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (camera_host != swapchain) return;
+  renodx::mods::dlss::unity_frame_capture::Reset(swapchain->get_device());
+  renodx::utils::unity::SetMainCameraJitterEnabled(false);
+  ResetReconstruction();
+  fg_temporal = {};
+  previous_fg_frame = 0;
+  captured_motion.Reset();
+  captured_depth.Reset();
+  pixel_constants.Reset();
+  camera_constants_frame = raster_constants_frame = motion_capture_frame = 0;
+  if (resize) return;
+  camera_host = nullptr;
+  if (camera_install_hook != nullptr && !UnhookWindowsHookEx(camera_install_hook)) {
+    reshade::log::message(reshade::log::level::error, "Tunic: could not remove window-thread callback.");
+  }
+  camera_install_hook = nullptr;
+}
+
+void OnPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain, const reshade::api::rect*,
+               const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
+  if (camera_host == nullptr && IsTemporalRequested() && swapchain->get_device()->get_api() == reshade::api::device_api::d3d11
+      && (!fg_startup_proxy || renodx::utils::device_proxy::IsSelectedHostSwapchain(swapchain))) {
+    DWORD process = 0;
+    const DWORD thread = GetWindowThreadProcessId(static_cast<HWND>(swapchain->get_hwnd()), &process);
+    if (thread != 0 && process == GetCurrentProcessId()) {
+      camera_host = swapchain;
+      if (!camera_installed) {
+        camera_install_hook = SetWindowsHookExW(WH_CALLWNDPROC, OnCameraThreadMessage, nullptr, thread);
+        if (!camera_install_hook) reshade::log::message(reshade::log::level::error, "Tunic: could not schedule camera installation on the window thread.");
+      }
+    }
+  }
+  if (swapchain != camera_host) return;
+  if (camera_install_hook && camera_installed && UnhookWindowsHookEx(camera_install_hook)) camera_install_hook = nullptr;
+  renodx::mods::dlss::unity_frame_capture::Publish(temporal_frame_index);
+  dlaa.PublishDiagnostics(swapchain->get_device(), temporal_frame_index, captured_depth, captured_motion, fg_request);
+  const auto& scene = renodx::mods::dlss::unity_frame_capture::capture;
+  if (IsFrameGenerationEnabled() && scene.valid && scene.device == swapchain->get_device()
+      && fg_temporal.frame_index == temporal_frame_index && captured_depth.FrameIndex() == temporal_frame_index
+      && motion_capture_frame == temporal_frame_index) {
+    previous_fg_vp = captured_fg_vp;
+    previous_fg_frame = temporal_frame_index;
+  } else {
+    fg_temporal = {};
+    previous_fg_frame = 0;
+  }
+  renodx::utils::unity::SetMainCameraJitterEnabled(dlaa.HasOutput(temporal_frame_index));
+  ++temporal_frame_index;
 }
 
 }  // namespace
@@ -408,13 +671,25 @@ extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {
-    case DLL_PROCESS_ATTACH:
+    case DLL_PROCESS_ATTACH: {
       if (!reshade::register_addon(h_module)) return FALSE;
+      renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
+
+      auto dlaa_controls = dlaa.CreateSettings(renodx::utils::unity::SetMainCameraJitterEnabled);
+      settings.insert(settings.end(), dlaa_controls.begin(), dlaa_controls.end());
+      auto fg_controls = renodx::mods::dlss::CreateFrameGenerationSettings(&fg_request, true);
+      fg_controls.back()->on_draw = [draw_status = fg_controls.back()->on_draw]() {
+        if (fg_request.IsRequested() && !fg_startup_proxy) {
+          ImGui::TextUnformatted("Frame Generation: Restart required");
+          return false;
+        }
+        return draw_status();
+      };
+      settings.insert(settings.end(), fg_controls.begin(), fg_controls.end());
 
       renodx::mods::swapchain::use_resource_cloning = true;
-      renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __swap_chain_proxy_vertex_shader;
-      renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __swap_chain_proxy_pixel_shader;
 
+      renodx::mods::swapchain::block_focus_loss = true;
       // Always upgrade first of format
       renodx::mods::swapchain::use_resource_cloning = true;
       renodx::mods::swapchain::swap_chain_upgrade_targets.push_back({
@@ -429,20 +704,56 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           .new_format = reshade::api::format::r16g16b16a16_float,
       });
 
-      reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      output::detect_peak = true;
+      reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::register_event<reshade::addon_event::present>(OnPresent);
 
       break;
+    }
     case DLL_PROCESS_DETACH:
-      reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-      reshade::unregister_addon(h_module);
+      if (fg_startup_proxy) {
+        renodx::utils::device_proxy::UnregisterBeforeDestroyCallback(ResetReconstruction);
+        ResetReconstruction();
+        fg_request.Use(fdw_reason);
+      }
+      if (camera_host != nullptr) OnDestroySwapchain(camera_host, false);
+      reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::unregister_event<reshade::addon_event::present>(OnPresent);
       break;
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    renodx::mods::swapchain::SetUseHDR10();
+    fg_startup_proxy = fg_request.IsRequested();
+    if (fg_startup_proxy) {
+      renodx::mods::streamline::ConfigureFeatures({.source_api = reshade::api::device_api::d3d11, .frame_generation = true});
+      renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
+      renodx::mods::swapchain::expected_constant_buffer_index = 13;
+      renodx::mods::swapchain::swap_chain_proxy_shaders = {
+          {reshade::api::device_api::d3d11, {.vertex_shader = __fg_output_vertex_dx11, .pixel_shader = __fg_output_dx11}},
+          {reshade::api::device_api::d3d12, {.vertex_shader = __fg_output_vertex_dx12, .pixel_shader = __fg_output_dx12}},
+      };
+    } else {
+      renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __swap_chain_proxy_vertex_shader;
+      renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __swap_chain_proxy_pixel_shader;
+    }
+  }
+  renodx::mods::dlss::unity_frame_capture::Use(fdw_reason);
 
+  output::Use<shader_injection>(fdw_reason);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
+  if (fdw_reason == DLL_PROCESS_ATTACH && fg_startup_proxy) {
+    fg_request.Use(fdw_reason, {.project_id = "823405a8-6bcf-40b7-9e60-e4a732cda096", .engine_version = "2020.3.17",
+                                .log_label = "Tunic Streamline", .load_debug_ui = false}, GetFrameCapture);
+    renodx::utils::device_proxy::RegisterBeforeDestroyCallback(ResetReconstruction);
+  }
 
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
+  if (fdw_reason == DLL_PROCESS_DETACH) {
+    renodx::utils::dlss::debug::UseTaggedResources(fdw_reason);
+    reshade::unregister_addon(h_module);
+  }
   return TRUE;
 }
