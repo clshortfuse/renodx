@@ -65,14 +65,14 @@ using flat_hash_set = gtl::flat_hash_set<
     Equal,
     platform::ProcessAllocator<Key>>;
 
-template <typename Key, typename Value, typename Mutex = gtl::NullMutex>
+template <typename Key, typename Value, typename Mutex = gtl::NullMutex, size_t N = data::THREAD_COUNT>
 using parallel_node_hash_map = gtl::parallel_node_hash_map<
     Key,
     Value,
     gtl::Hash<Key>,
     gtl::EqualTo<Key>,
     platform::ProcessAllocator<std::pair<const Key, Value>>,
-    data::THREAD_COUNT,
+    N,
     Mutex>;
 
 template <typename Key, typename Value, typename Mutex = gtl::NullMutex>

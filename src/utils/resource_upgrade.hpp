@@ -121,11 +121,13 @@ inline void UpdateResourceViewsCloneState(
     const ViewHandles& view_handles,
     const bool enabled,
     const bool can_deactivate,
-    utils::resource::ResourceUpgradeInfo* clone_target = nullptr) {
+    utils::resource::ResourceUpgradeInfo* clone_target = nullptr,
+    const uint64_t owner_resource = 0u) {
   for (const auto view_handle : view_handles) {
     if (view_handle == 0u) continue;
-    utils::resource::UpdateResourceViewInfo({view_handle}, [enabled, can_deactivate, clone_target](utils::resource::ResourceViewInfo* view_info) {
+    utils::resource::UpdateResourceViewInfo({view_handle}, [enabled, can_deactivate, clone_target, owner_resource](utils::resource::ResourceViewInfo* view_info) {
       if (view_info->destroyed || view_info->is_clone) return;
+      if (owner_resource != 0u && view_info->original_resource.handle != owner_resource) return;
       view_info->clone_enabled = enabled;
       view_info->clone_can_deactivate = can_deactivate;
       if (clone_target != nullptr) {
@@ -159,7 +161,7 @@ struct PendingResourceViewDestroyKey {
 
 static thread_local std::set<PendingResourceDestroyKey> pending_resource_destroys;
 static thread_local std::set<PendingResourceViewDestroyKey> pending_resource_view_destroys;
-static thread_local std::vector<uint64_t> pending_resource_view_clone_states;
+static thread_local std::vector<std::pair<uint64_t, uint64_t>> pending_resource_view_clone_states;
 
 static bool CanDestroyResourcesForDevice(const reshade::api::device* device) {
   if (device == nullptr) return false;
@@ -241,11 +243,13 @@ inline bool ActivateCloneHotSwap(
 #endif
     info->clone_enabled = true;
     info->clone_can_deactivate = true;
-    view_handles.assign(info->resource_view_handles.begin(), info->resource_view_handles.end());
+    if (!info->resource_view_handles.empty()) {
+      view_handles.assign(info->resource_view_handles.begin(), info->resource_view_handles.end());
+    }
     activated = true;
   });
-  if (activated) {
-    UpdateResourceViewsCloneState(view_handles, true, true, clone_target);
+  if (activated && !view_handles.empty()) {
+    UpdateResourceViewsCloneState(view_handles, true, true, clone_target, resource.handle);
   }
 
   return activated;
@@ -271,11 +275,13 @@ inline bool DeactivateCloneHotSwap(
     if (!info->clone_enabled) return;
     info->clone_enabled = false;
     info->clone_can_deactivate = false;
-    view_handles.assign(info->resource_view_handles.begin(), info->resource_view_handles.end());
+    if (!info->resource_view_handles.empty()) {
+      view_handles.assign(info->resource_view_handles.begin(), info->resource_view_handles.end());
+    }
     deactivated = true;
   });
-  if (deactivated) {
-    UpdateResourceViewsCloneState(view_handles, false, false);
+  if (deactivated && !view_handles.empty()) {
+    UpdateResourceViewsCloneState(view_handles, false, false, nullptr, resource.handle);
   }
 
   return deactivated;
@@ -518,7 +524,9 @@ inline reshade::api::resource GetResourceClone(
       if (!info->clone_enabled) {
         info->clone_enabled = true;
         info->clone_can_deactivate = false;
-        view_handles.assign(info->resource_view_handles.begin(), info->resource_view_handles.end());
+        if (!info->resource_view_handles.empty()) {
+          view_handles.assign(info->resource_view_handles.begin(), info->resource_view_handles.end());
+        }
         activated = true;
       }
       if (info->clone.handle != 0u) {
@@ -531,8 +539,8 @@ inline reshade::api::resource GetResourceClone(
       }
     });
     if (!found) return {0u};
-    if (activated) {
-      UpdateResourceViewsCloneState(view_handles, true, false, target);
+    if (activated && !view_handles.empty()) {
+      UpdateResourceViewsCloneState(view_handles, true, false, target, resource.handle);
     }
   } else {
     const auto found = utils::resource::GetResourceInfo(resource, [&](const utils::resource::ResourceInfo& info) {
@@ -696,6 +704,35 @@ inline reshade::api::resource_view CloneResourceView(
     return existing_clone;
   }
 
+  bool parent_clone_alive = false;
+  utils::resource::UpdateResourceInfo(view_info_snapshot->original_resource, [&](utils::resource::ResourceInfo* info) {
+    if (info->destroyed || info->clone.handle != resource_clone.handle) return;
+    info->resource_view_handles.insert(view.handle);
+    parent_clone_alive = true;
+  });
+  if (!parent_clone_alive) {
+    bool cleared_clone = false;
+    utils::resource::UpdateResourceViewInfo(view, [&](utils::resource::ResourceViewInfo* info) {
+      if (info->clone.handle != created_clone.handle) return;
+      info->clone = {};
+      info->clone_resource = {};
+      info->clone_desc = {};
+      info->clone_target = nullptr;
+      info->clone_enabled = false;
+      info->clone_can_deactivate = false;
+      cleared_clone = true;
+    });
+    if (cleared_clone) {
+      utils::resource::UpdateResourceViewInfo(created_clone, [&](utils::resource::ResourceViewInfo* info) {
+        info->destroyed = true;
+      });
+      if (CanDestroyResourcesForDevice(view_info_snapshot->device)) {
+        view_info_snapshot->device->destroy_resource_view(created_clone);
+      }
+    }
+    return {0u};
+  }
+
 #ifdef DEBUG_LEVEL_1
   {
     std::stringstream s;
@@ -721,7 +758,12 @@ inline reshade::api::resource_view GetResourceViewClone(
     assert(!info.destroyed && "GetResourceViewClone called on destroyed resource view.");
     if (info.destroyed || info.is_clone) return;
     if (info.original_resource.handle == 0u) return;
-    if (!info.clone_enabled && options.require_enabled && !options.activate) return;
+    if (options.require_enabled && !options.activate) {
+      const bool clone_enabled = info.resource_entry != nullptr
+                                     ? info.resource_entry->clone_enabled.load(std::memory_order_acquire)
+                                     : info.clone_enabled;
+      if (!clone_enabled) return;
+    }
 
     if (info.clone.handle != 0u) {
       // Use created clone
@@ -1511,8 +1553,11 @@ inline void OnInitResourceInfo(renodx::utils::resource::ResourceInfo* resource_i
 // Called under tracked-info access; OnAfterDestroy drains the scheduled objects
 // after that access ends. This does not destroy the original resource or view.
 inline void ReleaseResourceClone(utils::resource::ResourceInfo* info) {
-  for (const auto view : info->resource_view_handles) {
-    pending_resource_view_clone_states.push_back(view);
+  if (!info->resource_view_handles.empty()) {
+    for (const auto view : info->resource_view_handles) {
+      pending_resource_view_clone_states.emplace_back(info->resource.handle, view);
+    }
+    info->resource_view_handles.clear();
   }
   if (info->clone.handle != 0u) {
     pending_resource_destroys.insert({.device = info->device, .resource = info->clone});
@@ -2589,7 +2634,7 @@ inline void OnAfterDestroy() {
 
   draining = true;
 
-  static thread_local std::vector<uint64_t> resource_view_clone_states;
+  static thread_local std::vector<std::pair<uint64_t, uint64_t>> resource_view_clone_states;
   static thread_local std::set<PendingResourceViewDestroyKey> resource_view_destroys;
   static thread_local std::set<PendingResourceDestroyKey> resource_destroys;
 
@@ -2598,8 +2643,9 @@ inline void OnAfterDestroy() {
          || !pending_resource_destroys.empty()) {
     if (!pending_resource_view_clone_states.empty()) {
       resource_view_clone_states.swap(pending_resource_view_clone_states);
-      for (const auto view : resource_view_clone_states) {
-        utils::resource::UpdateResourceViewInfo({view}, [](auto* info) {
+      for (const auto& [owner_resource, view] : resource_view_clone_states) {
+        utils::resource::UpdateResourceViewInfo({view}, [owner_resource](auto* info) {
+          if (info->original_resource.handle != owner_resource) return;
           ReleaseResourceViewClone(info);
         });
       }
@@ -2652,9 +2698,13 @@ inline void DeactivateClone(reshade::api::resource original) {
     if (info->destroyed || info->is_clone) return;
     info->clone_enabled = false;
     info->clone_can_deactivate = false;
-    views.assign(info->resource_view_handles.begin(), info->resource_view_handles.end());
+    if (!info->resource_view_handles.empty()) {
+      views.assign(info->resource_view_handles.begin(), info->resource_view_handles.end());
+    }
   });
-  UpdateResourceViewsCloneState(views, false, false);
+  if (!views.empty()) {
+    UpdateResourceViewsCloneState(views, false, false, nullptr, original.handle);
+  }
 }
 
 // Call after retiring GPU use. Destroy clones and views, not their originals;

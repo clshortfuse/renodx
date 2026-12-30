@@ -7,12 +7,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <limits>
 #include <optional>
 #include <ranges>
 #include <shared_mutex>
 #include <sstream>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -335,6 +337,18 @@ struct ResourceInfo {
   void* proxy_shared_resource_record = nullptr;
 };
 
+struct ResourceEntry {
+  std::atomic<bool> clone_enabled = false;
+  std::atomic<ResourceUpgradeInfo*> clone_target = nullptr;
+  ResourceInfo data;
+
+  ResourceEntry() = default;
+  explicit ResourceEntry(ResourceInfo info)
+      : clone_enabled(info.clone_enabled),
+        clone_target(info.clone_target),
+        data(std::move(info)) {}
+};
+
 struct ResourceViewInfo {
   reshade::api::device* device = nullptr;
 
@@ -351,6 +365,7 @@ struct ResourceViewInfo {
   reshade::api::resource original_resource = {0u};
   reshade::api::resource clone_resource = {0u};
   ResourceInfo* resource_info = nullptr;
+  const ResourceEntry* resource_entry = nullptr;
   ResourceUpgradeInfo* clone_target = nullptr;
   ResourceUpgradeInfo* upgrade_target = nullptr;
   reshade::api::resource_usage usage = reshade::api::resource_usage::undefined;
@@ -358,8 +373,8 @@ struct ResourceViewInfo {
   bool is_swap_chain = false;
 };
 
-using ResourceInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceInfo, platform::SharedMutex>;
-using ResourceViewInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceViewInfo, platform::SharedMutex>;
+using ResourceInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceEntry, platform::SharedMutex, 6>;
+using ResourceViewInfoMap = cross_addon::parallel_node_hash_map<uint64_t, ResourceViewInfo, platform::SharedMutex, 6>;
 
 template <typename T>
 using TypedCallback = void (*)(T*);
@@ -370,7 +385,7 @@ using CallbackList = cross_addon::vector<TypedCallback<T>>;
 using VoidCallback = void (*)();
 using VoidCallbackList = cross_addon::vector<VoidCallback>;
 
-struct __declspec(uuid("e7b4c912-3f68-4a5d-8e21-9c0b6f4a1d83")) SharedData {
+struct __declspec(uuid("f4c2a819-7b5d-4e31-a604-8d9e1f3b5c27")) SharedData {
   ResourceInfoMap resource_infos;
   ResourceViewInfoMap resource_view_infos;
 
@@ -458,15 +473,40 @@ static void DispatchAfterDestroyCallbacks() {
   }
 }
 
+namespace internal {
+
+struct LastResourceCache {
+  const SharedData* shared_data = nullptr;
+  uint64_t handle = 0u;
+  ResourceEntry* entry = nullptr;
+};
+
+static thread_local LastResourceCache last_resource_cache = {};
+
+inline void CacheLastResourceEntry(uint64_t handle, ResourceEntry* entry) {
+  last_resource_cache = {
+      .shared_data = shared.data,
+      .handle = handle,
+      .entry = entry,
+  };
+}
+
+inline void SyncResourceEntryAtomics(ResourceEntry* entry) {
+  entry->clone_enabled.store(entry->data.clone_enabled, std::memory_order_release);
+  entry->clone_target.store(entry->data.clone_target, std::memory_order_release);
+}
+
+}  // namespace internal
+
 [[deprecated("Use GetResourceInfo<F>")]] [[nodiscard]]
 inline ResourceInfo* GetResourceInfo(const reshade::api::resource& resource, const bool& create = false) {
   if (create) {
     auto [pointer, inserted] = shared.data->resource_infos.try_emplace_p(resource.handle, ResourceInfo({.resource = resource}));
-    return &pointer->second;
+    return &pointer->second.data;
   }
   ResourceInfo* info = nullptr;
-  shared.data->resource_infos.if_contains(resource.handle, [&info](std::pair<const uint64_t, ResourceInfo>& pair) {
-    info = &pair.second;
+  shared.data->resource_infos.if_contains(resource.handle, [&info](std::pair<const uint64_t, ResourceEntry>& pair) {
+    info = &pair.second.data;
   });
   if (info == nullptr) {
     log::e("utils::resource::GetResourceInfo(Resource not found for handle: ",
@@ -480,11 +520,11 @@ inline ResourceInfo* GetResourceInfo(const reshade::api::resource& resource, con
 inline ResourceInfo* GetResourceInfoUnsafe(const reshade::api::resource& resource, const bool& create = false) {
   if (create) {
     auto [pointer, inserted] = shared.data->resource_infos.try_emplace_p(resource.handle, ResourceInfo({.resource = resource}));
-    return &pointer->second;
+    return &pointer->second.data;
   }
   ResourceInfo* data = nullptr;
-  shared.data->resource_infos.if_contains_unsafe(resource.handle, [&data](std::pair<const uint64_t, ResourceInfo>& pair) {
-    data = &pair.second;
+  shared.data->resource_infos.if_contains_unsafe(resource.handle, [&data](std::pair<const uint64_t, ResourceEntry>& pair) {
+    data = &pair.second.data;
   });
   if (data == nullptr) {
     log::e("utils::resource::GetResourceInfoUnsafe(Resource not found for handle: ",
@@ -499,8 +539,9 @@ template <typename F>
 inline bool GetResourceInfo(const reshade::api::resource& resource, F&& f) {
   assert(resource.handle != 0u && "Cannot get ResourceInfo for a resource with null handle.");
 
-  return shared.data->resource_infos.if_contains(resource.handle, [&f](const std::pair<const uint64_t, ResourceInfo>& pair) {
-    std::forward<F>(f)(pair.second);
+  return shared.data->resource_infos.if_contains(resource.handle, [&f, resource](std::pair<const uint64_t, ResourceEntry>& pair) {
+    internal::CacheLastResourceEntry(resource.handle, &pair.second);
+    std::forward<F>(f)(pair.second.data);
   });
 }
 
@@ -509,10 +550,11 @@ inline bool GetLiveResourceInfo(const reshade::api::resource& resource, F&& f) {
   assert(resource.handle != 0u && "Cannot get ResourceInfo for a resource with null handle.");
 
   bool found_live = false;
-  shared.data->resource_infos.if_contains(resource.handle, [&f, &found_live](const std::pair<const uint64_t, ResourceInfo>& pair) {
-    if (pair.second.destroyed) return;
+  shared.data->resource_infos.if_contains(resource.handle, [&f, &found_live, resource](std::pair<const uint64_t, ResourceEntry>& pair) {
+    if (pair.second.data.destroyed) return;
+    internal::CacheLastResourceEntry(resource.handle, &pair.second);
     found_live = true;
-    std::forward<F>(f)(pair.second);
+    std::forward<F>(f)(pair.second.data);
   });
   return found_live;
 }
@@ -521,8 +563,10 @@ template <typename F>
 inline bool UpdateResourceInfo(const reshade::api::resource& resource, F&& f) {
   assert(resource.handle != 0u && "Cannot update ResourceInfo for a resource with null handle.");
 
-  return shared.data->resource_infos.modify_if(resource.handle, [&f](std::pair<const uint64_t, ResourceInfo>& pair) {
-    std::forward<F>(f)(&pair.second);
+  return shared.data->resource_infos.modify_if(resource.handle, [&f, resource](std::pair<const uint64_t, ResourceEntry>& pair) {
+    std::forward<F>(f)(&pair.second.data);
+    internal::SyncResourceEntryAtomics(&pair.second);
+    internal::CacheLastResourceEntry(resource.handle, &pair.second);
   });
 }
 
@@ -532,13 +576,15 @@ inline bool UpsertResourceInfo(const reshade::api::resource& resource, F&& f) {
 
   return shared.data->resource_infos.lazy_emplace_l(
       resource.handle,
-      [&](std::pair<const uint64_t, ResourceInfo>& pair) {
-        std::forward<F>(f)(&pair.second, false);
+      [&](std::pair<const uint64_t, ResourceEntry>& pair) {
+        std::forward<F>(f)(&pair.second.data, false);
+        internal::SyncResourceEntryAtomics(&pair.second);
+        internal::CacheLastResourceEntry(resource.handle, &pair.second);
       },
       [&](const ResourceInfoMap::constructor& ctor) {
         ResourceInfo data = {.resource = resource};
         std::forward<F>(f)(&data, true);
-        ctor(resource.handle, data);
+        ctor(std::piecewise_construct, std::forward_as_tuple(resource.handle), std::forward_as_tuple(std::move(data)));
       });
 }
 
@@ -707,8 +753,8 @@ inline bool UpsertResourceViewInfo(const reshade::api::resource_view& view, F&& 
 
 template <typename F>
 inline void ForEachResourceInfo(F&& f) {
-  shared.data->resource_infos.for_each([&f](const std::pair<const uint64_t, ResourceInfo>& pair) {
-    std::forward<F>(f)(pair.second);
+  shared.data->resource_infos.for_each([&f](const std::pair<const uint64_t, ResourceEntry>& pair) {
+    std::forward<F>(f)(pair.second.data);
   });
 }
 
@@ -1080,10 +1126,10 @@ inline bool OnUpdateTextureRegion(
   });
   if (!found || !signature.has_value()) return false;
 
-  shared.data->resource_infos.modify_if(dest.handle, [&device, &signature](std::pair<const uint64_t, ResourceInfo>& pair) {
-    if (pair.second.destroyed) return;
-    if (pair.second.device != device) return;
-    pair.second.latest_upload = signature;
+  shared.data->resource_infos.modify_if(dest.handle, [&device, &signature](std::pair<const uint64_t, ResourceEntry>& pair) {
+    if (pair.second.data.destroyed) return;
+    if (pair.second.data.device != device) return;
+    pair.second.data.latest_upload = signature;
   });
   return false;
 }
@@ -1298,18 +1344,30 @@ inline void OnInitResourceView(
   bool has_populated_resource_desc = false;
 
   if (resource.handle != 0u) {
-    const auto found = UpdateResourceInfo(resource, [&](ResourceInfo* resource_info) {
-      resource_info->resource_view_handles.insert(view.handle);
-      new_data.resource_info = resource_info;
-      new_data.usage = NormalizeResourceViewUsage(device, new_data.usage, resource_info->desc);
-      new_data.clone_target = resource_info->clone_target;
-      new_data.clone_enabled = resource_info->clone_enabled;
-      new_data.clone_can_deactivate = resource_info->clone_can_deactivate;
-      new_data.is_swap_chain = resource_info->is_swap_chain;
-      populated_resource_desc = resource_info->desc;
+    ResourceEntry* resource_entry = nullptr;
+    if (internal::last_resource_cache.shared_data == shared.data
+        && internal::last_resource_cache.handle == resource.handle) {
+      resource_entry = internal::last_resource_cache.entry;
+    } else {
+      shared.data->resource_infos.if_contains(resource.handle, [&resource_entry](std::pair<const uint64_t, ResourceEntry>& pair) {
+        resource_entry = &pair.second;
+      });
+      if (resource_entry != nullptr) {
+        internal::CacheLastResourceEntry(resource.handle, resource_entry);
+      }
+    }
+    if (resource_entry != nullptr) {
+      // Creation-time fields on ResourceInfo are immutable while the resource is alive;
+      // mutable clone_target / clone_enabled are published atomically on ResourceEntry.
+      new_data.resource_info = &resource_entry->data;
+      new_data.resource_entry = resource_entry;
+      new_data.usage = NormalizeResourceViewUsage(device, new_data.usage, resource_entry->data.desc);
+      new_data.clone_target = resource_entry->clone_target.load(std::memory_order_acquire);
+      new_data.clone_enabled = resource_entry->clone_enabled.load(std::memory_order_acquire);
+      new_data.is_swap_chain = resource_entry->data.is_swap_chain;
+      populated_resource_desc = resource_entry->data.desc;
       has_populated_resource_desc = true;
-    });
-    if (!found || !has_populated_resource_desc) {
+    } else {
       populated_resource_desc = device->get_resource_desc(resource);
       has_populated_resource_desc = true;
 #ifdef DEBUG_LEVEL_1
@@ -1338,6 +1396,7 @@ inline void OnInitResourceView(
   bool inserted = false;
   bool was_destroyed = false;
   bool should_run_after_destroy_callbacks = false;
+  reshade::api::resource old_cloned_original_resource = {0u};
   UpsertResourceViewInfo(view, [&](ResourceViewInfo* info, const bool was_inserted) {
     inserted = was_inserted;
     if (!was_inserted) {
@@ -1351,26 +1410,38 @@ inline void OnInitResourceView(
         s << ")";
         reshade::log::message(reshade::log::level::debug, s.str().c_str());
 #endif
+        const bool had_clone = info->clone.handle != 0u;
+        const bool had_fallback = !info->is_clone && info->fallback.handle != 0u;
+        if (had_clone) {
+          old_cloned_original_resource = info->original_resource;
+        }
         DispatchCallbacks<ResourceViewInfo, &SharedData::on_destroy_resource_view_info_callbacks>(info);
-        should_run_after_destroy_callbacks = true;
+        should_run_after_destroy_callbacks = had_clone || had_fallback;
       }
     }
 
     *info = new_data;
     DispatchCallbacks<ResourceViewInfo, &SharedData::on_init_resource_view_info_callbacks>(info);
   });
+  if (old_cloned_original_resource.handle != 0u) {
+    UpdateResourceInfo(old_cloned_original_resource, [&](ResourceInfo* resource_info) {
+      resource_info->resource_view_handles.erase(view.handle);
+    });
+  }
   if (should_run_after_destroy_callbacks) {
     DispatchAfterDestroyCallbacks();
   }
 }
 
 // Same notification/locking contract as TransitionResourceToDestroyed. Removes the
-// original-resource view association after releasing the view entry lock.
+// original-resource clone-view association after releasing the view entry lock.
 [[nodiscard]] inline DestroyTrackingResult TransitionResourceViewToDestroyed(reshade::api::device* device, reshade::api::resource_view view) {
   if (view.handle == 0u || device == nullptr) return DestroyTrackingResult::INVALID;
 
   auto result = DestroyTrackingResult::ALREADY_DESTROYED;
-  reshade::api::resource original_resource = {0u};
+  bool had_clone = false;
+  bool had_fallback = false;
+  reshade::api::resource cloned_original_resource = {0u};
   const auto found = UpdateResourceViewInfo(view, [&](ResourceViewInfo* resource_view_info) {
     if (resource_view_info->destroyed) return;
 
@@ -1381,18 +1452,22 @@ inline void OnInitResourceView(
       assert(resource_view_info->device == device && resource_view_info->view.handle == view.handle);
       return;
     }
-    original_resource = resource_view_info->original_resource;
+    had_clone = resource_view_info->clone.handle != 0u;
+    had_fallback = !resource_view_info->is_clone && resource_view_info->fallback.handle != 0u;
+    if (had_clone) {
+      cloned_original_resource = resource_view_info->original_resource;
+    }
     resource_view_info->destroyed = true;
     result = DestroyTrackingResult::DESTROYED;
     DispatchCallbacks<ResourceViewInfo, &SharedData::on_destroy_resource_view_info_callbacks>(resource_view_info);
     assert(resource_view_info->view.handle != 0u);
   });
-  if (original_resource.handle != 0u) {
-    UpdateResourceInfo(original_resource, [&](ResourceInfo* resource_info) {
+  if (cloned_original_resource.handle != 0u) {
+    UpdateResourceInfo(cloned_original_resource, [&](ResourceInfo* resource_info) {
       resource_info->resource_view_handles.erase(view.handle);
     });
   }
-  if (result == DestroyTrackingResult::DESTROYED) {
+  if (result == DestroyTrackingResult::DESTROYED && (had_clone || had_fallback)) {
     DispatchAfterDestroyCallbacks();
   }
   return (found ? result : DestroyTrackingResult::UNTRACKED);

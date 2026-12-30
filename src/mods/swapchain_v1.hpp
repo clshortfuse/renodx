@@ -673,11 +673,13 @@ inline reshade::api::resource CloneResource(utils::resource::ResourceInfo* resou
 
       assert(resource_info->proxy_resource.handle != 0u);
 
-      renodx::utils::resource::shared.data->resource_infos[resource_info->proxy_resource.handle] = {
-          .device = proxy_device_reshade,
-          .desc = new_desc,
-          .resource = resource_info->resource,
-      };
+      renodx::utils::resource::UpsertResourceInfo(resource_info->proxy_resource, [&](renodx::utils::resource::ResourceInfo* info, const bool) {
+        *info = {
+            .device = proxy_device_reshade,
+            .desc = new_desc,
+            .resource = resource_info->resource,
+        };
+      });
 
       // shared handle can now be used in opengl
     }
@@ -694,15 +696,17 @@ inline reshade::api::resource CloneResource(utils::resource::ResourceInfo* resou
           &resource_clone,
           shared_handle)) {
     auto extra_ram = renodx::utils::resource::ComputeTextureSize(new_desc);
-    utils::resource::shared.data->resource_infos[resource_clone.handle] = {
-        .device = device,
-        .desc = new_desc,
-        .resource = resource_clone,
-        .fallback = resource_info->resource,
-        .is_clone = true,
-        .extra_vram = extra_ram,
-        .initial_state = initial_state,
-    };
+    utils::resource::UpsertResourceInfo(resource_clone, [&](utils::resource::ResourceInfo* info, const bool) {
+      *info = {
+          .device = device,
+          .desc = new_desc,
+          .resource = resource_clone,
+          .fallback = resource_info->resource,
+          .is_clone = true,
+          .extra_vram = extra_ram,
+          .initial_state = initial_state,
+      };
+    });
 
 #ifdef DEBUG_LEVEL_1
     {
