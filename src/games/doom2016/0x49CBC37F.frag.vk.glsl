@@ -365,7 +365,12 @@ void main()
     if (hdr)
     {
         // Linear scRGB uses Rec.709 primaries with 1.0 equal to 80 nits.
-        vec3 nits = SRGBlinear(max(out_FragColor0.rgb, vec3(0.0))) * settings.paper_white;
+        // Gamma correction: decode the SDR-referred signal with 2.2/2.4 instead of sRGB.
+        vec3 encoded = max(out_FragColor0.rgb, vec3(0.0));
+        vec3 decoded = settings.gamma_correction == 1.0 ? pow(encoded, vec3(2.2))
+                     : settings.gamma_correction == 2.0 ? pow(encoded, vec3(2.4))
+                                                        : SRGBlinear(encoded);
+        vec3 nits = decoded * settings.paper_white;
         nits *= settings.peak_nits / max(settings.peak_nits, max(nits.r, max(nits.g, nits.b)));
         out_FragColor0.rgb = nits / 80.0;
     }

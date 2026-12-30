@@ -35,7 +35,7 @@ static constexpr std::uint32_t POST = 0xF600527E;
 static constexpr std::uint32_t OUTPUT = 0x49CBC37F;
 static constexpr std::size_t POST_BYTES = 54792;
 static constexpr std::size_t OUTPUT_BYTES = 22644;
-static_assert(sizeof(ShaderInjectData) == 80);
+static_assert(sizeof(ShaderInjectData) == 84);
 
 static bool MatchesTable(const reshade::api::pipeline_layout_param& param, bool post) {
   using namespace reshade::api;

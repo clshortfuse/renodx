@@ -247,6 +247,7 @@ ShaderInjectData shader_injection = {
     .psycho_vanilla_midgray = 1.f,
     .psycho_vanilla_slope = 1.f,
     .prism_output_gamut = 2.f,
+    .gamma_correction = 1.f,
 };
 
 bool IsPsychoEnabled() {
@@ -263,6 +264,7 @@ renodx::utils::settings::Settings settings = []() {
       {"ToneMapPeakNits", {.binding = &shader_injection.peak_nits, .can_reset = true}},
       {"ToneMapGameNits", {.binding = &shader_injection.paper_white}},
       {"ToneMapUINits", {.binding = &shader_injection.ui_white}},
+      {"ToneMapGammaCorrection", {.binding = &shader_injection.gamma_correction, .default_value = 1.f, .labels = {"Off (sRGB)", "2.2", "2.4"}}},
       {"ColorGradeExposure", {.binding = &shader_injection.exposure}},
       {"ColorGradeHighlights", {.binding = &shader_injection.highlights}},
       {"ColorGradeShadows", {.binding = &shader_injection.shadows}},
@@ -420,6 +422,7 @@ void OnPresetOff() {
       {"ToneMapPeakNits", 203.f},
       {"ToneMapGameNits", 203.f},
       {"ToneMapUINits", 203.f},
+      {"ToneMapGammaCorrection", 1.f},
       {"ColorGradeBlowout", 0.f},
       {"ColorGradeExposure", 1.f},
       {"ColorGradeHighlights", 50.f},

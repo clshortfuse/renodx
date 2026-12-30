@@ -22,6 +22,7 @@ struct ShaderInjectData {
   float psycho_vanilla_midgray;
   float psycho_vanilla_slope;
   float prism_output_gamut;
+  float gamma_correction;
 };
 
 #ifndef __cplusplus

@@ -48,6 +48,7 @@
 #include "./shared.h"
 #include "./bloom_blend.hpp"
 #include "./codwaw_frame_timing.hpp"
+#include "./codwaw_vision_fix.hpp"
 
 #ifndef RENODX_PSYCHO_SLIDER_LAYOUT_VERSION
 #error "CODWAW: shared.h is missing the Psycho slider layout from this package."
@@ -6437,6 +6438,8 @@ void OnPresent(reshade::api::command_queue* queue,
   if (device == nullptr) return;
 
   if (device->get_api() == reshade::api::device_api::d3d9) {
+    codwaw_vision_fix::SetForceHdrColorGradePass(IsCustomToneMapperEnabled());
+    codwaw_vision_fix::Install();
     NotifyCoDWaWD3D9Present();
   }
 
@@ -7034,6 +7037,7 @@ for (const auto old_format : scene_intermediate_formats) {
       cod_high_polling_mouse::original_co_create_instance = nullptr;
       codwaw_plutonium_mouse_fix::Shutdown();
       cod_high_polling_mouse::Shutdown();
+      codwaw_vision_fix::Shutdown();
       ShutdownCoDWaWSyncFix();
       ClearDX9ReadbackOptimizationCaches();
 #if 0  // Automatic DX9 output unclamper disabled
