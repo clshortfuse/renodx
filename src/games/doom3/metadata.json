@@ -1,0 +1,11 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "doom3",
+  "title": "Doom 3",
+  "status": "experimental",
+  "deploy": {
+    "architecture": [
+      "x86"
+    ]
+  }
+}
