@@ -662,6 +662,12 @@ float4 main(
       float _808 = _807 + _800;
       float _809 = _804 + _798;
       float _810 = _809 + _801;
+      // CUSTOM: Scene Grading strength for the game's color correction
+      if (nte::UseCustomSceneGrading(cb0_044w)) {
+        _806 = lerp(_439, _806, RENODX_COLOR_GRADE_STRENGTH);
+        _808 = lerp(_440, _808, RENODX_COLOR_GRADE_STRENGTH);
+        _810 = lerp(_441, _810, RENODX_COLOR_GRADE_STRENGTH);
+      }
       float _823 = _806 * (WorkingColorSpace_192[0].x);
       float _824 = mad((WorkingColorSpace_192[0].y), _808, _823);
       float _825 = mad((WorkingColorSpace_192[0].z), _810, _824);
@@ -3312,6 +3318,12 @@ float4 main(
   float _808 = _807 + _800;
   float _809 = _804 + _798;
   float _810 = _809 + _801;
+  // CUSTOM: Scene Grading strength for the game's color correction
+  if (nte::UseCustomSceneGrading(cb0_044w)) {
+    _806 = lerp(_439, _806, RENODX_COLOR_GRADE_STRENGTH);
+    _808 = lerp(_440, _808, RENODX_COLOR_GRADE_STRENGTH);
+    _810 = lerp(_441, _810, RENODX_COLOR_GRADE_STRENGTH);
+  }
   float _823 = _806 * (WorkingColorSpace_192[0].x);
   float _824 = mad((WorkingColorSpace_192[0].y), _808, _823);
   float _825 = mad((WorkingColorSpace_192[0].z), _810, _824);

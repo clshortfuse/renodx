@@ -671,6 +671,12 @@ float4 main(
       float _810 = _809 + _802;
       float _811 = _806 + _800;
       float _812 = _811 + _803;
+      // CUSTOM: Scene Grading strength for the game's color correction
+      if (nte::UseCustomSceneGrading(cb0_044w)) {
+        _808 = lerp(_441, _808, RENODX_COLOR_GRADE_STRENGTH);
+        _810 = lerp(_442, _810, RENODX_COLOR_GRADE_STRENGTH);
+        _812 = lerp(_443, _812, RENODX_COLOR_GRADE_STRENGTH);
+      }
       float _825 = _808 * (WorkingColorSpace_192[0].x);
       float _826 = mad((WorkingColorSpace_192[0].y), _810, _825);
       float _827 = mad((WorkingColorSpace_192[0].z), _812, _826);
@@ -1147,6 +1153,12 @@ float4 main(
                     float _1288 = select(_1285, _1282, _1264);
                     float _1289 = select(_1286, _1283, _1265);
                     float _1290 = select(_1287, _1284, _1266);
+                    // CUSTOM: Scene Grading strength for the strip LUT (_1185.. hold its linear input)
+                    if (nte::UseCustomSceneGrading(cb0_044w)) {
+                      _1288 = lerp(_1185, _1288, RENODX_COLOR_GRADE_STRENGTH);
+                      _1289 = lerp(_1186, _1289, RENODX_COLOR_GRADE_STRENGTH);
+                      _1290 = lerp(_1187, _1290, RENODX_COLOR_GRADE_STRENGTH);
+                    }
                     // CUSTOM: extend highlights after the strip LUT
                     _1288 *= custom_scale.r;
                     _1289 *= custom_scale.g;
@@ -3428,6 +3440,12 @@ float4 main(
   float _810 = _809 + _802;
   float _811 = _806 + _800;
   float _812 = _811 + _803;
+  // CUSTOM: Scene Grading strength for the game's color correction
+  if (nte::UseCustomSceneGrading(cb0_044w)) {
+    _808 = lerp(_441, _808, RENODX_COLOR_GRADE_STRENGTH);
+    _810 = lerp(_442, _810, RENODX_COLOR_GRADE_STRENGTH);
+    _812 = lerp(_443, _812, RENODX_COLOR_GRADE_STRENGTH);
+  }
   float _825 = _808 * (WorkingColorSpace_192[0].x);
   float _826 = mad((WorkingColorSpace_192[0].y), _810, _825);
   float _827 = mad((WorkingColorSpace_192[0].z), _812, _826);
@@ -3897,6 +3915,12 @@ float4 main(
   float _1288 = select(_1285, _1282, _1264);
   float _1289 = select(_1286, _1283, _1265);
   float _1290 = select(_1287, _1284, _1266);
+  // CUSTOM: Scene Grading strength for the strip LUT (_1185.. hold its linear input)
+  if (nte::UseCustomSceneGrading(cb0_044w)) {
+    _1288 = lerp(_1185, _1288, RENODX_COLOR_GRADE_STRENGTH);
+    _1289 = lerp(_1186, _1289, RENODX_COLOR_GRADE_STRENGTH);
+    _1290 = lerp(_1187, _1290, RENODX_COLOR_GRADE_STRENGTH);
+  }
   // CUSTOM: extend highlights after the strip LUT
   _1288 *= custom_scale.r;
   _1289 *= custom_scale.g;

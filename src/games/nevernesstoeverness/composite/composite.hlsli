@@ -12,7 +12,9 @@ float3 BlendUI(float4 ui, float3 scene_pq) {
       renodx::color::pq::DecodeSafe(scene_pq, RENODX_GRAPHICS_WHITE_NITS));
   float3 blended;
   if (RENODX_GAMMA_CORRECTION != 0.f) {
-    blended = renodx::color::gamma::DecodeSafe(ui.rgb + renodx::color::gamma::EncodeSafe(scene) * (1.f - ui.a));
+    blended = renodx::color::gamma::DecodeSafe(
+        ui.rgb + renodx::color::gamma::EncodeSafe(scene, CUSTOM_DISPLAY_GAMMA) * (1.f - ui.a),
+        CUSTOM_DISPLAY_GAMMA);
   } else {
     blended = renodx::color::srgb::DecodeSafe(ui.rgb + renodx::color::srgb::EncodeSafe(scene) * (1.f - ui.a));
   }
