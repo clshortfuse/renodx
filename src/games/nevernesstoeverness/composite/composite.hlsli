@@ -5,20 +5,24 @@
 
 namespace nte {
 
+// Decodes SDR UI code values to linear BT.709, 1.0 = UI white.
+float3 DecodeUI(float3 encoded) {
+  if (RENODX_GAMMA_CORRECTION != 0.f) return renodx::color::gamma::DecodeSafe(encoded, CUSTOM_DISPLAY_GAMMA);
+  return renodx::color::srgb::DecodeSafe(encoded);
+}
+
 // Blends the premultiplied UI layer over the PQ scene in transfer-encoded space, as the SDR path does.
 // Returns linear BT.2020 in nits.
 float3 BlendUI(float4 ui, float3 scene_pq) {
   float3 scene = renodx::color::bt709::from::BT2020(
       renodx::color::pq::DecodeSafe(scene_pq, RENODX_GRAPHICS_WHITE_NITS));
-  float3 blended;
+  float3 scene_encoded;
   if (RENODX_GAMMA_CORRECTION != 0.f) {
-    blended = renodx::color::gamma::DecodeSafe(
-        ui.rgb + renodx::color::gamma::EncodeSafe(scene, CUSTOM_DISPLAY_GAMMA) * (1.f - ui.a),
-        CUSTOM_DISPLAY_GAMMA);
+    scene_encoded = renodx::color::gamma::EncodeSafe(scene, CUSTOM_DISPLAY_GAMMA);
   } else {
-    blended = renodx::color::srgb::DecodeSafe(ui.rgb + renodx::color::srgb::EncodeSafe(scene) * (1.f - ui.a));
+    scene_encoded = renodx::color::srgb::EncodeSafe(scene);
   }
-  return renodx::color::bt2020::from::BT709(blended) * RENODX_GRAPHICS_WHITE_NITS;
+  return renodx::color::bt2020::from::BT709(DecodeUI(ui.rgb + scene_encoded * (1.f - ui.a))) * RENODX_GRAPHICS_WHITE_NITS;
 }
 
 // The blur chain passes through a UNORM target that clips at 1.0. The original stores linear nits / 80

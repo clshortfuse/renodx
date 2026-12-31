@@ -21,6 +21,9 @@ struct ShaderInjectData {
   float tone_map_dechroma;
   float tone_map_flare;
   float color_grade_strength;
+  float indirect_diffuse;
+  float indirect_specular;
+  float is_hdr10_output;
 };
 
 #ifndef __cplusplus
@@ -46,6 +49,9 @@ cbuffer shader_injection : register(b13, space50) {
 #define RENODX_TONE_MAP_FLARE                shader_injection.tone_map_flare
 #define RENODX_COLOR_GRADE_STRENGTH          shader_injection.color_grade_strength
 #define CUSTOM_HIGHLIGHT_COLOR               shader_injection.highlight_color
+#define CUSTOM_INDIRECT_DIFFUSE              shader_injection.indirect_diffuse
+#define CUSTOM_INDIRECT_SPECULAR             shader_injection.indirect_specular
+#define CUSTOM_IS_HDR10_OUTPUT               (shader_injection.is_hdr10_output != 0.f)
 #define CUSTOM_DISPLAY_GAMMA                 (RENODX_GAMMA_CORRECTION == 2.f ? 2.4f : 2.2f)
 
 #include "../../shaders/renodx.hlsl"

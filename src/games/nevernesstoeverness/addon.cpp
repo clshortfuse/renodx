@@ -203,6 +203,26 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.01f; },
     },
     new renodx::utils::settings::Setting{
+        .key = "LightingBounceLight",
+        .binding = &shader_injection.indirect_diffuse,
+        .default_value = 100.f,
+        .label = "Bounce Light",
+        .section = "Lighting",
+        .tooltip = "Strength of indirect diffuse light",
+        .max = 200.f,
+        .parse = [](float value) { return value * 0.01f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "LightingReflections",
+        .binding = &shader_injection.indirect_specular,
+        .default_value = 100.f,
+        .label = "Reflections",
+        .section = "Lighting",
+        .tooltip = "Strength of indirect reflections",
+        .max = 200.f,
+        .parse = [](float value) { return value * 0.01f; },
+    },
+    new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
         .label = "Requires HDR output to be enabled in the game.",
         .section = "About",
@@ -220,7 +240,11 @@ renodx::utils::settings::Settings settings = {
 };
 
 void OnPresetOff() {
-  renodx::utils::settings::UpdateSettings({{"ToneMapType", 0.f}});
+  renodx::utils::settings::UpdateSettings({
+      {"ToneMapType", 0.f},
+      {"LightingBounceLight", 100.f},
+      {"LightingReflections", 100.f},
+  });
 }
 
 bool fired_on_init_swapchain = false;
@@ -230,6 +254,18 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   fired_on_init_swapchain = true;
   auto peak = renodx::utils::swapchain::GetPeakNits(swapchain);
   if (peak.has_value()) peak_nits_setting->default_value = std::round(peak.value());
+}
+
+// The game sets its color space after creating the swapchain, so it is read on present.
+void OnPresent(
+    reshade::api::command_queue* queue,
+    reshade::api::swapchain* swapchain,
+    const reshade::api::rect* source_rect,
+    const reshade::api::rect* dest_rect,
+    uint32_t dirty_rect_count,
+    const reshade::api::rect* dirty_rects) {
+  shader_injection.is_hdr10_output =
+      swapchain->get_color_space() == reshade::api::color_space::hdr10_st2084 ? 1.f : 0.f;
 }
 
 bool initialized = false;
@@ -258,9 +294,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       }
 
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      reshade::register_event<reshade::addon_event::present>(OnPresent);
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      reshade::unregister_event<reshade::addon_event::present>(OnPresent);
       reshade::unregister_addon(h_module);
       break;
   }
