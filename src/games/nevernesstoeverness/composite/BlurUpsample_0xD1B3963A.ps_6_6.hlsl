@@ -1,0 +1,165 @@
+#include "./composite.hlsli"
+
+Texture2D<float4> t0 : register(t0);
+
+cbuffer cb0 : register(b0) {
+  float cb0_005x : packoffset(c005.x);
+  float cb0_005y : packoffset(c005.y);
+  float cb0_005z : packoffset(c005.z);
+  float cb0_005w : packoffset(c005.w);
+  float cb0_006x : packoffset(c006.x);
+  float cb0_006y : packoffset(c006.y);
+  float cb0_006z : packoffset(c006.z);
+  float cb0_006w : packoffset(c006.w);
+};
+
+SamplerState s0 : register(s0);
+
+struct OutputSignature {
+  float4 SV_Target : SV_Target;
+  float4 SV_Target_1 : SV_Target1;
+};
+
+OutputSignature main(
+  noperspective float4 TEXCOORD : TEXCOORD
+) {
+  float4 SV_Target;
+  float4 SV_Target_1;
+  float4 _17 = t0.Sample(s0, float2(TEXCOORD.x, TEXCOORD.y));
+  float _25 = TEXCOORD.x / cb0_005z;
+  float _26 = TEXCOORD.y / cb0_005w;
+  float _27 = cb0_005x * 0.5f;
+  float _28 = cb0_005y * 0.5f;
+  bool _29 = (_25 > 0.5f);
+  bool _30 = (_26 > 0.5f);
+  float _31 = select(_29, 0.0f, 1.0f);
+  float _32 = select(_30, 0.0f, 1.0f);
+  float _33 = cb0_006x - cb0_006y;
+  float _34 = _31 * _33;
+  float _35 = _34 + cb0_006y;
+  float _36 = cb0_006w - cb0_006z;
+  float _37 = _31 * _36;
+  float _38 = _37 + cb0_006z;
+  float _39 = _35 - _38;
+  float _40 = _39 * _32;
+  float _41 = _40 + _38;
+  float _42 = _25 + -0.5f;
+  float _43 = _42 * cb0_005x;
+  float _44 = _26 + -0.5f;
+  float _45 = _44 * cb0_005y;
+  float _46 = abs(_43);
+  float _47 = abs(_45);
+  float _48 = _27 - _41;
+  float _49 = _28 - _41;
+  float _50 = _46 - _48;
+  float _51 = _47 - _49;
+  bool _52 = (_50 <= 0.0f);
+  bool _53 = (_51 <= 0.0f);
+  bool _54 = _52 || _53;
+  float _55 = float((bool)_54);
+  float _56 = _51 - _41;
+  float _57 = _50 - _41;
+  float _58 = max(_57, _56);
+  float _59 = _50 * _50;
+  float _60 = _51 * _51;
+  float _61 = _59 + _60;
+  float _62 = sqrt(_61);
+  float _63 = _62 - _41;
+  float _64 = _58 - _63;
+  float _65 = _55 * _64;
+  float _66 = max(_41, 0.0f);
+  float _67 = _27 - _66;
+  float _68 = _28 - _66;
+  float _69 = _46 - _67;
+  float _70 = _47 - _68;
+  bool _71 = (_69 <= 0.0f);
+  bool _72 = (_70 <= 0.0f);
+  bool _73 = _71 || _72;
+  float _74 = float((bool)_73);
+  float _75 = _70 - _66;
+  float _76 = _69 - _66;
+  float _77 = max(_76, _75);
+  float _78 = _69 * _69;
+  float _79 = _70 * _70;
+  float _80 = _79 + _78;
+  float _81 = sqrt(_80);
+  float _82 = _81 - _66;
+  float _83 = _77 - _82;
+  float _84 = _74 * _83;
+  float _85 = _82 + _84;
+  float _86 = _63 + -1.0f;
+  float _87 = _86 + _65;
+  float _88 = _87 * -0.5f;
+  float _89 = saturate(_88);
+  float _90 = _89 * 2.0f;
+  float _91 = 3.0f - _90;
+  float _92 = _85 + -0.5f;
+  float _93 = -0.0f - _92;
+  float _94 = saturate(_93);
+  float _95 = _94 * 2.0f;
+  float _96 = 3.0f - _95;
+  float _97 = _94 * _94;
+  float _98 = _97 * _96;
+  float _99 = _89 * _89;
+  float _100 = _99 * _17.w;
+  float _101 = _100 * _91;
+  float _102 = _17.w - _101;
+  float _103 = _98 * _102;
+  float _104 = _103 + _101;
+  float _105 = _17.x * 0.00800000037997961f;
+  float _106 = _17.y * 0.00800000037997961f;
+  float _107 = _17.z * 0.00800000037997961f;
+  // CUSTOM: undo the blur encoding (1.0 = 10000 nits)
+  if (RENODX_TONE_MAP_TYPE != 0.f) {
+    float3 custom_blur = nte::DecodeBlur(float3(_17.x, _17.y, _17.z)) / 10000.f;
+    _105 = custom_blur.r;
+    _106 = custom_blur.g;
+    _107 = custom_blur.b;
+  }
+  float _108 = log2(_105);
+  float _109 = log2(_106);
+  float _110 = log2(_107);
+  float _111 = _108 * 0.1593017578125f;
+  float _112 = _109 * 0.1593017578125f;
+  float _113 = _110 * 0.1593017578125f;
+  float _114 = exp2(_111);
+  float _115 = exp2(_112);
+  float _116 = exp2(_113);
+  float _117 = _114 * 18.8515625f;
+  float _118 = _115 * 18.8515625f;
+  float _119 = _116 * 18.8515625f;
+  float _120 = _117 + 0.8359375f;
+  float _121 = _118 + 0.8359375f;
+  float _122 = _119 + 0.8359375f;
+  float _123 = _114 * 18.6875f;
+  float _124 = _115 * 18.6875f;
+  float _125 = _116 * 18.6875f;
+  float _126 = _123 + 1.0f;
+  float _127 = _124 + 1.0f;
+  float _128 = _125 + 1.0f;
+  float _129 = 1.0f / _126;
+  float _130 = 1.0f / _127;
+  float _131 = 1.0f / _128;
+  float _132 = _129 * _120;
+  float _133 = _130 * _121;
+  float _134 = _131 * _122;
+  float _135 = log2(_132);
+  float _136 = log2(_133);
+  float _137 = log2(_134);
+  float _138 = _135 * 78.84375f;
+  float _139 = _136 * 78.84375f;
+  float _140 = _137 * 78.84375f;
+  float _141 = exp2(_138);
+  float _142 = exp2(_139);
+  float _143 = exp2(_140);
+  SV_Target_1.x = 0.0f;
+  SV_Target_1.y = 0.0f;
+  SV_Target_1.z = 0.0f;
+  SV_Target_1.w = 0.0f;
+  SV_Target.x = _141;
+  SV_Target.y = _142;
+  SV_Target.z = _143;
+  SV_Target.w = _104;
+  OutputSignature output_signature = { SV_Target, SV_Target_1 };
+  return output_signature;
+}
