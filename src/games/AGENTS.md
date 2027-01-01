@@ -12,7 +12,8 @@ Scope: `src/games/{gamename}` folders.
 
 ## Shader files
 
-- Shader files must be named `{CRC32}.{TARGET}.hlsl`.
+- Shader files must follow `{OPTIONALNAME_}{CRC32}.{TARGET}.hlsl`.
+- Do not leave shaders as bare hashes at the mod root. Use a descriptive `{OPTIONALNAME_}` prefix (preferring engine debug names or proven pass roles, e.g., `UberPost_0xC0DEC0DE.ps_6_6.hlsl`) or organize them into descriptively named pass/feature subfolders (e.g., `tonemap/lensDistortionAndTonemapPS_0xC0DEC0DE.ps_6_6.hlsl`).
 - `{CRC32}` is a hex-formatted CRC32 such as `0xC0DEC0DE`.
 - `{TARGET}` is the shader target such as `ps_6_6`.
 - Generated shader headers are written to `embed/{CRC32}.h`.

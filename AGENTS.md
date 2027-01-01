@@ -34,19 +34,22 @@ This file is the root, always-on guidance for AI coding agents. Keep it short. P
 
 ## Scoped guidance
 
-- `.agents/skills/AGENTS.md` - authoring and maintenance rules for project workflow skills.
-- `src/games/AGENTS.md` - game mod folders, shader naming, addon targets, and manual verification.
-- `src/mods/AGENTS.md` - shared mod feature modules used by game-specific addons.
-- `src/shaders/AGENTS.md` - shared HLSL shader library files.
-- `src/utils/AGENTS.md` - shared C++ utility infrastructure and ReShade wrappers.
+**Many agents do not auto-load nested `AGENTS.md` files.** Before planning, reviewing, creating, or editing files under any directory below, explicitly read its matching `AGENTS.md` (and any deeper `AGENTS.md` along the path) based on the task context if it is not already loaded.
 
-Nested `AGENTS.md` files require `chat.useNestedAgentsMdFiles` to be enabled in `.vscode/settings.json` for VS Code to load them automatically.
+- `.agents/skills/AGENTS.md` — when authoring or maintaining files under `.agents/skills/**`.
+- `src/games/AGENTS.md` — when working under `src/games/**` (game mod folders, shader naming, decompiled baselines, addon targets, manual verification, no game-local test harnesses).
+- `src/mods/AGENTS.md` — when working under `src/mods/**` (shared mod feature modules).
+- `src/shaders/AGENTS.md` — when working under `src/shaders/**` (shared HLSL shader library files).
+- `src/utils/AGENTS.md` — when working under `src/utils/**` (shared C++ utility infrastructure and ReShade wrappers).
+
+VS Code can auto-load nested files when `chat.useNestedAgentsMdFiles` is enabled in `.vscode/settings.json`, but never assume another client or review agent loaded them automatically.
 
 ## Workflow skills
 
 Project workflow skills live under `.agents/skills/<name>/SKILL.md`. When a request matches one of these domains, read the matching skill before planning or editing:
 
 - `setup-game-mod-dev` - starting or resuming game mod development, DevKit setup, build targets, links, and baseline verification.
+- `streamline` - NVIDIA Streamline, DLAA, DLSS Frame Generation (DLSS-G), SDK deployment, temporal input discovery, and UI alpha / HUD-less capture.
 - `swapchain-resource-analysis` - swapchain/output tracing, resource formats, `SwapChainPass`, proxy resources, SDR/HDR output state, and rejecting final-SDR inverse-tonemap approaches.
 - `handle-sdr-tonemap-lut` - shader-side tonemap, hard clip, LUT/color-grade, RenoDRT, PsychoV, and HDR bridge work after target signals are proven.
 - `analysis-graphing` - dark-theme plots, curve comparisons, hue sweeps, LUT statistics, and other analysis figures.

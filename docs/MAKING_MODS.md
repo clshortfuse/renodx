@@ -24,7 +24,7 @@ A GitHub link does not automatically load the repository's instructions. Browser
 >
 > Do not substitute final-frame SDR expansion, inverse tone mapping, or a renamed generic addon for game-specific HDR work. A failed resource upgrade is a debugging task, not proof that upgrades are impossible. If evidence is missing, identify the blocker and the next concrete capture or test instead of inventing limitations or claiming completion.
 >
-> Preserve the vanilla appearance by default, validate any decompiled shader baseline before editing it, and test the resulting mod in the game. Keep an evidence record and distinguish setup, hypotheses, implemented changes, and verified behavior. Compilation or an HDR display signal alone is not completion.
+> Preserve the vanilla appearance by default, validate any decompiled shader baseline before editing it, and test the resulting mod in the game. Retain original decompiled shader bodies with narrow `// CUSTOM:` edits instead of rewriting shaders from scratch, and reuse `src/shaders/` primitives instead of hand-rolling color or tone-map math. Keep an evidence record and distinguish setup, hypotheses, implemented changes, and verified behavior. Compilation or an HDR display signal alone is not completion.
 
 ## 1. Establish access before promising an implementation
 
@@ -68,7 +68,7 @@ Distinguish output conversion from scene tone mapping. A proxy calling `renodx::
 
 A final fullscreen pass is appropriate for encoding and presenting a preserved signal. It is not a replacement for preserving that signal upstream. Neutral SDR presentation in an HDR output can be a useful setup checkpoint, but it must be described as such, not as recovered scene HDR.
 
-For a proven shader target, follow the [shader-side tone-map/LUT workflow](../.agents/skills/handle-sdr-tonemap-lut/SKILL.md). Preserve the game's exposure, effects, grading, and intended appearance by default; do not use extra contrast or saturation as evidence of HDR correctness. Prefer HDR10 with an SDR/HDR output toggle; use scRGB only with a demonstrated reason. Modern RenoDX HDR mods generally use either an **extend** scheme (Neutwo, a `ToneMapPass` option) or a **replace** scheme (PsychoV); configure `shared.h` accordingly as documented in `handle-sdr-tonemap-lut`.
+For a proven shader target, follow the [shader-side tone-map/LUT workflow](../.agents/skills/handle-sdr-tonemap-lut/SKILL.md). Retain original decompiled shader bodies with narrow `// CUSTOM:` edits, and reuse `src/shaders/` primitives (`renodx::draw`, `renodx::tonemap`, `renodx::color`, `renodx::lut`) rather than hand-rolling math. Preserve the game's exposure, effects, grading, and intended appearance by default; do not use extra contrast or saturation as evidence of HDR correctness. Prefer HDR10 with an SDR/HDR output toggle; use scRGB only with a demonstrated reason. For games that already output native HDR10/scRGB, hook the native HDR pipeline directly instead of adding an unnecessary `SwapChainPass` proxy or SDR/HDR toggle, while guarding negative luminance/wide-gamut math, UI/scene separation, and HDR-conditional UI controls. Modern RenoDX HDR mods generally use either an **extend** scheme (Neutwo, a `ToneMapPass` option) or a **replace** scheme (PsychoV); configure `shared.h` accordingly as documented in `handle-sdr-tonemap-lut`.
 
 **Checkpoint:** each replacement, upgrade, setting, and output-path choice has a stated purpose supported by the investigation.
 

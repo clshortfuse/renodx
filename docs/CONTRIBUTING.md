@@ -117,21 +117,21 @@ Build the live inspection tooling
 
 ### Automated configuration
 
-Every folder inside `src/games/` is considered a game mod. The `CMakeList.txt` file will perform the following steps:
+Every folder inside `src/games/` is considered a game mod. The `CMakeLists.txt` file will perform the following steps:
 
 * Search for `C:/Program Files (x86)/Windows Kits/10` for locations of `fxc.exe` and `dxc.exe`
-* Search `src/games/**/*.hlsl` for shader HLSL files that have following format `{CRC32}.{TARGET}.hlsl` (`.`):
+* Search `src/games/**/*.hlsl` for shader HLSL files matching `{OPTIONALNAME_}{CRC32}.{TARGET}.hlsl` (prefer descriptive prefixes or pass/feature subfolders rather than bare hashes at the mod root):
   * shader CRC32 in hex formatted as `0xC0DEC0DE`
   * shader target including `{TYPE}_{MAJOR}_{MINOR}` (eg: `ps_6_6`)
   * the `hlsl` extension
 * Associate each shader file with an output `embed/{CRC32}.h`
 * Search for `src/games/**/addon.cpp` and associate a target based on the folder name with the output being `renodx-{target}.addon64` (or `.addon32` if targetted Win32)
-* Add `src/devkit/addon.cpp` as a target.
+* Add `src/addons/devkit/addon.cpp` as a target.
 
 
 ### Building a mod
 
-To simplify creating a new mod, the `src/games/generic` exists to be copied to start work on a new mod.
+Treat `src/games/generic` as a minimal authoring reference, not a folder to copy wholesale. Select only the capabilities proven by the target game's rendering pipeline; see [Making a RenoDX HDR mod](./MAKING_MODS.md) and `.agents/skills/setup-game-mod-dev/SKILL.md`.
 
 ### Devkit and MCP bridge
 

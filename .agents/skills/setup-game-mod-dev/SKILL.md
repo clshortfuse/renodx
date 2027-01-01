@@ -312,6 +312,8 @@ Keep verification notes short and actionable: include the exact debug preset/tar
 
 ## Useful references
 
+- `docs/MAKING_MODS.md` - end-to-end investigation and validation guide.
 - `docs/DEVKIT_MCP.md` - deeper DevKit/MCP workflow and tool details.
+- `.github/instructions/color-science-terminology.instructions.md` - color-science and UI brightness naming authority.
 - `src/games/AGENTS.md` - game-folder conventions.
 - `src/games/generic` - minimal authoring reference; select capabilities explicitly.

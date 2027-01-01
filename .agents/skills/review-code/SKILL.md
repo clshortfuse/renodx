@@ -26,8 +26,7 @@ use their applicable repository rules and mark C++-specific requirements N/A.
 
 ## Procedure
 
-1. **Establish scope before inspecting.** Read root and applicable nested guidance
-   and the full C++ guide when relevant. List requested files/regions and separate
+1. **Establish scope before inspecting.** Read root and applicable nested `AGENTS.md` files explicitly (do not assume nested files were auto-loaded) and the full C++ guide when relevant. List requested files/regions and separate
    review-only work from authorized fixes. Inspect Git status, including untracked
    files: an empty diff does not mean a new file has no code to review. Do not
    delete scratch files or modify unrelated work to make a review look clean.
@@ -89,8 +88,11 @@ use their applicable repository rules and mark C++-specific requirements N/A.
 6. **Review structure and remaining policy.** Trace each behavior and ownership
    transition to its authoritative implementation. Inspect repeated policies,
    forwarding layers, needless indirection, locking/lifetime, and all remaining
-   guide sections. Compare existing utility patterns without assuming existing
-   code is compliant. Record evidence and concrete findings.
+   guide sections. Verify current `docs/CXX_STYLE.md` rules directly (including
+   avoiding computing values before guarding conditionals unless justified on a
+   hot path) rather than relying on prior summaries. Compare existing utility
+   patterns without assuming existing code is compliant. Record evidence and
+   concrete findings.
    Explicitly audit the production/test boundary: test-only macros, environment
    overrides, forced outcomes, debug/probe state, enum members, and diagnostic
    strings. Inspect declarations and consumers outside compile guards too. Record
@@ -112,7 +114,11 @@ use their applicable repository rules and mark C++-specific requirements N/A.
    coverage ledger with the entire requested scope and verify snapshot identity
    again. Missing coverage blocks that verdict, even if all tests pass. Report
    source-review coverage and runtime validation separately; neither substitutes
-   for the other.
+   for the other. For PRs touching `src/games/**`, apply the domain checklist
+   and **Blocking shader reviewability gate** in
+   `.github/instructions/renodx-code-review.instructions.md` /
+   `.github/skills/code-review/SKILL.md` (the game-local exemption from the core
+   C++ structural gate does not exempt game shaders from reviewability).
 
 ## Evidence quality checks
 

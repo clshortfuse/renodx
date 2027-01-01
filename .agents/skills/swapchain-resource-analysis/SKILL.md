@@ -151,6 +151,8 @@ The final swapchain pass can be edited only if draw inputs prove it is still par
 
 For new game mods, prefer an HDR10/PQ output path with an SDR/HDR toggle. The internal render/proxy path may still use RGBA16F or similar resources to preserve HDR-critical values, but that does not mean the public output mode should default to scRGB. Treat scRGB as a rare output choice for specific compatibility or integration needs.
 
+For **native-HDR games** that already output native HDR10/scRGB, do not bolt on an unnecessary `SwapChainPass` proxy or SDR/HDR toggle; instead trace native PQ/scRGB domain fidelity, UI/scene brightness separation, wide-gamut/negative-luminance safety, and `swapchain_is_hdr` control gating.
+
 ### Swapchain proxy conversion checklist
 
 Use a swapchain proxy/output shader only after the resource chain proves a high-precision signal survives to that point.
@@ -197,6 +199,8 @@ When the analysis proves a format/resource bottleneck, plan addon work around th
 - Confirm the upgraded format actually preserves values above `1.0`, negative channels when needed, and reduced banding through the relevant post-process chain.
 - Re-check all consumers of the upgraded resource, especially UI/video/composite passes that may expect SDR or UNORM.
 - Use clone/hotswap only as a DevKit proof; move proven upgrades and shader registrations into the game addon before treating the mod as real.
+- Scope `resource_upgrade_infos` tightly by format, usage, and dimensions/aspect ratio instead of blanket format wildcards.
+- Account for D3D12 **placed** (heap-aliased) and **shared** (cross-process/interop) resources, whose size/bpp cannot be safely changed or cloned, and D3D12 **Relaxed Format Casting** (`pCastableFormats`), where legal views cross legacy typeless format families.
 - Capture original and upgraded resource outputs at the same draw before judging the visual result.
 
 ## Step 6: Handoff to shader-side tonemap/LUT work

@@ -10,6 +10,8 @@ For C++ outside `src/games/**`, use `.agents/skills/review-code/SKILL.md` for th
 required C++ evidence gate in `docs/CXX_STYLE.md`. The domain checklist below is
 additional, not a substitute for C++ style, helper, and failure-path inspection.
 
+Do not assume nested `AGENTS.md` files are auto-loaded; explicitly read the matching nested `AGENTS.md` (especially `src/games/AGENTS.md`), `.github/instructions/color-science-terminology.instructions.md`, and `docs/MAKING_MODS.md` as applicable.
+
 Every Copilot code review must include a `RenoDX review checklist` section in the review body. Do not leave a review without this checklist. Mark each relevant item as `Pass`, `Needs comment`, or `N/A`; leave actionable review comments for every `Needs comment` item.
 
 ## Blocking shader reviewability gate
@@ -22,21 +24,23 @@ Mark the review partial and original-behavior preservation **Not reviewed** unti
 
 ## RenoDX review checklist
 
-- Original shader baselines are retained and custom changes are traceable; missing originals are reported as a blocking reviewability limitation, not assumed correct.
-- PR scope and commits are tidy: mod PRs are mostly target game/mod changes plus required shared support.
-- Scaffold capabilities are justified: apply the scaffold audit in
-  `.github/skills/code-review/SKILL.md`; require evidence for retained backends,
-  callbacks, settings, shared fields, proxy shaders, upgrades, and compatibility flags.
-- Review comments are helpful: each issue explains the risky behavior or missing proof and suggests a concrete RenoDX pattern.
+- Original shader baselines are retained and custom changes are traceable (`// CUSTOM:`); stripped or rewritten decompiled shaders are reported as a blocking reviewability limitation, not assumed correct.
+- PR scope, hygiene, and metadata are tidy: mod PRs stay scoped to the target game plus justified shared support, contain no scratch/`.dev/` dumps, `.cso` binaries, or game-local automated test harnesses (`src/games/AGENTS.md`), and include accurate `metadata.json` when adding/updating a mod.
+- Shader files are cleanly organized (`{OPTIONALNAME_}{CRC32}.{TARGET}.hlsl` with descriptive prefixes or pass/feature folders, not bare hashes dumped at mod root), factor reused custom math into local `.hlsli` includes instead of copy-pasting large blocks across shaders, and address relevant shader permutation families.
+- Scaffold capabilities and resource upgrades are justified: apply the scaffold audit in `.github/skills/code-review/SKILL.md`; retained backends, callbacks, settings, shared fields, proxy shaders, compatibility flags, and scoped `resource_upgrade_infos` have game-specific evidence and real consumers (no unexplained generic carryover or blanket un-scoped format upgrades).
+- Dead and ineffective code is assessed using the general review workflow (`.agents/skills/review-code/SKILL.md`), including feature activation, observable consumers, and API/ABI boundaries.
+- Modern RenoDX library primitives and NaN-safe math are used: relies on `src/shaders/` (`renodx::draw`, `renodx::tonemap`, `renodx::color`, `renodx::lut`) rather than hand-rolled/duplicated color or tonemap math; explicitly configures modern tonemapping (`NEUTWO` or an explicit PsychoV version with `peak_before_gamma`, `RENODX_TONE_MAP_CLAMP_PEAK = -1.f`, and SDR/Preset-Off-gated `RENODX_GAMMA_CORRECTION`) rather than silently inheriting legacy Daniele defaults; uses `*Safe` power/gamma functions and guards negative channels/luminance before gamut compression.
+- UI text, settings, and color-science terminology are clean: labels/tooltips are concise and user-facing without engineering jargon (root `AGENTS.md`), follow `.github/instructions/color-science-terminology.instructions.md` (`Game Brightness`/`UI Brightness`, never `Paper White`; `luminance` vs. `luma` vs. `chroma`), and gate HDR-only controls appropriately when SDR output or native `!swapchain_is_hdr` is active.
 - Defaults preserve the original/vanilla look as closely as practical; extra HDR look, contrast, saturation, or brightness is opt-in.
-- Preset Off/reset and Vanilla/0 behavior are clear; Vanilla/0 is not treated as full Off if grading/effects remain active.
+- Preset Off/reset and Vanilla/0 behavior are clear; Preset Off restores true vanilla as closely as practical (including gating `RENODX_GAMMA_CORRECTION` off), and Vanilla/0 is not treated as full Off if grading/effects remain active.
 - The PR does not implement final-frame inverse tonemapping from a completed SDR swapchain/backbuffer.
 - Tonemap/LUT shaders prove the `untonemapped`, `neutral_sdr`, and `graded_sdr` signals used by `ToneMapPass` or `UpgradeToneMap`.
-- `ToneMapPass`, PsychoV, and other tonemappers receive linear input; encoded/gamma/sRGB values are decoded before tonemapping.
+- `ToneMapPass`, PsychoV, and other tonemappers receive linear input; encoded/gamma/sRGB/PQ values are decoded before tonemapping.
 - Vanilla LUT paths prove their domain, sampling, masks/strength/scaling, and HDR bridge/reconstruction strategy.
-- Hard clips, `saturate`, UNORM writes, or lower-format copies do not destroy HDR range before HDR-critical work is complete, except scoped Vanilla/0 resource-clamp emulation.
-- `SwapChainPass` is only final output encoding for a proven intermediate, not hidden tonemap replacement, LUT reconstruction, or inverse SDR expansion.
-- Output mode prefers HDR10/PQ with an SDR/HDR toggle; scRGB is used only for rare, justified compatibility or integration cases.
+- Hard clips, `saturate`, UNORM writes, or lower-format copies do not destroy HDR range or wide-gamut negative channels before HDR-critical work is complete, except scoped Vanilla/0 resource-clamp emulation.
+- Output path matches the game's actual pipeline: for SDR-to-HDR proxy mods, `SwapChainPass` is thin final output encoding for a proven intermediate and prefers HDR10/PQ with a synchronized SDR/HDR toggle (scRGB only for rare justified cases); for native-HDR mods, proxy-only checks are marked `N/A` and PQ/scRGB round-trip fidelity, wide-gamut/negative-luminance safety, UI/scene brightness separation, and HDR-conditional UI gating are verified instead.
+- Runtime verification evidence matches `docs/MAKING_MODS.md`: distinguishes compilation or HDR signaling from proven in-game/resource/Lilium validation, and states remaining unverified gaps honestly.
+- Review comments are helpful and actionable: each issue explains the risky behavior or missing proof and suggests a concrete RenoDX pattern.
 
 ## Detailed checks
 
@@ -57,3 +61,10 @@ Mark the review partial and original-behavior preservation **Not reviewed** unti
 - Flag `saturate`, `min`/`max` clamps, UNORM writes, or lower-format copies that destroy highlight range, negative channels, or precision before HDR-critical work is complete. A vanilla `saturate` on an already-tonemapped value may only trim small overflow, and a Vanilla/0 branch may need to emulate the original RGBA8U/UNORM resource clamp; hard clip of `untonemapped`/HDR for a LUT bridge or `neutral_sdr` is the issue.
 - Treat `SwapChainPass` as final output encoding for a proven intermediate. Do not hide tonemap replacement, LUT reconstruction, or inverse SDR expansion inside a swapchain proxy shader.
 - Prefer an HDR10/PQ output path with a clear SDR/HDR toggle and synchronized swapchain color space plus injected output preset. Treat scRGB as rare; require a concrete reason such as a dependency that needs a float/scRGB path, not just because the internal proxy/intermediate is RGBA16F.
+- For **native-HDR mods** that hook the game's own HDR10/scRGB pipeline without a swapchain proxy, mark proxy-only checks `N/A` and verify PQ/scRGB domain round-trip fidelity, wide-gamut/negative-luminance safety, UI/scene brightness separation, and HDR-conditional UI control gating (`swapchain_is_hdr`) instead.
+- Flag silent **legacy Daniele defaults**: calling `ToneMapPass(...)` without configuring `shared.h` silently inherits `RENODX_RENO_DRT_TONE_MAP_METHOD == 0.f` (`contrast = 1.1f`, `dechroma = 0.5f`). Modern mods explicitly configure `NEUTWO` (or an explicit PsychoV version with `peak_before_gamma` when output gamma correction is enabled), set `RENODX_TONE_MAP_CLAMP_PEAK = -1.f`, and gate `RENODX_GAMMA_CORRECTION` off in SDR output and Preset Off (see `.agents/skills/handle-sdr-tonemap-lut/SKILL.md`).
+- Flag hand-rolled or duplicated color/tonemap/transfer math (e.g., inline `ACESFitted`, `Reinhard`, sRGB/PQ encode/decode, BT.709/BT.2020 matrices, or ad-hoc highlight rolloffs) instead of `src/shaders/` (`renodx::draw`, `renodx::tonemap`, `renodx::color`, `renodx::lut`). Flag NaN/negative-channel hazards: raw `pow`/sqrt on potentially negative wide-gamut RGB instead of `*Safe` helpers, and missing negative-luminance guards before gamut compression.
+- Check shader organization and PR hygiene: require `{OPTIONALNAME_}{CRC32}.{TARGET}.hlsl` with descriptive prefixes or pass/feature folders (not bare hashes at mod root), game-local `.hlsli` includes for reused custom math instead of large copy-pasted blocks, and coverage of relevant shader permutation families. Flag committed `.dev/` dumps, `.cso` binaries, or game-local automated test harnesses (`src/games/AGENTS.md`).
+- Check `addon.cpp` and `shared.h` discipline: flag blanket, un-scoped `resource_upgrade_infos` (e.g., upgrading every `r8g8b8a8_typeless` without usage, size/aspect-ratio, or pass proof), cargo-culted flags (`force_borderless`, `swapchain_proxy_compatibility_mode`, `use_resource_cloning`), and inconsistent direct `shader_injection.*` reads where `shared.h` defines canonical macros.
+- Check UI text, terminology, and metadata: reject engineering jargon in labels/tooltips (root `AGENTS.md`), enforce `.github/instructions/color-science-terminology.instructions.md` (`Game Brightness` / `UI Brightness`, never `Paper White`; `luminance` vs. `luma` vs. `chroma`), gate HDR-only controls appropriately, and require accurate `metadata.json` for new or updated mods.
+- Check verification evidence against `docs/MAKING_MODS.md`: compilation, loading, or an HDR display signal alone does not prove HDR correctness; require documented shader hashes, resource/output evidence, and Lilium/in-game verification notes, or an explicit statement of what remains unverified.
