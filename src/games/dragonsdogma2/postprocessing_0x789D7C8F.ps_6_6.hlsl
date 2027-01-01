@@ -357,11 +357,13 @@ float4 main(
           _424 = _392.y;
         } while (false);
       } else {
-        float _397 = _128 + fRefraction;
+        // CUSTOM: Scale chromatic aberration strength (0 = off, 1 = vanilla)
+        float custom_refraction = fRefraction * CUSTOM_CHROMATIC_ABERRATION;
+        float _397 = _128 + custom_refraction;
         float _399 = (_397 * fDistortionCoef) + 1.0f;
         float _400 = _126 * fCorrectCoef;
         float _402 = _127 * fCorrectCoef;
-        float _408 = ((_397 + fRefraction) * fDistortionCoef) + 1.0f;
+        float _408 = ((_397 + custom_refraction) * fDistortionCoef) + 1.0f;
         float4 _415 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(_134, _135));
         float4 _417 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_400 * _399) + 0.5f), ((_402 * _399) + 0.5f)));
         float4 _419 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_400 * _408) + 0.5f), ((_402 * _408) + 0.5f)));

@@ -28,12 +28,26 @@
 #define PSYCHO_BLEACH                          shader_injection.psycho_bleach
 #define PSYCHO_HUE_RESTORE                     shader_injection.psycho_hue_restore
 #define PSYCHO_ADAPTATION_CONTRAST             shader_injection.psycho_adaptation_contrast
-//#define PSYCHO_CONE_RESPONSE                   shader_injection.psycho_cone_response
+#define PSYCHO_CONE_RESPONSE                   shader_injection.psycho_cone_response
 
-#define CUSTOM_FILM_GRAIN_TYPE                shader_injection.custom_film_grain_type
+#define CUSTOM_FILM_GRAIN_TYPE                 shader_injection.custom_film_grain_type
 #define CUSTOM_FILM_GRAIN_STRENGTH             shader_injection.custom_film_grain
 #define CUSTOM_RANDOM                          shader_injection.custom_random
 #define CUSTOM_VIGNETTE                        shader_injection.custom_vignette
+#define CUSTOM_CHROMATIC_ABERRATION            shader_injection.custom_chromatic_aberration
+#define CUSTOM_SHARPENING                      shader_injection.custom_sharpening
+#define CUSTOM_GAMMA_CORRECTION_UI             shader_injection.custom_gamma_correction_ui
+#define CUSTOM_UI_VISIBILITY                   shader_injection.custom_ui_visibility
+#define IS_PRESET_OFF                          shader_injection.is_preset_off
+#define CUSTOM_COLOR_TEMP                      shader_injection.custom_color_temp
+#define CUSTOM_COLOR_TINT                      shader_injection.custom_color_tint
+#define CUSTOM_BLOOM                           shader_injection.custom_bloom
+#define CUSTOM_LENS_GHOST                      shader_injection.custom_lens_ghost
+#define CUSTOM_LENS_DISTORTION                 shader_injection.custom_lens_distortion
+#define CUSTOM_FOG_DENSITY                     shader_injection.custom_fog_density
+#define CUSTOM_FOG_BRIGHTNESS                  shader_injection.custom_fog_brightness
+#define CUSTOM_DISTANT_HAZE_DENSITY            shader_injection.custom_distant_haze_density
+#define CUSTOM_DISTANT_HAZE_BRIGHTNESS         shader_injection.custom_distant_haze_brightness
 
 //#define TONEMAP_UNDER_UI                      shader_injection.tonemap_under_ui
 
@@ -68,13 +82,26 @@ struct ShaderInjectData {
   float psycho_bleach;
   float psycho_hue_restore;
   float psycho_adaptation_contrast;
-  //float psycho_cone_response;
+  float psycho_cone_response;
 
   float custom_film_grain_type;
   float custom_film_grain;
   float custom_random;
   float custom_vignette;
-  //float tonemap_under_ui;
+  float custom_chromatic_aberration;
+  float custom_sharpening;
+  float custom_gamma_correction_ui;
+  float custom_ui_visibility;
+  float is_preset_off;
+  float custom_color_temp;
+  float custom_color_tint;
+  float custom_bloom;
+  float custom_lens_ghost;
+  float custom_lens_distortion;
+  float custom_fog_density;
+  float custom_fog_brightness;
+  float custom_distant_haze_density;
+  float custom_distant_haze_brightness;
 };
 
 #ifndef __cplusplus

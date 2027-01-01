@@ -1,5 +1,5 @@
 #include "./shared.h"
-#include "./psycho_test11.hlsl"
+#include "./lilium_rcas.hlsl"
 #include "./macleod_boynton.hlsli"
 
 float NR(float x, float sigma, float n) {
@@ -187,8 +187,9 @@ float3 PostTonemapSliders(float3 hdr_color) {
 }
 
 float3 CustomPostProcessing(float3 color, float2 uv) {
-  //color = ApplyRCAS(color, uv, t1, s1);
-  color = renodx::effects::ApplyFilmGrain(color, uv, CUSTOM_RANDOM, CUSTOM_FILM_GRAIN_STRENGTH * 0.03f);
+  if (CUSTOM_FILM_GRAIN_TYPE == 1.f) {
+    color = renodx::effects::ApplyFilmGrain(color, uv, CUSTOM_RANDOM, CUSTOM_FILM_GRAIN_STRENGTH * 0.03f);
+  }
   return color;
 }
 
@@ -201,23 +202,45 @@ float ComputeReinhardSmoothClampScale(float3 untonemapped, float rolloff_start =
   return scale;
 }
 
-float3 CustomPsychoTest(float3 untonemapped, float peak) {
+float3 CustomPsychoTest(float3 untonemapped_bt709, float peak_value) {
+  float3 bt709_scene = untonemapped_bt709 * PSYCHO_EXPOSURE;
 
-  float3 outputColor = psychotm_test11(
-      untonemapped,
-      peak,
-      PSYCHO_EXPOSURE,
-      PSYCHO_HIGHLIGHTS,
-      PSYCHO_SHADOWS,
-      PSYCHO_CONTRAST,
+  float3 lms_in = renodx::color::lms::from::BT709(bt709_scene);
+  float yf_input = renodx::color::yf::from::LMS(lms_in);
+  float yf_midgray = renodx::color::yf::from::BT709(0.18f);
+  float yf_target = yf_input;
+
+  if (PSYCHO_HIGHLIGHTS != 1.f) {
+    yf_target = renodx::color::grade::Highlights(yf_target, PSYCHO_HIGHLIGHTS, yf_midgray);
+  }
+  if (PSYCHO_SHADOWS != 1.f) {
+    yf_target = renodx::color::grade::Shadows(yf_target, PSYCHO_SHADOWS, yf_midgray);
+  }
+  if (PSYCHO_CONTRAST != 1.f) {
+    yf_target = renodx::color::grade::ContrastSafe(yf_target, PSYCHO_CONTRAST, yf_midgray);
+  }
+
+  float yf_scale = renodx::math::DivideSafe(yf_target, yf_input, 1.f);
+  bt709_scene *= yf_scale;
+
+  return renodx::tonemap::psychov::psychotm_test17(
+      bt709_scene,
+      peak_value,
+      1.f,
+      1.f,
+      1.f,
+      1.f,
       PSYCHO_PURITY,
-      1.f - PSYCHO_BLEACH,
+      PSYCHO_BLEACH,
       100.f,
       PSYCHO_HUE_RESTORE,
-      PSYCHO_ADAPTATION_CONTRAST
-  );
-
-  return outputColor;
+      PSYCHO_ADAPTATION_CONTRAST,
+      1,
+      PSYCHO_CONE_RESPONSE,
+      0.18f,
+      0.18f,
+      1.f,
+      1);
 }
 
 float3 GammaCorrectionByLuminosity(float3 color, bool pow_to_srgb = false, float gamma = 2.2f) {
@@ -242,17 +265,24 @@ float3 CustomTonemap(float3 untonemapped_bt709, float3 graded_bt709, float mid_g
     // graded_bt709 = PreTonemapSliders(graded_bt709, mid_gray);
     // graded_bt709 = PostTonemapSliders(graded_bt709);
     // output_color = renodx::tonemap::neutwo::MaxChannel(graded_bt709, calculated_peak);
-    output_color = psychotm_test11(
+    output_color = renodx::tonemap::psychov::psychotm_test17(
       graded_bt709 * 0.5f,  // magic number, it's too bright, but the mid gray adjustment seems right :(
-      calculated_peak, 
-      1.f, 
-      1.f, 
-      1.f, 
-      1.f, 
-      1.f, 
-      1.f - PSYCHO_BLEACH,
+      calculated_peak,
+      1.f,
+      1.f,
+      1.f,
+      1.f,
+      1.f,
+      PSYCHO_BLEACH,
       100.f,
-      PSYCHO_HUE_RESTORE);
+      PSYCHO_HUE_RESTORE,
+      1.f,
+      1,
+      PSYCHO_CONE_RESPONSE,
+      0.18f,
+      0.18f,
+      1.f,
+      1);
   }
   else if (RENODX_TONE_MAP_TYPE == 1.f) {  // ACES
     
@@ -266,14 +296,7 @@ float3 CustomTonemap(float3 untonemapped_bt709, float3 graded_bt709, float mid_g
 
     output_color = tonemapped_bt709_ch;
   }
-  else if (RENODX_TONE_MAP_TYPE == 2.f) {  // PsychoV
-    float lumin_in = LuminosityFromBT709(untonemapped_bt709);
-    float lumin_out = renodx::tonemap::aces::ODT(lumin_in, (ACES_MIN) * 48.f, 100.f * 48.f).x / 48.f;
-    // float lumin_out = renodx::color::grade::Contrast(lumin_in, 1.6f, 0.18f);
-    // untonemapped_bt709 = renodx::color::grade::Contrast(untonemapped_bt709, 1.3f, 0.18f);
-    //untonemapped_bt709 = renodx::tonemap::aces::ODT(untonemapped_bt709, (ACES_MIN) * 48.f, 100.f * 48.f) / 48.f;
-    untonemapped_bt709 = renodx::color::correct::Luminance(untonemapped_bt709, lumin_in, lumin_out);
-
+  else if (RENODX_TONE_MAP_TYPE == 2.f) {  // PsychoV-17
     output_color = CustomPsychoTest(untonemapped_bt709, calculated_peak);
   }
 
@@ -288,6 +311,46 @@ float3 CustomTonemap(float3 untonemapped_bt709, float3 graded_bt709, float mid_g
 
 void CustomVignette(inout float vignette) {
   vignette = lerp(1.f, vignette, CUSTOM_VIGNETTE);
+}
+
+// Bradford chromatic adaptation white-point picker using Kang (2002) Planckian locus (6500K, tint 0 = identity)
+float3 ApplyColorTemperatureTint(float3 color_bt709, float temp_k, float tint) {
+  if (temp_k == 6500.f && tint == 0.f) return color_bt709;
+
+  float T = clamp(temp_k, 2500.f, 15000.f);
+  float inv_T = 1.f / T;
+  float inv_T2 = inv_T * inv_T;
+  float inv_T3 = inv_T2 * inv_T;
+
+  float x = (T <= 4000.f)
+                ? (-0.2661239e9f * inv_T3 - 0.2343589e6f * inv_T2 + 0.8776956e3f * inv_T + 0.179910f)
+                : (-3.0258469e9f * inv_T3 + 2.1070379e6f * inv_T2 + 0.2226347e3f * inv_T + 0.240390f);
+  float x2 = x * x;
+  float x3 = x2 * x;
+  float y = (T <= 4000.f)
+                ? (-0.9549476f * x3 - 1.37418593f * x2 + 2.09137015f * x - 0.16748867f)
+                : (3.0817580f * x3 - 5.87338670f * x2 + 3.75112997f * x - 0.37001483f);
+
+  const float2 xy_ref = float2(0.313524f, 0.323664f);
+  float2 xy_target = float2(x, max(y - tint * 0.0008f, 1e-4f));
+
+  float3 xyz_ref = float3(xy_ref.x / xy_ref.y, 1.f, (1.f - xy_ref.x - xy_ref.y) / xy_ref.y);
+  float3 xyz_target = float3(xy_target.x / xy_target.y, 1.f, (1.f - xy_target.x - xy_target.y) / xy_target.y);
+
+  const float3x3 M_bradford = float3x3(
+      0.8951f, 0.2664f, -0.1614f,
+      -0.7502f, 1.7135f, 0.0367f,
+      0.0389f, -0.0685f, 1.0296f);
+  const float3x3 M_bradford_inv = renodx::math::Invert3x3(M_bradford);
+
+  float3 lms_ref = mul(M_bradford, xyz_ref);
+  float3 lms_target = mul(M_bradford, xyz_target);
+  float3 gain = lms_target / max(lms_ref, float3(1e-6f, 1e-6f, 1e-6f));
+
+  float3 xyz_in = renodx::color::xyz::from::BT709(color_bt709);
+  float3 lms_out = mul(M_bradford, xyz_in) * gain;
+  float3 xyz_out = mul(M_bradford_inv, lms_out);
+  return renodx::color::bt709::from::XYZ(xyz_out);
 }
 
 float3 SampleSDRLUT(float3 color, SamplerState TrilinearClamp, Texture3D SrcLUT) {

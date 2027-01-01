@@ -6,25 +6,6 @@ Texture3D<float4> OCIO_lut3d_1 : register(t1);
 
 RWTexture3D<float4> OutLUT : register(u0);
 
-cbuffer HDRMapping : register(b0) {
-  float whitePaperNits : packoffset(c000.x);
-  float configImageAlphaScale : packoffset(c000.y);
-  float displayMaxNits : packoffset(c000.z);
-  float displayMinNits : packoffset(c000.w);
-  float4 displayMaxNitsRect : packoffset(c001.x);
-  float4 standardMaxNitsRect : packoffset(c002.x);
-  float4 mdrOutRangeRect : packoffset(c003.x);
-  uint drawMode : packoffset(c004.x);
-  float gammaForHDR : packoffset(c004.y);
-  float2 configDrawRectSize : packoffset(c004.z);
-  float displayMaxNitsST2084 : packoffset(c005.x);
-  float displayMinNitsST2084 : packoffset(c005.y);
-  float2 targetInvSize : packoffset(c005.z);
-  uint drawModeOnMDRPass : packoffset(c006.x);
-  float saturationForHDR : packoffset(c006.y);
-  float whitePaperNitsForOverlay : packoffset(c006.z);
-};
-
 SamplerState BilinearClamp : register(s5, space32);
 
 SamplerState TrilinearClamp : register(s9, space32);

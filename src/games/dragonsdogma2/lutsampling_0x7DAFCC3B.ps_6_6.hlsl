@@ -32,8 +32,17 @@ float4 main(
 
     float4 ungraded_ap1 = _9;
     float3 ungraded_bt709 = renodx::color::bt709::from::AP1(ungraded_ap1.xyz);
-    ungraded_bt709 = PreTonemapSliders(ungraded_bt709, out_mid_gray);
-    ungraded_bt709 = PostTonemapSliders(ungraded_bt709);
+    // CUSTOM: Lilium RCAS sharpening on linear scene input
+    if (CUSTOM_SHARPENING > 0.f) {
+      ungraded_bt709 = ApplyRCAS(ungraded_bt709, TEXCOORD, SrcTexture, PointBorder, 4);
+    }
+    // CUSTOM: Kelvin color temperature and tint (6500K, 0 = identity)
+    ungraded_bt709 = ApplyColorTemperatureTint(ungraded_bt709, CUSTOM_COLOR_TEMP, CUSTOM_COLOR_TINT);
+    // CUSTOM: PsychoV-17 applies its own PSYCHO_* grading controls inside CustomPsychoTest
+    if (RENODX_TONE_MAP_TYPE < 2.f) {
+      ungraded_bt709 = PreTonemapSliders(ungraded_bt709, out_mid_gray);
+      ungraded_bt709 = PostTonemapSliders(ungraded_bt709);
+    }
     ungraded_ap1.xyz = renodx::color::ap1::from::BT709(ungraded_bt709);
 
     // Replace ACEScct encode with PQ encode
