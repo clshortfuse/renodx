@@ -378,15 +378,19 @@ ResourceViewDetails GetResourceViewDetails(reshade::api::resource_view resource_
       // .resource_view_desc = device->get_resource_view_desc(resource_view),
       // .resource = device->get_resource_from_view(resource_view),
   };
-  reshade::api::resource original_resource = {0u};
+  reshade::api::resource backing_resource = {0u};
+  bool view_is_swap_chain = false;
   bool resource_view_destroyed = false;
   const auto found_resource_view_info = renodx::utils::resource::GetResourceViewInfo(resource_view, [&](const renodx::utils::resource::ResourceViewInfo& resource_view_info) {
     details.resource_view_desc = resource_view_info.desc;
     details.clone_view = resource_view_info.clone;
     details.clone_view_desc = resource_view_info.clone_desc;
     details.is_rtv_upgraded = resource_view_info.upgraded;
-    details.is_rtv_cloned = resource_view_info.clone.handle != 0u;
-    original_resource = resource_view_info.original_resource;
+    details.is_rtv_cloned = resource_view_info.is_clone || resource_view_info.clone.handle != 0u;
+    view_is_swap_chain = resource_view_info.is_swap_chain;
+    backing_resource = resource_view_info.is_clone
+                           ? resource_view_info.clone_resource
+                           : resource_view_info.original_resource;
     resource_view_destroyed = resource_view_info.destroyed;
   });
   if (!found_resource_view_info) return details;
@@ -400,14 +404,14 @@ ResourceViewDetails GetResourceViewDetails(reshade::api::resource_view resource_
   }
 
   bool resource_destroyed = false;
-  const auto found_resource_info = renodx::utils::resource::GetResourceInfo(original_resource, [&](const renodx::utils::resource::ResourceInfo& resource_info) {
+  const auto found_resource_info = renodx::utils::resource::GetResourceInfo(backing_resource, [&](const renodx::utils::resource::ResourceInfo& resource_info) {
     details.resource = resource_info.resource;
     details.resource_desc = resource_info.desc;
     details.clone_resource = resource_info.clone;
     details.clone_resource_desc = resource_info.clone_desc;
     details.is_res_upgraded = resource_info.upgraded;
-    details.is_res_cloned = resource_info.clone_enabled;
-    details.is_swapchain = resource_info.is_swap_chain;
+    details.is_res_cloned = resource_info.is_clone || resource_info.clone_enabled;
+    details.is_swapchain = resource_info.is_swap_chain || view_is_swap_chain;
     details.initial_upload = resource_info.initial_upload;
     details.latest_upload = resource_info.latest_upload;
     resource_destroyed = resource_info.destroyed;

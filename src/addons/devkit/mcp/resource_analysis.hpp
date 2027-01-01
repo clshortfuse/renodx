@@ -193,13 +193,16 @@ inline void to_json(json& j, const RatioStats& value) {
     throw std::runtime_error("resourceViewHandle does not belong to the selected device.");
   }
 
+  const auto backing_resource = resource_view_info->is_clone
+                                    ? resource_view_info->clone_resource
+                                    : resource_view_info->original_resource;
   reshade::api::resource resolved_resource = {0u};
   reshade::api::resource_desc resolved_resource_desc = {};
   bool clone_enabled = false;
   reshade::api::resource clone_resource = {0u};
   reshade::api::resource_desc clone_resource_desc = {};
   bool resource_destroyed = false;
-  const auto found_resource_info = renodx::utils::resource::GetResourceInfo(resource_view_info->original_resource, [&](const renodx::utils::resource::ResourceInfo& info) {
+  const auto found_resource_info = renodx::utils::resource::GetResourceInfo(backing_resource, [&](const renodx::utils::resource::ResourceInfo& info) {
     resolved_resource = info.resource;
     resolved_resource_desc = info.desc;
     clone_enabled = info.clone_enabled;
@@ -217,10 +220,10 @@ inline void to_json(json& j, const RatioStats& value) {
       .resolved_view_desc = resource_view_info->desc,
       .resolved_resource = resolved_resource,
       .resolved_resource_desc = resolved_resource_desc,
-      .used_clone = false,
+      .used_clone = resource_view_info->is_clone,
   };
 
-  if (prefer_clone) {
+  if (prefer_clone && !resource_view_info->is_clone) {
     if (!clone_enabled) {
       throw std::runtime_error("preferClone was requested, but clone hotswap is not enabled for the backing resource.");
     }
@@ -854,17 +857,25 @@ inline void EncodePreviewPixel(
       preferred_crc32 = latest_upload->crc32;
       preferred_crc32_source = "latest_upload";
     }
-    if (captured_preview != nullptr || (output_path.has_value() && output_format == OutputFormat::PNG)) {
-      preview_pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
-    }
-    if (output_path.has_value() && output_format == OutputFormat::EXR) {
-      if (analysis_format != reshade::api::format::r16g16b16a16_float) {
-        exr_pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+    const auto pixel_stride = static_cast<size_t>(reshade::api::format_row_pitch(intermediate_format, 1));
+    const auto analysis_pixel_stride = static_cast<size_t>(reshade::api::format_row_pitch(analysis_format, 1));
+    const bool has_compatible_pixel_stride =
+        pixel_stride != 0u
+        && analysis_pixel_stride == pixel_stride
+        && static_cast<std::uint64_t>(analysis_pixel_stride) * width <= mapped_data.row_pitch;
+    supported_format = has_compatible_pixel_stride;
+    if (supported_format) {
+      if (captured_preview != nullptr || (output_path.has_value() && output_format == OutputFormat::PNG)) {
+        preview_pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+      }
+      if (output_path.has_value() && output_format == OutputFormat::EXR) {
+        if (analysis_format != reshade::api::format::r16g16b16a16_float) {
+          exr_pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+        }
       }
     }
 
     for (uint32_t z = 0; z < depth && supported_format; ++z) {
-      const auto pixel_stride = static_cast<size_t>(reshade::api::format_row_pitch(intermediate_format, 1));
       for (uint32_t y = 0; y < height && supported_format; ++y) {
         const auto* row = mapped_row(z, y);
         for (uint32_t x = 0; x < width; ++x) {
@@ -958,7 +969,14 @@ inline void EncodePreviewPixel(
 
     if (!supported_format && output_format != OutputFormat::BIN) {
       device->unmap_texture_region(intermediate, 0);
-      const auto error = std::format("Readback is not implemented for format {}.", FormatFormat(context, analysis_format));
+      const auto error = !has_compatible_pixel_stride
+                             ? std::format(
+                                   "Readback format mismatch: view format {} ({} bytes/pixel) does not match resource format {} ({} bytes/pixel).",
+                                   FormatFormat(context, analysis_format),
+                                   analysis_pixel_stride,
+                                   FormatFormat(context, intermediate_format),
+                                   pixel_stride)
+                             : std::format("Readback is not implemented for format {}.", FormatFormat(context, analysis_format));
       tool_result = ToolResult{
           .text = error,
           .structured_content = json{{"error", error}},
