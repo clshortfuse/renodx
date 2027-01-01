@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <type_traits>
 #include <utility>
 #include <windows.h>
+#include <intrin.h>
 #include <winver.h>
 #if WIN32
 #include <shlobj.h>
@@ -34,6 +36,262 @@
 #include <vector>
 
 namespace renodx::utils::platform {
+
+[[nodiscard]] inline std::uint64_t HighResFrequency() noexcept {
+  static const std::uint64_t qpc_frequency = []() noexcept {
+    LARGE_INTEGER freq = {};
+    const BOOL ok = QueryPerformanceFrequency(&freq);
+    assert(ok != FALSE && freq.QuadPart > 0);
+    return ((ok != FALSE && freq.QuadPart > 0) ? static_cast<std::uint64_t>(freq.QuadPart) : 0ULL);
+  }();
+  return qpc_frequency;
+}
+
+[[nodiscard]] inline std::uint64_t HighResTicks() noexcept {
+  LARGE_INTEGER counter = {};
+  QueryPerformanceCounter(&counter);
+  return (counter.QuadPart > 0 ? static_cast<std::uint64_t>(counter.QuadPart) : 0ULL);
+}
+
+[[nodiscard]] inline std::uint64_t HighResTicksToNs(std::uint64_t delta_ticks) noexcept {
+  if (delta_ticks == 0u) return 0ULL;
+  constexpr std::uint64_t nanoseconds_per_second = 1'000'000'000ULL;
+#if defined(_M_X64)
+  struct Scale {
+    std::uint64_t mult = 0u;
+    std::uint8_t shift = 0u;
+  };
+  static const Scale scale = []() noexcept {
+    const std::uint64_t freq = HighResFrequency();
+    if (freq == 0u) return Scale{};
+    if ((nanoseconds_per_second % freq) == 0u) {
+      return Scale{
+          .mult = nanoseconds_per_second / freq,
+          .shift = 0u,
+      };
+    }
+    constexpr std::uint64_t max_u64 = (std::numeric_limits<std::uint64_t>::max)();
+    const std::uint64_t rounding_bias = freq - 1ULL;
+    for (std::uint32_t candidate_shift = 64u; candidate_shift >= 1u; --candidate_shift) {
+      std::uint64_t high = ((candidate_shift == 64u) ? nanoseconds_per_second : (nanoseconds_per_second >> (64u - candidate_shift)));
+      std::uint64_t low = ((candidate_shift == 64u) ? 0ULL : (nanoseconds_per_second << candidate_shift));
+      const bool carry = (low > max_u64 - rounding_bias);
+      low += rounding_bias;
+      if (carry) {
+        if (high == max_u64) continue;
+        ++high;
+      }
+      if (high < freq) {
+#if defined(__clang__) || defined(__GNUC__)
+        std::uint64_t quotient = low;
+        std::uint64_t remainder = high;
+        __asm__("divq %[divisor]" : "+a"(quotient), "+d"(remainder) : [divisor] "rm"(freq) : "cc");
+#else
+        std::uint64_t remainder = 0u;
+        const std::uint64_t quotient = _udiv128(high, low, freq, &remainder);
+#endif
+        return Scale{
+            .mult = quotient,
+            .shift = static_cast<std::uint8_t>(candidate_shift),
+        };
+      }
+    }
+    return Scale{
+        .mult = (nanoseconds_per_second / freq) + 1ULL,
+        .shift = 0u,
+    };
+  }();
+  if (scale.shift == 0u) return delta_ticks * scale.mult;
+  if (scale.shift == 64u) return __umulh(delta_ticks, scale.mult);
+  std::uint64_t high = 0u;
+  const std::uint64_t low = _umul128(delta_ticks, scale.mult, &high);
+  return __shiftright128(low, high, scale.shift);
+#else
+  const std::uint64_t freq = HighResFrequency();
+  if (freq == 0u) return 0ULL;
+  return ((delta_ticks / freq) * nanoseconds_per_second) + (((delta_ticks % freq) * nanoseconds_per_second) / freq);
+#endif
+}
+
+inline constexpr std::uint64_t NS_PER_NT_TIMER_TICK = 100ULL;
+inline constexpr std::uint64_t DEFAULT_HIGH_RES_TIMER_TICK_NS = 500'000ULL;
+
+[[nodiscard]] inline std::uint64_t HighResTimerResolutionNs(bool high_resolution = true) noexcept {
+  using NtQueryTimerResolutionFn = LONG(NTAPI*)(PULONG, PULONG, PULONG);
+  static const NtQueryTimerResolutionFn query_fn = []() noexcept -> NtQueryTimerResolutionFn {
+    if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"); ntdll != nullptr) {
+      return reinterpret_cast<NtQueryTimerResolutionFn>(GetProcAddress(ntdll, "NtQueryTimerResolution"));
+    }
+    return nullptr;
+  }();
+  const auto query_100ns = [](bool use_max, std::uint64_t fallback_ns) noexcept -> std::uint64_t {
+    if (query_fn != nullptr) {
+      ULONG min_100ns = 0u;
+      ULONG max_100ns = 0u;
+      ULONG cur_100ns = 0u;
+      if (query_fn(&min_100ns, &max_100ns, &cur_100ns) == 0) {
+        const ULONG selected_100ns = (use_max ? max_100ns : cur_100ns);
+        if (selected_100ns > 0u) return static_cast<std::uint64_t>(selected_100ns) * NS_PER_NT_TIMER_TICK;
+      }
+    }
+    return fallback_ns;
+  };
+  if (high_resolution) {
+    static const std::uint64_t max_resolution_ns = query_100ns(true, DEFAULT_HIGH_RES_TIMER_TICK_NS);
+    return max_resolution_ns;
+  }
+  constexpr std::uint64_t default_legacy_timer_tick_ns = 15'625'000ULL;  // 64 Hz Windows default system tick.
+  return query_100ns(false, default_legacy_timer_tick_ns);
+}
+
+enum class HighResSleepMode : std::uint8_t {
+  HYBRID = 0,    // OS-tick seeded + O(1) outlier-filtered mean+3.5σ clamped to [1.2x, 3.0x] os_tick
+  OS_TICK = 1,   // Fixed 2 * os_tick from NtQueryTimerResolution (zero estimator state)
+  MEASURED = 2,  // Pure O(1) outlier-filtered mean+4σ (no ntdll query, clamped to [0.5 ms, 2.5 ms])
+  LOW_SPIN = 3,  // 0 spin margin, 1.2 * os_tick timer floor
+};
+
+inline std::uint64_t SleepUntilHighResTicks(
+    std::uint64_t deadline_ticks,
+    HighResSleepMode mode = HighResSleepMode::HYBRID) noexcept {
+  const std::uint64_t entry_now = HighResTicks();
+  if (entry_now >= deadline_ticks) return entry_now;
+
+  struct ThreadWaitableTimer {
+    HANDLE handle = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    bool high_resolution = (handle != nullptr);
+    ThreadWaitableTimer() noexcept {
+      if (handle == nullptr) {
+        handle = CreateWaitableTimerExW(nullptr, nullptr, 0u, TIMER_ALL_ACCESS);
+      }
+    }
+    ~ThreadWaitableTimer() noexcept {
+      if (handle != nullptr) CloseHandle(handle);
+    }
+    ThreadWaitableTimer(const ThreadWaitableTimer&) = delete;
+    ThreadWaitableTimer& operator=(const ThreadWaitableTimer&) = delete;
+  };
+  static thread_local ThreadWaitableTimer tls_timer;
+  assert(tls_timer.handle != nullptr);
+
+  struct AdaptiveWakeStats {
+    double mean_ns = 0.0;
+    double var_ns2 = 0.0;
+    std::uint64_t seeded_tick_ns = 0u;
+    HighResSleepMode seeded_mode = HighResSleepMode::OS_TICK;
+  };
+  const auto adaptive_stats = []() noexcept -> AdaptiveWakeStats& {
+    static thread_local AdaptiveWakeStats stats;
+    return stats;
+  };
+  const auto scale_min_tick_margin = [](std::uint64_t tick_ns) noexcept {
+    return (tick_ns * 6ULL) / 5ULL;  // 1.2x OS tick floor.
+  };
+
+  constexpr std::uint64_t measured_max_margin_ns = 2'500'000ULL;
+  std::uint64_t spin_margin_ns = 0ULL;
+  std::uint64_t min_timer_sleep_ns = 0ULL;
+  switch (mode) {
+    case HighResSleepMode::HYBRID: {
+      constexpr double hybrid_seed_mean_ticks = 0.6;
+      constexpr double hybrid_seed_stddev_ticks = 0.4;
+      constexpr double hybrid_sigma_multiplier = 3.5;
+      constexpr std::uint64_t hybrid_max_tick_multiplier = 3ULL;
+      const std::uint64_t os_tick_ns = HighResTimerResolutionNs(tls_timer.high_resolution);
+      auto& stats = adaptive_stats();
+      if (stats.seeded_mode != HighResSleepMode::HYBRID || stats.seeded_tick_ns != os_tick_ns) {
+        const double tick = static_cast<double>(os_tick_ns);
+        stats.mean_ns = hybrid_seed_mean_ticks * tick;
+        stats.var_ns2 = (hybrid_seed_stddev_ticks * tick) * (hybrid_seed_stddev_ticks * tick);
+        stats.seeded_tick_ns = os_tick_ns;
+        stats.seeded_mode = HighResSleepMode::HYBRID;
+      }
+      spin_margin_ns = std::clamp(
+          static_cast<std::uint64_t>(std::llround(stats.mean_ns + (hybrid_sigma_multiplier * std::sqrt(stats.var_ns2)))),
+          scale_min_tick_margin(os_tick_ns),
+          hybrid_max_tick_multiplier * os_tick_ns);
+      min_timer_sleep_ns = os_tick_ns;
+      break;
+    }
+    case HighResSleepMode::OS_TICK: {
+      constexpr std::uint64_t os_tick_margin_multiplier = 2ULL;
+      const std::uint64_t os_tick_ns = HighResTimerResolutionNs(tls_timer.high_resolution);
+      spin_margin_ns = os_tick_margin_multiplier * os_tick_ns;
+      min_timer_sleep_ns = os_tick_ns;
+      break;
+    }
+    case HighResSleepMode::MEASURED: {
+      constexpr double measured_seed_mean_ns = 300'000.0;
+      constexpr double measured_seed_stddev_ns = 250'000.0;
+      constexpr double measured_sigma_multiplier = 4.0;
+      auto& stats = adaptive_stats();
+      if (stats.seeded_mode != HighResSleepMode::MEASURED) {
+        stats.mean_ns = measured_seed_mean_ns;
+        stats.var_ns2 = measured_seed_stddev_ns * measured_seed_stddev_ns;
+        stats.seeded_tick_ns = 0u;
+        stats.seeded_mode = HighResSleepMode::MEASURED;
+      }
+      spin_margin_ns = std::clamp(
+          static_cast<std::uint64_t>(std::llround(stats.mean_ns + (measured_sigma_multiplier * std::sqrt(stats.var_ns2)))),
+          DEFAULT_HIGH_RES_TIMER_TICK_NS,
+          measured_max_margin_ns);
+      min_timer_sleep_ns = DEFAULT_HIGH_RES_TIMER_TICK_NS;
+      break;
+    }
+    case HighResSleepMode::LOW_SPIN: {
+      spin_margin_ns = 0ULL;
+      min_timer_sleep_ns = scale_min_tick_margin(HighResTimerResolutionNs(tls_timer.high_resolution));
+      break;
+    }
+  }
+
+  const std::uint64_t timer_threshold_ns = spin_margin_ns + min_timer_sleep_ns;
+  if (tls_timer.handle != nullptr && HighResTicksToNs(deadline_ticks - entry_now) >= timer_threshold_ns) {
+    for (;;) {
+      const std::uint64_t loop_now = HighResTicks();
+      if (loop_now >= deadline_ticks) return loop_now;
+      const std::uint64_t remaining_ns = HighResTicksToNs(deadline_ticks - loop_now);
+      if (remaining_ns < timer_threshold_ns) break;
+      const std::uint64_t requested_ns = remaining_ns - spin_margin_ns;
+      const LARGE_INTEGER due = {.QuadPart = -static_cast<LONGLONG>(requested_ns / NS_PER_NT_TIMER_TICK)};
+      if (SetWaitableTimer(tls_timer.handle, &due, 0, nullptr, nullptr, FALSE) == FALSE
+          || WaitForSingleObject(tls_timer.handle, INFINITE) != WAIT_OBJECT_0) {
+        break;
+      }
+      if (mode == HighResSleepMode::HYBRID || mode == HighResSleepMode::MEASURED) {
+        const std::uint64_t after_wait = HighResTicks();
+        if (after_wait > loop_now) {
+          const std::uint64_t actual_ns = HighResTicksToNs(after_wait - loop_now);
+          const double overshoot_ns = ((actual_ns > requested_ns)
+                                           ? static_cast<double>(actual_ns - requested_ns)
+                                           : 0.0);
+          constexpr double hybrid_outlier_tick_multiplier = 3.5;
+          const double outlier_limit_ns = ((mode == HighResSleepMode::HYBRID)
+                                               ? (hybrid_outlier_tick_multiplier * static_cast<double>(min_timer_sleep_ns))
+                                               : static_cast<double>(measured_max_margin_ns));
+          if (overshoot_ns <= outlier_limit_ns) {
+            constexpr double ewma_alpha = 0.08;
+            auto& stats = adaptive_stats();
+            const double diff = overshoot_ns - stats.mean_ns;
+            stats.mean_ns += ewma_alpha * diff;
+            stats.var_ns2 = (1.0 - ewma_alpha) * (stats.var_ns2 + (ewma_alpha * diff * diff));
+          }
+        }
+      }
+    }
+  }
+
+  constexpr std::uint32_t spin_burst_pauses = 8u;
+  std::uint64_t exit_ticks = HighResTicks();
+  while (exit_ticks < deadline_ticks) {
+    for (std::uint32_t i = 0u; i < spin_burst_pauses; ++i) {
+      YieldProcessor();
+    }
+    exit_ticks = HighResTicks();
+  }
+  return exit_ticks;
+}
 
 // Direct 8-byte Win32 SRWLOCK and CONDITION_VARIABLE wrappers: avoids MSVC std::mutex's ~80-byte
 // _Mtx_internal_imp_t DLL-call path and std::condition_variable_any's heap-allocated internal std::mutex.

@@ -11,9 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
-#include <chrono>
 #include <cmath>
-#include <deque>
 #include <functional>
 #include <ios>
 #include <memory>
@@ -38,6 +36,7 @@
 namespace renodx::utils::swapchain {
 
 static float fps_limit = 0.f;
+static platform::HighResSleepMode fps_limit_sleep_mode = platform::HighResSleepMode::HYBRID;
 static gtl::flat_hash_set<std::string> ignored_window_class_names = {};
 static gtl::flat_hash_set<reshade::api::device_api> ignored_device_apis = {};
 static bool bypass_dummy_windows = true;
@@ -904,100 +903,50 @@ static void OnPresent(
     uint32_t dirty_rect_count,
     const reshade::api::rect* dirty_rects) {
   // Host and generated-frame presents can run concurrently on different threads.
-  static thread_local std::chrono::high_resolution_clock::time_point last_time_point;
+  static thread_local std::uint64_t anchor_ticks = 0u;
+  static thread_local std::uint64_t paced_frames = 0u;
   static thread_local float last_fps_limit = 0.f;
-  static thread_local std::chrono::nanoseconds busy_spin_duration{0};
-  static thread_local std::uint32_t busy_spin_failures = 0;
-  static thread_local std::deque<std::chrono::nanoseconds> wait_latency_history;
-  constexpr size_t max_latency_history_size = 1000;
   const float target_fps = std::atomic_ref(fps_limit).load(std::memory_order_relaxed);
-  if (last_fps_limit != target_fps) {
-    busy_spin_duration = std::chrono::nanoseconds(0);
-    wait_latency_history.clear();
-    last_fps_limit = target_fps;
-  }
-  if (target_fps <= 0.f) return;
-
-  const auto time_per_frame = std::chrono::high_resolution_clock::duration(std::chrono::milliseconds(1000)) / static_cast<double>(target_fps);
-  const auto next_time_point = last_time_point + time_per_frame;
-
-  auto now = std::chrono::high_resolution_clock::now();
-  auto time_till_next_frame = next_time_point - now;
-  if (time_till_next_frame.count() <= 0) {
-    last_time_point = now;
+  if (!(target_fps > 0.f) || !std::isfinite(target_fps)) {
+    if (last_fps_limit != 0.f) {
+      anchor_ticks = 0u;
+      paced_frames = 0u;
+      last_fps_limit = 0.f;
+    }
     return;
   }
 
-  // Use sleep/timer for as much as reliably possible
-  auto wait_duration = time_till_next_frame - busy_spin_duration;
-  if (wait_duration.count() > 0) {
-#if defined(RENODX_FPS_LIMIT_HR_TIMER)
-    static thread_local const std::unique_ptr<void, decltype(&CloseHandle)> waitable_timer(CreateWaitableTimerExW(
-        nullptr, nullptr,
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-        TIMER_ALL_ACCESS), &CloseHandle);
-    auto remaining = wait_duration;
-    auto ticks = remaining.count() / 100;  // 100ns ticks
-    while (remaining.count() > 0) {
-      LARGE_INTEGER due;
-      due.QuadPart = -ticks;
-      SetWaitableTimerEx(waitable_timer.get(), &due, 0, nullptr, nullptr, nullptr, 0);
-      WaitForSingleObject(waitable_timer.get(), INFINITE);
-      remaining = next_time_point - busy_spin_duration - std::chrono::high_resolution_clock::now();
-    }
-#else
-    std::this_thread::sleep_for(wait_duration);
-#endif
-
-    auto after_wait = std::chrono::high_resolution_clock::now();
-    auto actual_wait_duration = after_wait - now;
-    auto wait_latency = actual_wait_duration - wait_duration;
-
-    // Record the wait latency
-    wait_latency_history.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(wait_latency));
-    if (wait_latency_history.size() > max_latency_history_size) {
-      wait_latency_history.pop_front();
-    }
-
-    // Calculate the worst 1% latency
-    if (wait_latency_history.size() >= max_latency_history_size / 10) {
-      auto sorted_latencies = wait_latency_history;
-      std::ranges::sort(sorted_latencies, std::greater<>());
-      auto worst_1_percent = sorted_latencies[sorted_latencies.size() / 100];
-      busy_spin_duration = std::chrono::duration_cast<std::chrono::nanoseconds>(worst_1_percent * 1.5);
-    }
-
-    busy_spin_failures = 0;
-    now = after_wait;
-  } else {
-    ++busy_spin_failures;
-
-    if (busy_spin_failures > target_fps) {
-      // Full second of failures, try increasing
-      busy_spin_failures = 0;
-
-      if (wait_latency_history.empty()) {
-        busy_spin_duration = std::chrono::nanoseconds(0);
-      } else {
-        auto sorted_latencies = wait_latency_history;
-        std::ranges::sort(sorted_latencies, std::less<>());
-        if (sorted_latencies[0] * 1.5 < time_per_frame) {
-          // Decrease spin lock duration by 10%
-          busy_spin_duration = std::chrono::duration_cast<std::chrono::nanoseconds>(busy_spin_duration * 0.90f);
-        } else {
-          // Lowest latency is longer than time per frame
-        }
-      }
-    }
+  const std::uint64_t now_ticks = platform::HighResTicks();
+  if (last_fps_limit != target_fps || anchor_ticks == 0u) {
+    anchor_ticks = now_ticks;
+    paced_frames = 1u;
+    last_fps_limit = target_fps;
+    return;
   }
 
-  while (now < next_time_point) {
-    YieldProcessor();  // __builtin_ia32_pause or _mm_pause
-    // Spin lock until the next time point
-    now = std::chrono::high_resolution_clock::now();
+  const std::uint64_t deadline_ticks =
+      anchor_ticks
+      + static_cast<std::uint64_t>(
+          std::llround((static_cast<double>(paced_frames) * static_cast<double>(platform::HighResFrequency()))
+                       / static_cast<double>(target_fps)));
+  if (now_ticks >= deadline_ticks) {
+    anchor_ticks = now_ticks;
+    paced_frames = 1u;
+    return;
   }
 
-  last_time_point = now;
+  const auto sleep_mode = std::atomic_ref(fps_limit_sleep_mode).load(std::memory_order_relaxed);
+  const std::uint64_t after_ticks = platform::SleepUntilHighResTicks(deadline_ticks, sleep_mode);
+  if (after_ticks > deadline_ticks
+      && platform::HighResTicksToNs(after_ticks - deadline_ticks)
+             > ((sleep_mode == platform::HighResSleepMode::MEASURED)
+                    ? platform::DEFAULT_HIGH_RES_TIMER_TICK_NS
+                    : platform::HighResTimerResolutionNs())) {
+    anchor_ticks = after_ticks;
+    paced_frames = 1u;
+    return;
+  }
+  ++paced_frames;
 }
 }  // namespace internal
 
