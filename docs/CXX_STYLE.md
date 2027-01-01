@@ -56,7 +56,8 @@ and keep evidence in a repository Markdown review record:
     caller/output review after simplifying.
 - **Behavioral & style checks:** inspect early/default/empty returns, catches,
   ignored errors, Release behavior, DRY, ownership/lifetime, designated
-  initializers (flag avoidable zero-init-then-assign), and every section below.
+  initializers (flag avoidable zero-init-then-assign), domain-bearing numeric
+  and string literals, and every section below.
 - **Completion rules:** mark each item `Pass`, `Needs comment`, `Not reviewed`,
   or `N/A` (with reason). Builds/tests never establish style compliance or clear
   missing coverage. Violations need location, rule, consequence, and fix. Do not
@@ -105,11 +106,38 @@ and keep evidence in a repository Markdown review record:
   `UPPER_SNAKE_CASE` for namespace/class constants and enumerators.
 - Use `indexes` / `INDEXES`, not `indices` / `INDICES`.
 - Use `internal` for private implementation namespaces (not `detail`).
-- Scope constants to their consumers (public sentinels beside the public API;
-  local math stays local).
 - In implementation headers, use `static` for per-binary state/callbacks and
   `inline` for shared header interfaces/linkage. Process-wide state belongs in
   `cross_addon::Shared<T>`. Preserve external API names exactly.
+
+### Magic numbers and strings
+- Do not encode domain meaning in unexplained numeric or string literals. Name
+  timing/unit conversions, tuning thresholds, format signatures, header/record
+  sizes, field offsets, flag bits/masks, alignment requirements, protocol/ABI
+  identifiers, and behavior-selecting strings with `constexpr` constants or
+  appropriately typed enums. Prefer existing SDK, API, or specification names
+  when available rather than inventing parallel definitions.
+- Names must express meaning (and units when applicable), not merely spell out
+  the value (e.g., `NS_PER_NT_TIMER_TICK` or `HIGH_RES_TIMER_FLAG`, not
+  `VALUE_100` or `BIT_1`). Represent byte signatures as readable bytes or
+  FourCCs when practical rather than opaque endian-packed integers, and keep
+  byte order explicit when decoding them.
+- Scope each authoritative constant to its narrowest owner: public sentinels
+  and ABI constants beside their public API, format-wide layout constants with
+  that format, shared values in one authoritative definition, and one-flow
+  math or tuning details local to that flow. Follow the constant naming rules
+  above; do not create a generic constants registry or extract every literal
+  into a separate file.
+- Ground binary-layout, hardware/OS, and protocol constants in an identified
+  specification, SDK contract, or measured/verified evidence. Cite non-obvious
+  origins, units, or tuning rationale beside the definition or in directly
+  related documentation; giving a guessed value a name does not make it
+  established fact.
+- Ordinary arithmetic and control-flow values (such as `0`, `1`, `2`, or a
+  byte's bit width) need no named constant when their meaning is immediately
+  clear. Human-facing UI labels, log messages, and one-off diagnostic text are
+  not magic strings. Do not replace clear code with redundant constants merely
+  to eliminate literals.
 
 ### Comments
 - Use Doxygen comments only for ambiguous/non-obvious contracts, placed
